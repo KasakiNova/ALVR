@@ -4,8 +4,27 @@
 
 [![badge-discord][]][link-discord] [![badge-matrix][]][link-matrix] [![badge-opencollective][]][link-opencollective]
 
-Stream VR games from your PC to your headset over Wi-Fi.  
-This is a fork of [ALVR](https://github.com/polygraphene/ALVR).
+Stream VR games from your PC to your headset over Wi-Fi or USB.  
+This is a fork of [alvr-org/ALVR](https://github.com/alvr-org/ALVR) (upstream baseline: `4401c90e`).
+
+## Differences from Upstream
+
+-   **Multi-language i18n (English / Simplified Chinese) & CJK Font Support**
+    -   Full English and Simplified Chinese localization across both the PC control software (Dashboard, Launcher, Settings schema, Presets, Notifications) and the Headset app (OpenXR Lobby HUD & action labels), with English kept verbatim from upstream.
+    -   Automatically detects the OS locale at startup (Windows, Linux, macOS, Android), selecting Simplified Chinese or English and falling back to English for unsupported locales.
+    -   Adds a live language selector dropdown (`System default` / `English` / `Simplified Chinese`) under **Settings > Extra** that switches immediately without restarting.
+    -   Adds cross-platform system CJK font fallback for both PC (`egui`) and Headset OpenXR Lobby HUD rendering (with line wrapping).
+-   **USB NCM Wired Streaming (with ADB Fallback)**
+    -   Adds **Enable USB NCM** (enabled by default) under **Settings > Connection** for direct USB CDC-NCM networking on Meta Quest (Horizon OS), supporting dual-stack IPv6 link-local & IPv4 with native UDP streaming and no ADB port forwarding; disabling it falls back to the original ADB wired channel.
+    -   Headset client automatically requests and releases `TRANSPORT_USB` in the foreground via Android `ConnectivityManager` and binds USB NCM mDNS announcements and UDP stream sockets via `android_setsocknetwork`.
+-   **Controller Battery Reporting to SteamVR**
+    -   Queries left/right controller battery states via the ratified OpenXR extension `XR_EXT_interaction_profile_battery_state_display` (and fixes NUL-termination matching for `ExtensionSet::other`).
+    -   Dynamically enables `Prop_DeviceProvidesBatteryStatus_Bool` in the SteamVR driver once controller battery telemetry is received.
+-   **OpenVR SDK v2.18.4**
+    -   Updates the `openvr` submodule from `v2.15.6` to `v2.18.4` and adapts `IVRChaperoneSetup::CommitWorkingCopy` (requires SteamVR ≥ 2.18 at runtime).
+-   **Local Dependency Caching & Dev Package Name**
+    -   Stores `cargo xtask prepare-deps` downloaded archives and extracted/built dependencies under the repository's `tmp/` directory and skips re-downloading or rebuilding already-present artifacts.
+    -   Changes the development Android client package name to `alvr.client.novadev` so it can coexist alongside upstream ALVR builds.
 
 ### Direct download (latest version):
 ### [Windows Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_windows.zip) | [Linux Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_linux.tar.gz)
@@ -68,6 +87,13 @@ Close the ALVR window and delete the ALVR folder.
 ## Build from Source
 
 Follow the [build guide](https://github.com/alvr-org/ALVR/wiki/Building-From-Source).
+
+## Acknowledgments
+
+-   **[alvr-org/ALVR](https://github.com/alvr-org/ALVR)** — Upstream ALVR organization, maintainers, and all contributors whose work this fork is built upon.
+-   **[polygraphene/ALVR](https://github.com/polygraphene/ALVR)** — Original creator of ALVR.
+-   **[Valve Software / OpenVR](https://github.com/ValveSoftware/openvr)** & **[Khronos Group / OpenXR](https://www.khronos.org/openxr/)** — Open VR/XR driver and runtime specifications.
+-   All open-source libraries and communities powering ALVR (including FFmpeg, x264, libvpl, egui, wgpu, mdns-sd, and the Rust ecosystem).
 
 ## License
 
