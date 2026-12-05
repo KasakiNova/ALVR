@@ -9,6 +9,7 @@ use alvr_common::{
     anyhow::{Context, Result},
     debug, error,
     glam::bool,
+    i18n::{tr, tr_with},
     parking_lot::Mutex,
     warn,
 };
@@ -84,11 +85,24 @@ fn unblock_alvr_driver() -> Result<()> {
     }
 
     let path = alvr_server_io::steamvr_settings_file_path()?;
-    let text = fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
-    let new_text = unblock_alvr_driver_within_vrsettings(text.as_str())
-        .with_context(|| "Failed to rewrite .vrsettings.")?;
-    fs::write(&path, new_text)
-        .with_context(|| "Failed to write .vrsettings back after changing it.")?;
+    let text = fs::read_to_string(&path).with_context(|| {
+        tr_with(
+            || format!("Failed to read {path:?}"),
+            || format!("读取 {path:?} 失败"),
+        )
+    })?;
+    let new_text = unblock_alvr_driver_within_vrsettings(text.as_str()).with_context(|| {
+        tr(
+            "Failed to rewrite .vrsettings.",
+            "重写 .vrsettings 失败。",
+        )
+    })?;
+    fs::write(&path, new_text).with_context(|| {
+        tr(
+            "Failed to write .vrsettings back after changing it.",
+            "修改后写回 .vrsettings 失败。",
+        )
+    })?;
     Ok(())
 }
 
@@ -98,7 +112,7 @@ fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
     let mut settings = serde_json::from_str::<serde_json::Value>(text)?;
     let values = settings
         .as_object_mut()
-        .with_context(|| "Failed to parse .vrsettings.")?;
+        .with_context(|| tr("Failed to parse .vrsettings.", "解析 .vrsettings 失败。"))?;
     let blocked = values
         .get(DRIVER_KEY)
         .and_then(|driver| driver.get(BLOCKED_KEY))
@@ -110,9 +124,12 @@ fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
         if !values.contains_key(DRIVER_KEY) {
             values.insert(DRIVER_KEY.into(), json!({}));
         }
-        let driver = settings[DRIVER_KEY]
-            .as_object_mut()
-            .with_context(|| "Did not find ALVR key in settings.")?;
+        let driver = settings[DRIVER_KEY].as_object_mut().with_context(|| {
+            tr(
+                "Did not find ALVR key in settings.",
+                "在设置中未找到 ALVR 键。",
+            )
+        })?;
         driver.insert(BLOCKED_KEY.into(), json!(false)); // overwrites if present
     } else {
         debug!("ALVR is not blocked in SteamVR.");
@@ -152,7 +169,13 @@ impl Launcher {
         alvr_server_io::driver_registration(&[alvr_driver_dir], true).ok();
 
         if let Err(err) = unblock_alvr_driver() {
-            warn!("Failed to unblock ALVR driver: {:?}", err);
+            warn!(
+                "{}",
+                tr_with(
+                    || format!("Failed to unblock ALVR driver: {err:?}"),
+                    || format!("解除 ALVR 驱动安全模式阻止失败：{err:?}"),
+                )
+            );
         }
 
         #[cfg(target_os = "linux")]
@@ -182,7 +205,13 @@ impl Launcher {
                 debug!("Running VR server start script: {}", start_script.display());
 
                 if let Err(e) = spawn_and_reap(&mut Command::new(&start_script)) {
-                    error!("Failed to run VR server start script: {e}");
+                    error!(
+                        "{}",
+                        tr_with(
+                            || format!("Failed to run VR server start script: {e}"),
+                            || format!("运行 VR 服务端启动脚本失败：{e}"),
+                        )
+                    );
                 }
             } else if let Ok(steamvr_bin_dir) =
                 alvr_server_io::steamvr_root_dir().map(|root| root.join("bin"))
@@ -197,12 +226,27 @@ impl Launcher {
 
                 if let Err(e) = spawn_and_reap(&mut Command::new(&steamvr_path)) {
                     error!(
-                        "Failed to run SteamVR from automatically detected path {} with error: {e}",
-                        steamvr_path.display()
+                        "{}",
+                        tr_with(
+                            || format!(
+                                "Failed to run SteamVR from automatically detected path {} with error: {e}",
+                                steamvr_path.display()
+                            ),
+                            || format!(
+                                "无法从自动检测的路径 {} 启动 SteamVR，错误：{e}",
+                                steamvr_path.display()
+                            ),
+                        )
                     );
                 }
             } else {
-                error!("Failed to find SteamVR files to directly launch SteamVR");
+                error!(
+                    "{}",
+                    tr(
+                        "Failed to find SteamVR files to directly launch SteamVR",
+                        "未找到 SteamVR 文件，无法直接启动 SteamVR",
+                    )
+                );
             }
         } else {
             #[cfg(windows)]

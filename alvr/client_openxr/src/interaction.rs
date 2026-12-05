@@ -1,8 +1,10 @@
 use crate::{
     Platform,
     extra_extensions::{
-        self, BodyTrackerBD, BodyTrackerFB, EyeTrackerSocial, FaceTracker2FB, FaceTrackerBD,
-        FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
+        self, BodyTrackerBD, BodyTrackerFB, ControllerBatteryState,
+        EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME, EyeTrackerSocial,
+        FaceTracker2FB, FaceTrackerBD, FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
+        get_interaction_profile_battery_state,
     },
 };
 use alvr_common::{
@@ -175,6 +177,8 @@ pub struct InteractionContext {
     xr_session: xr::Session<xr::OpenGlEs>,
     xr_system: xr::SystemId,
     extra_extensions: Vec<String>,
+    battery_state_display_enabled: bool,
+    hand_paths: [xr::Path; 2],
     platform: Platform,
     pub action_set: xr::ActionSet,
     pub button_actions: HashMap<u64, ButtonAction>,
@@ -195,7 +199,7 @@ impl InteractionContext {
         let xr_instance = xr_session.instance();
 
         let action_set = xr_instance
-            .create_action_set("alvr_interaction", "ALVR interaction", 0)
+            .create_action_set("alvr_interaction", tr("ALVR interaction", "ALVR 交互"), 0)
             .unwrap();
 
         let mut bindings = vec![];
@@ -249,24 +253,32 @@ impl InteractionContext {
         }
 
         let left_grip_action = action_set
-            .create_action("left_grip_pose", "Left grip pose", &[])
+            .create_action("left_grip_pose", tr("Left grip pose", "左手握持姿态"), &[])
             .unwrap();
         let right_grip_action = action_set
-            .create_action("right_grip_pose", "Right grip pose", &[])
+            .create_action("right_grip_pose", tr("Right grip pose", "右手握持姿态"), &[])
             .unwrap();
 
         let left_aim_action = action_set
-            .create_action("left_aim_pose", "Left aim pose", &[])
+            .create_action("left_aim_pose", tr("Left aim pose", "左手瞄准姿态"), &[])
             .unwrap();
         let right_aim_action = action_set
-            .create_action("right_aim_pose", "Right aim pose", &[])
+            .create_action("right_aim_pose", tr("Right aim pose", "右手瞄准姿态"), &[])
             .unwrap();
 
         let left_vibration_action = action_set
-            .create_action("left_hand_vibration", "Left hand vibration", &[])
+            .create_action(
+                "left_hand_vibration",
+                tr("Left hand vibration", "左手柄震动"),
+                &[],
+            )
             .unwrap();
         let right_vibration_action = action_set
-            .create_action("right_hand_vibration", "Right hand vibration", &[])
+            .create_action(
+                "right_hand_vibration",
+                tr("Right hand vibration", "右手柄震动"),
+                &[],
+            )
             .unwrap();
 
         // Create action bindings:
@@ -322,7 +334,7 @@ impl InteractionContext {
                 action_set
                     .create_action::<xr::Posef>(
                         "left_detached_grip_pose",
-                        "Left detached grip pose",
+                        tr("Left detached grip pose", "左手分离握持姿态"),
                         &[],
                     )
                     .unwrap(),
@@ -331,7 +343,7 @@ impl InteractionContext {
                 action_set
                     .create_action::<xr::Posef>(
                         "right_detached_grip_pose",
-                        "Right detached grip pose",
+                        tr("Right detached grip pose", "右手分离握持姿态"),
                         &[],
                     )
                     .unwrap(),
@@ -394,7 +406,11 @@ impl InteractionContext {
         let eyes_combined =
             if extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system) {
                 let action = action_set
-                    .create_action("combined_eye_gaze", "Combined eye gaze", &[])
+                    .create_action(
+                        "combined_eye_gaze",
+                        tr("Combined eye gaze", "双眼综合注视"),
+                        &[],
+                    )
                     .unwrap();
 
                 let res = xr_instance.suggest_interaction_profile_bindings(
@@ -442,10 +458,20 @@ impl InteractionContext {
 
         xr_session.attach_action_sets(&[&action_set]).unwrap();
 
+        let battery_state_display_enabled = extra_extensions
+            .iter()
+            .any(|ext| ext == EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME);
+        let hand_paths = [
+            xr_instance.string_to_path("/user/hand/left").unwrap(),
+            xr_instance.string_to_path("/user/hand/right").unwrap(),
+        ];
+
         Self {
             xr_session,
             xr_system,
             extra_extensions,
+            battery_state_display_enabled,
+            hand_paths,
             platform,
             action_set,
             button_actions,
@@ -486,6 +512,18 @@ impl InteractionContext {
             },
             body_source: None,
         }
+    }
+
+    pub fn get_controller_batteries(&self) -> [Option<ControllerBatteryState>; 2] {
+        if !self.battery_state_display_enabled {
+            return [None, None];
+        }
+
+        self.hand_paths.map(|path| {
+            get_interaction_profile_battery_state(&self.xr_session, path)
+                .ok()
+                .flatten()
+        })
     }
 
     pub fn select_sources(&mut self, config: &InteractionSourcesConfig) {

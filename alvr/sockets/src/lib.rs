@@ -31,7 +31,7 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     mem,
-    net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -48,8 +48,48 @@ pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MDNS_SERVICE_TYPE: &str = "_alvr._tcp.local.";
 pub const MDNS_PROTOCOL_KEY: &str = "protocol";
 pub const MDNS_DEVICE_ID_KEY: &str = "device_id";
+pub const MDNS_USB_NCM_ADDRS_KEY: &str = "ncm_addrs";
 
 pub const WIRED_CLIENT_HOSTNAME: &str = "client.wired";
+
+pub fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))
+            } else {
+                SocketAddr::V6(v6)
+            }
+        }
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+pub fn with_port(addr: SocketAddr, port: u16) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), port)),
+        SocketAddr::V6(v6) => {
+            SocketAddr::V6(SocketAddrV6::new(*v6.ip(), port, v6.flowinfo(), v6.scope_id()))
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn bind_socket_to_android_network(
+    fd: std::os::fd::RawFd,
+    net_handle: u64,
+) -> std::io::Result<()> {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn android_setsocknetwork(network: u64, fd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    if unsafe { android_setsocknetwork(net_handle, fd) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
 
 const SHARD_COMMON_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
     + mem::size_of::<u32>() // packet index
@@ -102,7 +142,11 @@ fn configure_socket(socket: &Socket, config: &SocketConnectionConfig) -> Result<
     }
 
     // https://en.wikipedia.org/wiki/Differentiated_services
-    if let Some(dscp) = config.dscp {
+    if let Some(dscp) = config.dscp
+        && socket
+            .local_addr()
+            .is_ok_and(|a| a.as_socket_ipv4().is_some())
+    {
         let tos = match dscp {
             DscpTos::BestEffort => 0,
             DscpTos::ClassSelector(precedence) => precedence << 3,
@@ -126,15 +170,15 @@ fn configure_socket(socket: &Socket, config: &SocketConnectionConfig) -> Result<
 // is non-standard
 // todo: convert to class when storing a TcpListener
 pub fn connect_to_client<T: DeserializeOwned>(
-    client_ips: Vec<IpAddr>,
+    client_addrs: Vec<SocketAddr>,
     timeout: Duration,
-) -> ConResult<(HandshakeConnection, IpAddr, T)> {
-    let (mut handshake_connection, client_ip) =
-        HandshakeConnection::connect_to(timeout, PeerType::AnyClient(client_ips))?;
+) -> ConResult<(HandshakeConnection, SocketAddr, T)> {
+    let (mut handshake_connection, client_addr) =
+        HandshakeConnection::connect_to(timeout, PeerType::AnyClient(client_addrs))?;
 
     let res = handshake_connection.recv(timeout)?;
 
-    Ok((handshake_connection, client_ip, res))
+    Ok((handshake_connection, client_addr, res))
 }
 
 pub fn listen_to_server<T: DeserializeOwned>(
@@ -502,7 +546,7 @@ impl SocketConnection {
         stream_config_packet: impl Serialize,
         config: SocketConnectionConfig,
     ) -> ConResult<Self> {
-        let client_ip = handshake_connection.inner.peer_addr().to_con()?.ip();
+        let client_addr = canonicalize_socket_addr(handshake_connection.inner.peer_addr().to_con()?);
 
         handshake_connection.send(&stream_config_packet).to_con()?;
 
@@ -516,10 +560,10 @@ impl SocketConnection {
         }
 
         // is_loopback() check is to skip UDP for wired mode
-        let maybe_udp_socket = if client_ip.is_loopback() {
+        let maybe_udp_socket = if client_addr.ip().is_loopback() {
             None
         } else {
-            match udp::bind(SERVER_PORT, client_ip, CLIENT_PORT) {
+            match udp::bind(SERVER_PORT, with_port(client_addr, CLIENT_PORT), None) {
                 Ok(socket) => {
                     if udp::probe_peer(&socket, config.timeout).to_con()? {
                         Some(socket)
@@ -547,8 +591,22 @@ impl SocketConnection {
     pub fn from_server_connection(
         mut handshake_connection: HandshakeConnection,
         config: SocketConnectionConfig,
+        android_net_handle: Option<u64>,
     ) -> ConResult<ServerConnectionResult> {
-        let server_ip = handshake_connection.inner.peer_addr().to_con()?.ip();
+        let server_addr = canonicalize_socket_addr(handshake_connection.inner.peer_addr().to_con()?);
+
+        #[cfg(target_os = "android")]
+        if let Some(net_handle) = android_net_handle {
+            use std::os::fd::AsRawFd;
+
+            if let Err(e) =
+                bind_socket_to_android_network(handshake_connection.inner.as_raw_fd(), net_handle)
+            {
+                warn!(
+                    "Failed to bind accepted TCP socket to Android network {net_handle}: {e}"
+                );
+            }
+        }
 
         match handshake_connection.recv(config.timeout)? {
             ServerControlPacket::StartStream => (),
@@ -556,12 +614,16 @@ impl SocketConnection {
             _ => con_bail!("Got unexpected packet waiting for stream start"),
         }
 
-        let maybe_udp_socket = if server_ip.is_loopback() {
+        let maybe_udp_socket = if server_addr.ip().is_loopback() {
             None
         } else {
-            udp::bind(CLIENT_PORT, server_ip, SERVER_PORT)
-                .inspect_err(|e| warn!("Failed to create UDP socket, falling back to TCP: {e}"))
-                .ok()
+            udp::bind(
+                CLIENT_PORT,
+                with_port(server_addr, SERVER_PORT),
+                android_net_handle,
+            )
+            .inspect_err(|e| warn!("Failed to create UDP socket, falling back to TCP: {e}"))
+            .ok()
         };
 
         handshake_connection
@@ -661,5 +723,71 @@ impl SocketConnection {
 
     pub fn into_pollers(self) -> (SocketPoller, Option<SocketPoller>) {
         (self.tcp_poller, self.maybe_udp_poller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn canonicalize_socket_addr_handles_v4_mapped_and_scoped_v6() {
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 9944));
+        assert_eq!(canonicalize_socket_addr(v4), v4);
+
+        let mapped_loopback = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            9944,
+            0,
+            0,
+        ));
+        let canonical_loopback = canonicalize_socket_addr(mapped_loopback);
+        assert_eq!(
+            canonical_loopback,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9944))
+        );
+        assert!(canonical_loopback.ip().is_loopback());
+
+        let scoped_v6 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            9944,
+            7,
+            17,
+        ));
+        let canonical_v6 = canonicalize_socket_addr(scoped_v6);
+        assert_eq!(canonical_v6, scoped_v6);
+        match canonical_v6 {
+            SocketAddr::V6(v6) => {
+                assert_eq!(v6.scope_id(), 17);
+                assert_eq!(v6.flowinfo(), 7);
+            }
+            SocketAddr::V4(_) => panic!("expected IPv6 SocketAddr"),
+        }
+    }
+
+    #[test]
+    fn with_port_preserves_scope_id_and_flowinfo() {
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(169, 254, 1, 2), 9944));
+        assert_eq!(
+            with_port(v4, 9943),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(169, 254, 1, 2), 9943))
+        );
+
+        let scoped_v6 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            9944,
+            42,
+            17,
+        ));
+        assert_eq!(
+            with_port(scoped_v6, 9943),
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                9943,
+                42,
+                17,
+            ))
+        );
     }
 }

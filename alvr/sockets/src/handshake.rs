@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
     mem,
-    net::{IpAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -98,20 +98,18 @@ pub struct HandshakeConnection {
 }
 
 pub enum PeerType<'a> {
-    AnyClient(Vec<IpAddr>),
+    AnyClient(Vec<SocketAddr>),
     Server(&'a TcpListener),
 }
 
 impl HandshakeConnection {
-    pub fn connect_to(timeout: Duration, peer: PeerType<'_>) -> ConResult<(Self, IpAddr)> {
-        let socket = match peer {
-            PeerType::AnyClient(ips) => connect_to_client(timeout, &ips, CLIENT_PORT)?,
+    pub fn connect_to(timeout: Duration, peer: PeerType<'_>) -> ConResult<(Self, SocketAddr)> {
+        let (socket, peer_addr) = match peer {
+            PeerType::AnyClient(addrs) => connect_to_client(timeout, &addrs)?,
             PeerType::Server(listener) => accept_from_server(listener, None, timeout)?,
         };
 
-        let peer_ip = socket.peer_addr().to_con()?.ip();
-
-        Ok((Self { inner: socket }, peer_ip))
+        Ok((Self { inner: socket }, peer_addr))
     }
 
     pub fn send<S: Serialize>(&mut self, packet: &S) -> Result<()> {

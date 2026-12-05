@@ -8,13 +8,14 @@ use crate::{
     dashboard::components::{CloseAction, NewVersionPopup, StatisticsTab},
 };
 use alvr_common::{
-    LogEntry,
+    ALVR_VERSION, Language, LogEntry,
+    i18n::{self, tr, tr_with},
     parking_lot::{Condvar, Mutex},
 };
 use alvr_events::EventType;
 use alvr_gui_common::theme;
 use alvr_packets::{ClientConnectionsAction, PathValuePair};
-use alvr_session::SessionConfig;
+use alvr_session::{LanguageSetting, SessionConfig};
 use eframe::egui::{
     self, Align, CentralPanel, Direction, Frame, Layout, Margin, Panel, RichText, Ui,
 };
@@ -77,6 +78,41 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
+    fn build_tab_labels() -> BTreeMap<Tab, &'static str> {
+        [
+            (Tab::Devices, tr("🔌  Devices", "🔌  设备")),
+            (Tab::Statistics, tr("📈  Statistics", "📈  统计")),
+            (Tab::Settings, tr("🔧  Settings", "🔧  设置")),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Tab::Installation, tr("💾  Installation", "💾  安装")),
+            (Tab::Logs, tr("📝  Logs", "📝  日志")),
+            (Tab::Debug, tr("🐞  Debug", "🐞  调试")),
+            (Tab::About, tr("ℹ  About", "ℹ  关于")),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn apply_language(&mut self, language_setting: LanguageSetting, ui: &Ui) {
+        let target_lang = match language_setting {
+            LanguageSetting::System => i18n::detect_system_language(),
+            LanguageSetting::English => Language::En,
+            LanguageSetting::SimplifiedChinese => Language::ZhCn,
+        };
+        if i18n::language() != target_lang {
+            i18n::set_language(target_lang);
+            self.tab_labels = Self::build_tab_labels();
+            self.settings_tab.rebuild_for_language();
+            self.notification_bar.refresh_language();
+            let title = tr_with(
+                || format!("ALVR Dashboard (streamer v{})", *ALVR_VERSION),
+                || format!("ALVR 控制台 (串流端 v{})", *ALVR_VERSION),
+            );
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
     pub fn new(creation_context: &eframe::CreationContext<'_>, data_sources: DataSources) -> Self {
         alvr_gui_common::theme::set_theme(&creation_context.egui_ctx);
 
@@ -88,18 +124,7 @@ impl Dashboard {
             server_restarting: Arc::new(Mutex::new(false)),
             server_restarting_condvar: Arc::new(Condvar::new()),
             selected_tab: Tab::Devices,
-            tab_labels: [
-                (Tab::Devices, "🔌  Devices"),
-                (Tab::Statistics, "📈  Statistics"),
-                (Tab::Settings, "🔧  Settings"),
-                #[cfg(not(target_arch = "wasm32"))]
-                (Tab::Installation, "💾  Installation"),
-                (Tab::Logs, "📝  Logs"),
-                (Tab::Debug, "🐞  Debug"),
-                (Tab::About, "ℹ  About"),
-            ]
-            .into_iter()
-            .collect(),
+            tab_labels: Self::build_tab_labels(),
             connections_tab: DevicesTab::new(),
             statistics_tab: StatisticsTab::new(),
             settings_tab: SettingsTab::new(),
@@ -164,6 +189,8 @@ impl eframe::App for Dashboard {
                 EventType::Session(session) => {
                     let settings = session.to_settings();
 
+                    self.apply_language(settings.extra.language, ui);
+
                     self.connections_tab.update_client_list(&session);
                     self.settings_tab.update_session(&session.session_settings);
                     self.logs_tab.update_settings(&settings);
@@ -199,7 +226,9 @@ impl eframe::App for Dashboard {
                 // todo: find a way to center both vertically and horizontally
                 ui.vertical_centered(|ui| {
                     ui.add_space(100.0);
-                    ui.heading(RichText::new("SteamVR is restarting").size(30.0));
+                    ui.heading(
+                        RichText::new(tr("SteamVR is restarting", "SteamVR 正在重启")).size(30.0),
+                    );
                 });
             });
 
@@ -262,10 +291,10 @@ impl eframe::App for Dashboard {
                             ui.add_space(5.0);
 
                             if connected_to_server {
-                                if ui.button("Restart SteamVR").clicked() {
+                                if ui.button(tr("Restart SteamVR", "重启 SteamVR")).clicked() {
                                     self.restart_steamvr(&mut requests);
                                 }
-                            } else if ui.button("Launch SteamVR").clicked() {
+                            } else if ui.button(tr("Launch SteamVR", "启动 SteamVR")).clicked() {
                                 crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
                             }
 
@@ -278,9 +307,11 @@ impl eframe::App for Dashboard {
                                     |ui| {
                                         ui.label(
                                             if connected_to_server {
-                                                RichText::new("Connected").color(theme::OK_GREEN)
+                                                RichText::new(tr("Connected", "已连接"))
+                                                    .color(theme::OK_GREEN)
                                             } else {
-                                                RichText::new("Disconnected").color(theme::KO_RED)
+                                                RichText::new(tr("Disconnected", "未连接"))
+                                                    .color(theme::KO_RED)
                                             }
                                             .size(13.0),
                                         )

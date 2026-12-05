@@ -82,9 +82,10 @@ void _SetChaperoneArea(float areaWidth, float areaHeight) {
             reinterpret_cast<vr::HmdVector2_t*>(perimeterPoints), 4
         );
         vr::VRChaperoneSetup()->SetWorkingStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
+        vr::VRChaperoneSetup()->SetWorkingSetupStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
         vr::VRChaperoneSetup()->SetWorkingSeatedZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
         vr::VRChaperoneSetup()->SetWorkingPlayAreaSize(areaWidth, areaHeight);
-        vr::VRChaperoneSetup()->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
+        vr::VRChaperoneSetup()->CommitWorkingCopy(vr::EChaperoneConfigFile_Live, false);
     }
 
     auto settings = vr::VRSettings();

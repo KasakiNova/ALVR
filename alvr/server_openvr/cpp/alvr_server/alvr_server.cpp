@@ -473,11 +473,32 @@ void SetBattery(unsigned long long deviceID, float gauge_value, bool is_plugged)
     auto device_it = g_driver_provider.tracked_devices.find(deviceID);
 
     if (device_it != g_driver_provider.tracked_devices.end()) {
-        vr::VRProperties()->SetFloatProperty(
-            device_it->second->prop_container, vr::Prop_DeviceBatteryPercentage_Float, gauge_value
+        auto* device = device_it->second;
+        auto props = vr::VRProperties();
+
+        vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+        const bool had_battery_status = props->GetBoolProperty(
+            device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err
         );
-        vr::VRProperties()->SetBoolProperty(
-            device_it->second->prop_container, vr::Prop_DeviceIsCharging_Bool, is_plugged
+        if (err != vr::TrackedProp_Success || !had_battery_status) {
+            props->SetBoolProperty(
+                device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, true
+            );
+            if (device->object_id != vr::k_unTrackedDeviceIndexInvalid) {
+                auto event_data = vr::VREvent_Data_t {};
+                event_data.property.container = device->prop_container;
+                event_data.property.prop = vr::Prop_DeviceProvidesBatteryStatus_Bool;
+                vr::VRServerDriverHost()->VendorSpecificEvent(
+                    device->object_id, vr::VREvent_PropertyChanged, event_data, 0.
+                );
+            }
+        }
+
+        props->SetFloatProperty(
+            device->prop_container, vr::Prop_DeviceBatteryPercentage_Float, gauge_value
+        );
+        props->SetBoolProperty(
+            device->prop_container, vr::Prop_DeviceIsCharging_Bool, is_plugged
         );
     }
 }

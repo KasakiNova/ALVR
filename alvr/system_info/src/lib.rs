@@ -6,10 +6,45 @@ pub use android::*;
 
 use alvr_common::settings_schema::SettingsSchema;
 use serde::{Deserialize, Serialize};
-use std::fmt::{Display, Formatter};
+use std::{
+    fmt::{Display, Formatter},
+    net::IpAddr,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbNcmNetworkInfo {
+    pub net_handle: u64,
+    pub interface_name: String,
+    pub scope_id: u32,
+    pub addrs: Vec<IpAddr>,
+    pub bandwidth_kbps: Option<u32>,
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn request_usb_ncm() {}
+
+#[cfg(not(target_os = "android"))]
+pub fn release_usb_ncm() {}
+
+#[cfg(not(target_os = "android"))]
+pub fn usb_ncm_network_info() -> Option<UsbNcmNetworkInfo> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn register_usb_ncm_nsd_service(
+    _hostname: &str,
+    _protocol_id: &str,
+    _port: u16,
+    _ncm_addrs: &[IpAddr],
+) {
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn unregister_usb_ncm_nsd_service() {}
 
 pub const PACKAGE_NAME_STORE: &str = "alvr.client";
-pub const PACKAGE_NAME_GITHUB_DEV: &str = "alvr.client.dev";
+pub const PACKAGE_NAME_GITHUB_DEV: &str = "alvr.client.novadev";
 pub const PACKAGE_NAME_GITHUB_STABLE: &str = "alvr.client.stable";
 
 // Platform of the device. It is used to match the VR runtime and enable features conditionally.
@@ -178,6 +213,11 @@ pub fn local_ip() -> std::net::IpAddr {
     use std::net::{IpAddr, Ipv4Addr};
 
     local_ip_address::local_ip().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn init_system_language() -> alvr_common::Language {
+    alvr_common::i18n::language()
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]

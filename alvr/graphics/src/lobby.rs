@@ -6,9 +6,15 @@ use alvr_common::{
 };
 use glyph_brush_layout::{
     FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText, VerticalAlign,
-    ab_glyph::{Font, FontRef, ScaleFont},
+    ab_glyph::{Font, FontArc, FontVec, ScaleFont},
 };
-use std::{f32::consts::FRAC_PI_2, mem, rc::Rc};
+use std::{
+    f32::consts::FRAC_PI_2,
+    fs, mem,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::OnceLock,
+};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
@@ -208,6 +214,237 @@ fn create_pipeline(
     })
 }
 
+const HUD_TEXT_MARGIN: usize = 32;
+
+fn try_load_cjk_font(path: &Path, face_indices: &[u32]) -> Option<FontArc> {
+    let bytes = fs::read(path).ok()?;
+    let (&last, rest) = face_indices.split_last()?;
+    for &index in rest {
+        if let Ok(font) = FontVec::try_from_vec_and_index(bytes.clone(), index)
+            && font.glyph_id('中').0 != 0
+        {
+            return Some(FontArc::new(font));
+        }
+    }
+    FontVec::try_from_vec_and_index(bytes, last)
+        .ok()
+        .filter(|font| font.glyph_id('中').0 != 0)
+        .map(FontArc::new)
+}
+
+fn cjk_font_candidates() -> Vec<(PathBuf, &'static [u32])> {
+    #[cfg(target_os = "android")]
+    {
+        [
+            ("/system/fonts/NotoSansCJK-Regular.ttc", &[2, 0][..]),
+            ("/system/fonts/NotoSansSC-Regular.otf", &[0][..]),
+            ("/system/fonts/NotoSansSC-Regular.ttf", &[0][..]),
+            ("/system/fonts/NotoSansHans-Regular.otf", &[0][..]),
+            ("/system/fonts/SourceHanSansCN-Regular.otf", &[0][..]),
+            ("/system/fonts/MiSans-Regular.ttf", &[0][..]),
+            ("/system/fonts/HarmonyOS_Sans_SC_Regular.ttf", &[0][..]),
+            ("/system/fonts/DroidSansFallback.ttf", &[0][..]),
+            ("/system/fonts/NotoSerifCJK-Regular.ttc", &[2, 0][..]),
+        ]
+        .into_iter()
+        .map(|(path, indices)| (PathBuf::from(path), indices))
+        .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            (
+                "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+                &[0][..],
+            ),
+            (
+                "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
+                &[0][..],
+            ),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJKsc-Regular.otf",
+                &[0][..],
+            ),
+            (
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                &[0][..],
+            ),
+            (
+                "/usr/share/fonts/opentype/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                &[0][..],
+            ),
+            (
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                &[2, 0][..],
+            ),
+            (
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                &[2, 0][..],
+            ),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                &[2, 0][..],
+            ),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", &[0][..]),
+            (
+                "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+                &[0][..],
+            ),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", &[0][..]),
+            (
+                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                &[0][..],
+            ),
+        ]
+        .into_iter()
+        .map(|(path, indices)| (PathBuf::from(path), indices))
+        .collect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let fonts_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        [
+            ("msyh.ttc", &[0][..]),
+            ("msyh.ttf", &[0][..]),
+            ("simhei.ttf", &[0][..]),
+            ("simsun.ttc", &[0][..]),
+            ("Deng.ttf", &[0][..]),
+        ]
+        .into_iter()
+        .map(|(name, indices)| (fonts_dir.join(name), indices))
+        .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        [
+            ("/System/Library/Fonts/PingFang.ttc", &[0][..]),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", &[0][..]),
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", &[0][..]),
+        ]
+        .into_iter()
+        .map(|(path, indices)| (PathBuf::from(path), indices))
+        .collect()
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos"
+    )))]
+    {
+        Vec::new()
+    }
+}
+
+fn load_system_cjk_font() -> Option<FontArc> {
+    if let Some(font) = cjk_font_candidates()
+        .into_iter()
+        .find_map(|(path, indices)| try_load_cjk_font(&path, indices))
+    {
+        return Some(font);
+    }
+
+    #[cfg(target_os = "android")]
+    if let Ok(entries) = fs::read_dir("/system/fonts") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_font =
+                lower.ends_with(".ttc") || lower.ends_with(".otf") || lower.ends_with(".ttf");
+            let is_cjk = lower.contains("cjk")
+                || lower.contains("hans")
+                || lower.contains("fallback")
+                || lower.contains("sanssc")
+                || lower.contains("_sc");
+            if is_font
+                && is_cjk
+                && let Some(font) = try_load_cjk_font(&path, &[2, 0])
+            {
+                return Some(font);
+            }
+        }
+    }
+
+    None
+}
+
+fn hud_fonts() -> &'static [FontArc] {
+    static HUD_FONTS: OnceLock<Vec<FontArc>> = OnceLock::new();
+    HUD_FONTS.get_or_init(|| {
+        let mut fonts = vec![
+            FontArc::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap(),
+        ];
+        if let Some(cjk_font) = load_system_cjk_font() {
+            fonts.push(cjk_font);
+        }
+        fonts
+    })
+}
+
+fn split_text_runs_with<'a>(
+    message: &'a str,
+    has_fallback: bool,
+    in_primary: impl Fn(char) -> bool,
+) -> Vec<SectionText<'a>> {
+    if message.is_empty() {
+        return Vec::new();
+    }
+    if !has_fallback {
+        return vec![SectionText {
+            text: message,
+            scale: FONT_SIZE.into(),
+            font_id: FontId(0),
+        }];
+    }
+
+    let mut sections = Vec::new();
+    let mut run_start = 0;
+    let mut active_font: Option<FontId> = None;
+
+    for (byte_idx, ch) in message.char_indices() {
+        let font_id = if ch.is_whitespace() || ch.is_control() || in_primary(ch) {
+            FontId(0)
+        } else {
+            FontId(1)
+        };
+
+        match active_font {
+            Some(current) if current != font_id => {
+                sections.push(SectionText {
+                    text: &message[run_start..byte_idx],
+                    scale: FONT_SIZE.into(),
+                    font_id: current,
+                });
+                run_start = byte_idx;
+                active_font = Some(font_id);
+            }
+            None => active_font = Some(font_id),
+            Some(_) => {}
+        }
+    }
+
+    if let Some(current) = active_font {
+        sections.push(SectionText {
+            text: &message[run_start..],
+            scale: FONT_SIZE.into(),
+            font_id: current,
+        });
+    }
+
+    sections
+}
+
+fn split_hud_text_runs<'a>(message: &'a str, fonts: &[FontArc]) -> Vec<SectionText<'a>> {
+    let primary = &fonts[0];
+    split_text_runs_with(message, fonts.len() > 1, |ch| primary.glyph_id(ch).0 != 0)
+}
+
 pub struct LobbyViewParams {
     pub swapchain_index: u32,
     pub view_params: ViewParams,
@@ -317,33 +554,34 @@ impl LobbyRenderer {
     }
 
     pub fn update_hud_message(&self, message: &str) {
-        let ubuntu_font =
-            FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
+        let fonts = hud_fonts();
+        let sections = split_hud_text_runs(message, fonts);
 
         let section_glyphs = Layout::default()
             .h_align(HorizontalAlign::Center)
             .v_align(VerticalAlign::Center)
             .calculate_glyphs(
-                &[&ubuntu_font],
+                fonts,
                 &SectionGeometry {
                     screen_position: (
                         HUD_TEXTURE_SIDE as f32 / 2_f32,
                         HUD_TEXTURE_SIDE as f32 / 2_f32,
                     ),
-                    ..Default::default()
+                    bounds: (
+                        (HUD_TEXTURE_SIDE - HUD_TEXT_MARGIN * 2) as f32,
+                        (HUD_TEXTURE_SIDE - HUD_TEXT_MARGIN * 2) as f32,
+                    ),
                 },
-                &[SectionText {
-                    text: message,
-                    scale: FONT_SIZE.into(),
-                    font_id: FontId(0),
-                }],
+                &sections,
             );
-
-        let scaled_font = ubuntu_font.as_scaled(FONT_SIZE);
 
         let mut buffer = vec![0; HUD_TEXTURE_SIDE * HUD_TEXTURE_SIDE * 4];
 
         for section_glyph in section_glyphs {
+            let Some(font) = fonts.get(section_glyph.font_id.0) else {
+                continue;
+            };
+            let scaled_font = font.as_scaled(FONT_SIZE);
             if let Some(outlined) = scaled_font.outline_glyph(section_glyph.glyph) {
                 let bounds = outlined.px_bounds();
 
@@ -615,5 +853,36 @@ impl LobbyRenderer {
         }
 
         self.context.queue.submit(Some(encoder.finish()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_runs_handles_empty_and_single_font() {
+        assert!(split_text_runs_with("", true, |ch| ch.is_ascii()).is_empty());
+
+        let runs = split_text_runs_with("ALVR 主机名", false, |ch| ch.is_ascii());
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "ALVR 主机名");
+        assert_eq!(runs[0].font_id, FontId(0));
+    }
+
+    #[test]
+    fn split_runs_alternates_primary_and_fallback_fonts() {
+        let message = "ALVR v21\n主机名: 1234.client.local.\n正在搜索串流端...";
+        let runs = split_text_runs_with(message, true, |ch| ch.is_ascii());
+
+        let expected: Vec<(&str, FontId)> = vec![
+            ("ALVR v21\n", FontId(0)),
+            ("主机名", FontId(1)),
+            (": 1234.client.local.\n", FontId(0)),
+            ("正在搜索串流端", FontId(1)),
+            ("...", FontId(0)),
+        ];
+        let actual: Vec<(&str, FontId)> = runs.iter().map(|s| (s.text, s.font_id)).collect();
+        assert_eq!(actual, expected);
     }
 }

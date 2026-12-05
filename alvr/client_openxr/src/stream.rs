@@ -532,6 +532,7 @@ fn stream_input_loop(
     let mut last_view_params = [ViewParams::DUMMY; 2];
 
     let mut deadline = Instant::now();
+    let mut battery_deadline = Instant::now();
     let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
     while running.value() {
         let int_ctx_lock = interaction_ctx.read();
@@ -636,7 +637,23 @@ fn stream_input_loop(
             device_motions.append(&mut interaction::get_bd_motion_trackers(source, now));
         }
 
+        let controller_batteries = if Instant::now() >= battery_deadline {
+            battery_deadline = Instant::now() + Duration::from_secs(5);
+            Some(int_ctx.get_controller_batteries())
+        } else {
+            None
+        };
+
         drop(int_ctx_lock);
+
+        if let Some([left_battery, right_battery]) = controller_batteries {
+            if let Some(battery) = left_battery {
+                core_ctx.send_battery(*HAND_LEFT_ID, battery.gauge_value, battery.is_plugged);
+            }
+            if let Some(battery) = right_battery {
+                core_ctx.send_battery(*HAND_RIGHT_ID, battery.gauge_value, battery.is_plugged);
+            }
+        }
 
         // Even though the server is already adding the motion-to-photon latency, here we use
         // target_time as the poll_timestamp to compensate for the fact that video frames are sent

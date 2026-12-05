@@ -25,14 +25,21 @@ pub fn prepare_x264_windows(deps_path: &Path) {
 
     let destination = deps_path.join("x264");
 
-    command::download_and_extract_zip(
-        &format!(
-            "{}/{VERSION}.r{REVISION}/libx264_{VERSION}.r{REVISION}_msvc16.zip",
-            "https://github.com/ShiftMediaProject/x264/releases/download",
-        ),
-        &destination,
-    )
-    .unwrap();
+    if destination.join("include/x264.h").is_file()
+        && destination.join("lib/x64/x264.lib").is_file()
+    {
+        println!("x264 already present at {}, skipping download.", destination.display());
+    } else {
+        sh.remove_path(&destination).ok();
+        command::download_and_extract_zip(
+            &format!(
+                "{}/{VERSION}.r{REVISION}/libx264_{VERSION}.r{REVISION}_msvc16.zip",
+                "https://github.com/ShiftMediaProject/x264/releases/download",
+            ),
+            &destination,
+        )
+        .unwrap();
+    }
 
     fs::write(
         afs::deps_dir().join("x264.pc"),
@@ -58,6 +65,22 @@ Cflags: -I${{includedir}}
 }
 
 pub fn prepare_ffmpeg_windows(deps_path: &Path) {
+    let final_path = deps_path.join("ffmpeg");
+    if final_path.join("include").is_dir()
+        && final_path.join("bin").is_dir()
+        && final_path.join("lib").is_dir()
+    {
+        println!(
+            "FFmpeg already present at {}, skipping download.",
+            final_path.display()
+        );
+        return;
+    }
+
+    let extracted_dir = deps_path.join("ffmpeg-n8.1-latest-win64-gpl-shared-8.1");
+    let _ = fs::remove_dir_all(&final_path);
+    let _ = fs::remove_dir_all(&extracted_dir);
+
     command::download_and_extract_zip(
         &format!(
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{}",
@@ -67,11 +90,7 @@ pub fn prepare_ffmpeg_windows(deps_path: &Path) {
     )
     .unwrap();
 
-    fs::rename(
-        deps_path.join("ffmpeg-n8.1-latest-win64-gpl-shared-8.1"),
-        deps_path.join("ffmpeg"),
-    )
-    .unwrap();
+    fs::rename(extracted_dir, final_path).unwrap();
 }
 
 fn prepare_libvpl_windows(deps_path: &Path) {
@@ -79,17 +98,39 @@ fn prepare_libvpl_windows(deps_path: &Path) {
 
     const VERSION: &str = "2.15.0";
 
-    command::download_and_extract_zip(
-        &format!("https://github.com/intel/libvpl/archive/refs/tags/v{VERSION}.zip"),
-        deps_path,
-    )
-    .unwrap();
-
     let final_path = deps_path.join("libvpl");
-
-    fs::rename(deps_path.join(format!("libvpl-{VERSION}")), &final_path).unwrap();
-
     let install_prefix = final_path.join("alvr_build");
+
+    if install_prefix.join("include/vpl/mfx.h").is_file()
+        && install_prefix.join("bin/libvpl.dll").is_file()
+        && install_prefix.join("lib/vpl.lib").is_file()
+    {
+        println!(
+            "libvpl already built at {}, skipping download and build.",
+            install_prefix.display()
+        );
+        return;
+    }
+
+    if !final_path.join("CMakeLists.txt").is_file() {
+        let extracted_dir = deps_path.join(format!("libvpl-{VERSION}"));
+        let _ = fs::remove_dir_all(&final_path);
+        let _ = fs::remove_dir_all(&extracted_dir);
+
+        command::download_and_extract_zip(
+            &format!("https://github.com/intel/libvpl/archive/refs/tags/v{VERSION}.zip"),
+            deps_path,
+        )
+        .unwrap();
+
+        fs::rename(extracted_dir, &final_path).unwrap();
+    } else {
+        println!(
+            "libvpl source already present at {}, skipping download.",
+            final_path.display()
+        );
+    }
+
     let _push_guard = sh.push_dir(final_path);
 
     cmd!(
@@ -110,8 +151,7 @@ pub fn prepare_windows_deps(skip_admin_priv: bool) {
     let sh = Shell::new().unwrap();
 
     let deps_path = afs::deps_dir().join("windows");
-    sh.remove_path(&deps_path).ok();
-    sh.create_dir(&deps_path).unwrap();
+    fs::create_dir_all(&deps_path).unwrap();
 
     if !skip_admin_priv {
         choco_install(&sh, &["zip", "unzip", "llvm", "pkgconfiglite", "cmake"]).unwrap();
@@ -124,11 +164,8 @@ pub fn prepare_windows_deps(skip_admin_priv: bool) {
 }
 
 pub fn prepare_linux_deps(enable_nvenc: bool) {
-    let sh = Shell::new().unwrap();
-
     let deps_path = afs::deps_dir().join("linux");
-    sh.remove_path(&deps_path).ok();
-    sh.create_dir(&deps_path).unwrap();
+    fs::create_dir_all(&deps_path).unwrap();
 
     build_x264_linux(&deps_path);
     prepare_vulkan_headers(&deps_path);
@@ -138,6 +175,19 @@ pub fn prepare_linux_deps(enable_nvenc: bool) {
 pub fn build_x264_linux(deps_path: &Path) {
     let sh = Shell::new().unwrap();
 
+    let final_path = deps_path.join("x264");
+    if final_path.join("alvr_build/lib").is_dir() {
+        println!(
+            "x264 already built at {}, skipping download and build.",
+            final_path.display()
+        );
+        return;
+    }
+
+    let extracted_dir = deps_path.join("x264-c196240409e4d7c01b47448d93b1f9683aaa7cf7");
+    let _ = fs::remove_dir_all(&final_path);
+    let _ = fs::remove_dir_all(&extracted_dir);
+
     // x264 0.164
     command::download_and_extract_tar(
         "https://code.videolan.org/videolan/x264/-/archive/c196240409e4d7c01b47448d93b1f9683aaa7cf7/x264-c196240409e4d7c01b47448d93b1f9683aaa7cf7.tar.bz2",
@@ -145,13 +195,7 @@ pub fn build_x264_linux(deps_path: &Path) {
     )
     .unwrap();
 
-    let final_path = deps_path.join("x264");
-
-    fs::rename(
-        deps_path.join("x264-c196240409e4d7c01b47448d93b1f9683aaa7cf7"),
-        &final_path,
-    )
-    .unwrap();
+    fs::rename(extracted_dir, &final_path).unwrap();
 
     let flags = ["--enable-static", "--disable-cli", "--enable-pic"];
 
@@ -174,20 +218,30 @@ pub fn prepare_vulkan_headers(deps_path: &Path) {
     let dest = deps_path.join("vulkan-headers");
     let include_dir = dest.join("include");
 
-    command::download_and_extract_zip(
-        &format!("https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v{VERSION}.zip"),
-        &dest,
-    )
-    .unwrap();
+    if include_dir.join("vulkan/vulkan.h").is_file() {
+        println!(
+            "Vulkan headers already present at {}, skipping download.",
+            dest.display()
+        );
+    } else {
+        let _ = fs::remove_dir_all(&dest);
+        command::download_and_extract_zip(
+            &format!(
+                "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v{VERSION}.zip"
+            ),
+            &dest,
+        )
+        .unwrap();
 
-    fs::rename(
-        dest.join(format!("Vulkan-Headers-{VERSION}")),
-        dest.join("src"),
-    )
-    .unwrap();
+        fs::rename(
+            dest.join(format!("Vulkan-Headers-{VERSION}")),
+            dest.join("src"),
+        )
+        .unwrap();
 
-    // Move the include dir up so it's at vulkan-headers/include/vulkan/vulkan.h
-    fs::rename(dest.join("src/include"), &include_dir).unwrap();
+        // Move the include dir up so it's at vulkan-headers/include/vulkan/vulkan.h
+        fs::rename(dest.join("src/include"), &include_dir).unwrap();
+    }
 
     // Write a vulkan.pc so pkg-config finds it at the right version
     let pc_dir = dest.join("lib/pkgconfig");
@@ -214,15 +268,26 @@ pub fn build_ffmpeg_linux(enable_nvenc: bool, deps_path: &Path) {
 
     let sh = Shell::new().unwrap();
 
+    let final_path = deps_path.join("ffmpeg");
+    if final_path.join("alvr_build/lib").is_dir() {
+        println!(
+            "FFmpeg already built at {}, skipping download and build.",
+            final_path.display()
+        );
+        return;
+    }
+
+    let extracted_dir = deps_path.join("FFmpeg-n8.1");
+    let _ = fs::remove_dir_all(&final_path);
+    let _ = fs::remove_dir_all(&extracted_dir);
+
     command::download_and_extract_zip(
         "https://codeload.github.com/FFmpeg/FFmpeg/zip/n8.1",
         deps_path,
     )
     .unwrap();
 
-    let final_path = deps_path.join("ffmpeg");
-
-    fs::rename(deps_path.join("FFmpeg-n8.1"), &final_path).unwrap();
+    fs::rename(extracted_dir, &final_path).unwrap();
 
     let flags = [
         "--enable-gpl",
@@ -351,17 +416,26 @@ pub fn prepare_server_deps(
 
 fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
     fn get_openxr_loader(name: &str, url: &str, source_dir: &str) {
+        let destination_dir = afs::deps_dir().join("android_openxr/arm64-v8a");
+        let loader_path = destination_dir.join(format!("libopenxr_loader{name}.so"));
+        if loader_path.is_file() {
+            println!(
+                "OpenXR loader already present at {}, skipping download.",
+                loader_path.display()
+            );
+            return;
+        }
+
         let sh = Shell::new().unwrap();
-        let temp_dir = afs::build_dir().join("temp_download");
+        let temp_dir = afs::deps_dir().join("extract_tmp");
         sh.remove_path(&temp_dir).ok();
         sh.create_dir(&temp_dir).unwrap();
-        let destination_dir = afs::deps_dir().join("android_openxr/arm64-v8a");
         fs::create_dir_all(&destination_dir).unwrap();
 
         command::download_and_extract_zip(url, &temp_dir).unwrap();
         fs::copy(
             temp_dir.join(source_dir).join("libopenxr_loader.so"),
-            destination_dir.join(format!("libopenxr_loader{name}.so")),
+            loader_path,
         )
         .unwrap();
         fs::remove_dir_all(&temp_dir).ok();

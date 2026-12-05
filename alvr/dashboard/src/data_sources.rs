@@ -1,6 +1,8 @@
 use crate::dashboard::ServerRequest;
 use alvr_common::{
-    ALVR_VERSION, RelaxedAtomic, debug, error, info,
+    ALVR_VERSION, RelaxedAtomic, debug, error,
+    i18n::{tr, tr_with},
+    info,
     parking_lot::Mutex,
     semver::{Version, VersionReq},
     warn,
@@ -193,7 +195,9 @@ impl DataSources {
                         let message = version_data
                             .get("body")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("Error parsing release body");
+                            .unwrap_or_else(|| {
+                                tr("Error parsing release body", "解析更新日志失败")
+                            });
 
                         report_event_local(
                             &context,
@@ -242,7 +246,13 @@ impl DataSources {
                                 }
                                 ServerRequest::SetSessionValues(values) => {
                                     if let Err(e) = session_manager.set_session_values(values) {
-                                        error!("Failed to set session value: {e}")
+                                        error!(
+                                            "{}",
+                                            tr_with(
+                                                || format!("Failed to set session value: {e}"),
+                                                || format!("设置会话参数失败：{e}"),
+                                            )
+                                        )
                                     }
 
                                     report_session_local(&context, &events_sender, session_manager);
@@ -257,9 +267,23 @@ impl DataSources {
                                         FirewallRulesAction::Add,
                                         &filesystem_layout,
                                     ) {
-                                        error!("Failed to add firewall rules! code: {e}");
+                                        error!(
+                                            "{}",
+                                            tr_with(
+                                                || format!(
+                                                    "Failed to add firewall rules! code: {e}"
+                                                ),
+                                                || format!("添加防火墙规则失败！错误码：{e}"),
+                                            )
+                                        );
                                     } else {
-                                        info!("Successfully added firewall rules!");
+                                        info!(
+                                            "{}",
+                                            tr(
+                                                "Successfully added firewall rules!",
+                                                "已成功添加防火墙规则！",
+                                            )
+                                        );
                                     }
                                 }
                                 ServerRequest::RemoveFirewallRules => {
@@ -267,9 +291,23 @@ impl DataSources {
                                         FirewallRulesAction::Remove,
                                         &filesystem_layout,
                                     ) {
-                                        error!("Failed to remove firewall rules! code: {e}");
+                                        error!(
+                                            "{}",
+                                            tr_with(
+                                                || format!(
+                                                    "Failed to remove firewall rules! code: {e}"
+                                                ),
+                                                || format!("移除防火墙规则失败！错误码：{e}"),
+                                            )
+                                        );
                                     } else {
-                                        info!("Successfully removed firewall rules!");
+                                        info!(
+                                            "{}",
+                                            tr(
+                                                "Successfully removed firewall rules!",
+                                                "已成功移除防火墙规则！",
+                                            )
+                                        );
                                     }
                                 }
                                 ServerRequest::RegisterAlvrDriver => {
@@ -312,11 +350,21 @@ impl DataSources {
                                 | ServerRequest::StartRecording
                                 | ServerRequest::StopRecording => {
                                     warn!(
-                                        "Cannot perform action, streamer (SteamVR) is not connected."
+                                        "{}",
+                                        tr(
+                                            "Cannot perform action, streamer (SteamVR) is not connected.",
+                                            "无法执行操作，串流端 (SteamVR) 未连接。",
+                                        )
                                     )
                                 }
                                 ServerRequest::RestartSteamvr | ServerRequest::ShutdownSteamvr => {
-                                    warn!("Streamer not launched, can't signal SteamVR shutdown")
+                                    warn!(
+                                        "{}",
+                                        tr(
+                                            "Streamer not launched, can't signal SteamVR shutdown",
+                                            "串流端未启动，无法发送关闭 SteamVR 信号",
+                                        )
+                                    )
                                 }
                             }
                         } else {
@@ -482,7 +530,15 @@ impl DataSources {
 
                         if !matches {
                             error!(
-                                "Server version mismatch: found {version}. Please remove all previous ALVR installations"
+                                "{}",
+                                tr_with(
+                                    || format!(
+                                        "Server version mismatch: found {version}. Please remove all previous ALVR installations"
+                                    ),
+                                    || format!(
+                                        "串流端版本不匹配：检测到 {version}。请先卸载所有旧版 ALVR"
+                                    ),
+                                )
                             );
                         }
 
@@ -494,12 +550,12 @@ impl DataSources {
                     {
                         let mut session_source_lock = session_source.lock();
                         if connected && matches!(*session_source_lock, SessionSource::Local(_)) {
-                            info!("Server connected");
+                            info!("{}", tr("Server connected", "已连接到串流端"));
                             *session_source_lock = SessionSource::Remote;
                         } else if !connected
                             && matches!(*session_source_lock, SessionSource::Remote)
                         {
-                            info!("Server disconnected");
+                            info!("{}", tr("Server disconnected", "与串流端断开连接"));
                             *session_source_lock =
                                 SessionSource::Local(Box::new(get_local_session_source()));
                         }

@@ -35,7 +35,7 @@ pub fn crate_dir(name: &str) -> PathBuf {
 }
 
 pub fn deps_dir() -> PathBuf {
-    workspace_dir().join("deps")
+    workspace_dir().join("tmp")
 }
 
 pub fn build_dir() -> PathBuf {

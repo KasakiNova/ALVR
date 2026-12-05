@@ -2,16 +2,22 @@ use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 use alvr_common::{
     DeviceMotion, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
     glam::{Quat, UVec2, Vec3},
+    i18n::{tr, tr_with},
     parking_lot::RwLock,
 };
 use alvr_packets::{FaceData, TrackingData};
 use alvr_session::CodecType;
 use eframe::{
     Frame, NativeOptions,
-    egui::{CentralPanel, RichText, Slider, Ui, ViewportBuilder},
+    egui::{
+        CentralPanel, Context, FontData, FontDefinitions, FontFamily, RichText, Slider, Ui,
+        ViewportBuilder,
+    },
 };
 use std::{
     f32::consts::{FRAC_PI_2, PI},
+    fs,
+    path::PathBuf,
     sync::{
         Arc,
         mpsc::{self, TryRecvError},
@@ -101,30 +107,47 @@ impl eframe::App for Window {
             ui.vertical_centered(|ui| {
                 ui.heading(RichText::new(&self.output.hud_message));
             });
-            ui.label(format!("Connected: {}", self.output.connected));
-            ui.label(format!("FPS: {}", self.output.fps));
-            ui.label(format!("View resolution: {}", self.output.resolution));
-            ui.label(format!("Codec: {:?}", self.output.decoder_codec));
+            ui.label(tr_with(
+                || format!("Connected: {}", self.output.connected),
+                || {
+                    format!(
+                        "已连接: {}",
+                        if self.output.connected { "是" } else { "否" }
+                    )
+                },
+            ));
+            ui.label(format!("{}: {}", tr("FPS", "帧率 (FPS)"), self.output.fps));
             ui.label(format!(
-                "Current frame: {:?}",
+                "{}: {}",
+                tr("View resolution", "视图分辨率"),
+                self.output.resolution
+            ));
+            ui.label(format!(
+                "{}: {:?}",
+                tr("Codec", "编解码器"),
+                self.output.decoder_codec
+            ));
+            ui.label(format!(
+                "{}: {:?}",
+                tr("Current frame", "当前帧"),
                 self.output.current_frame_timestamp
             ));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label("Height:");
+                ui.label(tr("Height:", "高度:"));
                 ui.add(Slider::new(&mut input.height, 0.0..=2.0));
             });
             ui.horizontal(|ui| {
-                ui.label("Yaw:");
+                ui.label(tr("Yaw:", "偏航角 (Yaw):"));
                 ui.add(Slider::new(&mut input.yaw, -PI..=PI));
             });
             ui.horizontal(|ui| {
-                ui.label("Pitch:");
+                ui.label(tr("Pitch:", "俯仰角 (Pitch):"));
                 ui.add(Slider::new(&mut input.pitch, -FRAC_PI_2..=FRAC_PI_2));
             });
             ui.checkbox(
                 &mut input.use_random_orientation,
-                "Use randomized orientation offset",
+                tr("Use randomized orientation offset", "使用随机朝向偏移"),
             );
         });
 
@@ -298,6 +321,81 @@ fn client_thread(
     // client_core_context destroy is called here on drop
 }
 
+fn configure_cjk_fonts(ctx: &Context) {
+    let candidates: Vec<(PathBuf, u32)> = {
+        #[cfg(target_os = "windows")]
+        {
+            let fonts_dir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("Fonts");
+            [
+                ("msyh.ttc", 0),
+                ("msyh.ttf", 0),
+                ("simhei.ttf", 0),
+                ("simsun.ttc", 0),
+                ("Deng.ttf", 0),
+            ]
+            .into_iter()
+            .map(|(name, idx)| (fonts_dir.join(name), idx))
+            .collect()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            [
+                ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
+                ("/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf", 0),
+                ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+                ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+                ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+                ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            ]
+            .into_iter()
+            .map(|(path, idx)| (PathBuf::from(path), idx))
+            .collect()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            [
+                ("/System/Library/Fonts/PingFang.ttc", 0),
+                ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+                ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+            ]
+            .into_iter()
+            .map(|(path, idx)| (PathBuf::from(path), idx))
+            .collect()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            Vec::new()
+        }
+    };
+
+    let Some((bytes, index)) = candidates
+        .into_iter()
+        .find_map(|(path, idx)| fs::read(path).ok().map(|bytes| (bytes, idx)))
+    else {
+        return;
+    };
+
+    let mut font_data = FontData::from_owned(bytes);
+    font_data.index = index;
+
+    let mut fonts = FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("cjk".to_owned(), Arc::new(font_data));
+
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            let insert_idx = usize::min(1, list.len());
+            list.insert(insert_idx, "cjk".to_owned());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 fn main() {
     env_logger::init();
 
@@ -309,12 +407,15 @@ fn main() {
     });
 
     eframe::run_native(
-        "Mock client",
+        tr("Mock client", "ALVR 模拟客户端"),
         NativeOptions {
             viewport: ViewportBuilder::default().with_inner_size((400.0, 400.0)),
             ..Default::default()
         },
-        Box::new(|_| Ok(Box::new(Window::new(input_sender, output_receiver)))),
+        Box::new(|cc| {
+            configure_cjk_fonts(&cc.egui_ctx);
+            Ok(Box::new(Window::new(input_sender, output_receiver)))
+        }),
     )
     .ok();
 

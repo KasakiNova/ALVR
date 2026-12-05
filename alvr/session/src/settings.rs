@@ -1403,6 +1403,12 @@ TCP: Slower than UDP, but more stable. Pick this if you experience video or audi
     pub client_discovery: Switch<DiscoveryConfig>,
 
     #[schema(strings(
+        display_name = "Enable USB NCM",
+        help = "When enabled, wired connections use USB NCM direct networking (native UDP, lower latency, no ADB port forwarding; requires allowing USB connections for apps on Meta Quest). When disabled, falls back to legacy ADB port forwarding."
+    ))]
+    pub enable_usb_ncm: bool,
+
+    #[schema(strings(
         help = r#"Which release type of client should ALVR look for when establishing a wired connection."#
     ))]
     pub wired_client_type: ClientFlavor,
@@ -1612,8 +1618,24 @@ pub struct NewVersionPopupConfig {
     pub hide_while_version: String,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LanguageSetting {
+    #[schema(strings(display_name = "System default"))]
+    System,
+    #[schema(strings(display_name = "English"))]
+    English,
+    #[schema(strings(display_name = "Simplified Chinese"))]
+    SimplifiedChinese,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct ExtraConfig {
+    #[schema(strings(
+        display_name = "Language",
+        help = "Select the interface language. \"System default\" follows the OS language (Simplified Chinese or English, falling back to English for unsupported languages)."
+    ))]
+    pub language: LanguageSetting,
+
     #[schema(strings(display_name = "SteamVR Launcher"))]
     pub steamvr_launcher: SteamvrLauncher,
     pub capture: CaptureConfig,
@@ -2211,6 +2233,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     auto_trust_clients: cfg!(debug_assertions),
                 },
             },
+            enable_usb_ncm: true,
             wired_client_type: ClientFlavorDefault {
                 Custom: "alvr.client".to_owned(),
                 variant: if alvr_common::is_stable() {
@@ -2251,6 +2274,9 @@ pub fn session_settings_default() -> SettingsDefault {
             statistics_history_size: 256,
         },
         extra: ExtraConfigDefault {
+            language: LanguageSettingDefault {
+                variant: LanguageSettingDefaultVariant::System,
+            },
             logging: LoggingConfigDefault {
                 client_log_report_level: SwitchDefault {
                     enabled: true,

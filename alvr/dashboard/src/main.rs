@@ -29,8 +29,7 @@ fn get_filesystem_layout() -> afs::Layout {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    use alvr_common::ALVR_VERSION;
-    use alvr_common::info;
+    use alvr_common::{ALVR_VERSION, i18n::tr_with, info};
     use alvr_filesystem as afs;
     use eframe::{
         NativeOptions,
@@ -52,8 +51,14 @@ fn main() {
             && other_path != self_path
         {
             info!(
-                "Killing other dashboard process with path {}",
-                other_path.display()
+                "{}",
+                tr_with(
+                    || format!(
+                        "Killing other dashboard process with path {}",
+                        other_path.display()
+                    ),
+                    || format!("正在终止另一个控制台进程：{}", other_path.display()),
+                )
             );
             proc.kill();
         }
@@ -85,7 +90,10 @@ fn main() {
     }
 
     eframe::run_native(
-        &format!("ALVR Dashboard (streamer v{})", *ALVR_VERSION),
+        &tr_with(
+            || format!("ALVR Dashboard (streamer v{})", *ALVR_VERSION),
+            || format!("ALVR 控制台 (串流端 v{})", *ALVR_VERSION),
+        ),
         NativeOptions {
             viewport: ViewportBuilder::default()
                 .with_app_id("alvr.dashboard")

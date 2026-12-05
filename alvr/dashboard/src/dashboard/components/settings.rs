@@ -3,8 +3,9 @@ use super::{
     presets::{PresetControl, builtin_schema},
 };
 use crate::dashboard::ServerRequest;
+use alvr_common::i18n::tr;
 use alvr_gui_common::{DisplayString, theme};
-use alvr_session::{SessionSettings, Settings};
+use alvr_session::SessionSettings;
 use eframe::egui::{Align, Frame, Grid, Layout, RichText, ScrollArea, Ui};
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
@@ -39,19 +40,20 @@ pub struct SettingsTab {
 }
 
 impl SettingsTab {
-    pub fn new() -> Self {
+    fn build_top_level_entries() -> Vec<TopLevelEntry> {
         let nesting_info = NestingInfo {
             path: vec!["session_settings".into()],
             indentation_level: 0,
         };
-        let schema = Settings::schema(alvr_session::session_settings_default());
+        let schema =
+            alvr_session::localized_settings_schema(alvr_session::session_settings_default());
 
         // Top level node must be a section
         let SchemaNode::Section { entries, .. } = schema else {
             unreachable!();
         };
 
-        let top_level_entries = entries
+        entries
             .into_iter()
             .map(|entry| {
                 let id = entry.name;
@@ -65,8 +67,10 @@ impl SettingsTab {
                     control: SettingControl::new(nesting_info, entry.content),
                 }
             })
-            .collect();
+            .collect()
+    }
 
+    pub fn new() -> Self {
         Self {
             selected_top_tab_id: "presets".into(),
             resolution_preset: PresetControl::new(builtin_schema::resolution_schema()),
@@ -80,9 +84,38 @@ impl SettingsTab {
                 builtin_schema::hand_tracking_interaction_schema(),
             ),
             eye_face_tracking_preset: PresetControl::new(builtin_schema::eye_face_tracking_schema()),
-            top_level_entries,
+            top_level_entries: Self::build_top_level_entries(),
             session_settings_json: None,
             last_update_instant: Instant::now(),
+        }
+    }
+
+    pub fn rebuild_for_language(&mut self) {
+        self.resolution_preset = PresetControl::new(builtin_schema::resolution_schema());
+        self.framerate_preset = PresetControl::new(builtin_schema::framerate_schema());
+        self.encoder_preset = PresetControl::new(builtin_schema::encoder_preset_schema());
+        self.foveation_preset = PresetControl::new(builtin_schema::foveation_preset_schema());
+        self.codec_preset = PresetControl::new(builtin_schema::codec_preset_schema());
+        self.game_audio_preset = PresetControl::new(builtin_schema::game_audio_schema());
+        self.microphone_preset = PresetControl::new(builtin_schema::microphone_schema());
+        self.hand_tracking_interaction_preset =
+            PresetControl::new(builtin_schema::hand_tracking_interaction_schema());
+        self.eye_face_tracking_preset =
+            PresetControl::new(builtin_schema::eye_face_tracking_schema());
+        self.top_level_entries = Self::build_top_level_entries();
+
+        if let Some(settings_json) = &self.session_settings_json {
+            self.resolution_preset.update_session_settings(settings_json);
+            self.framerate_preset.update_session_settings(settings_json);
+            self.encoder_preset.update_session_settings(settings_json);
+            self.foveation_preset.update_session_settings(settings_json);
+            self.codec_preset.update_session_settings(settings_json);
+            self.game_audio_preset.update_session_settings(settings_json);
+            self.microphone_preset.update_session_settings(settings_json);
+            self.hand_tracking_interaction_preset
+                .update_session_settings(settings_json);
+            self.eye_face_tracking_preset
+                .update_session_settings(settings_json);
         }
     }
 
@@ -131,7 +164,7 @@ impl SettingsTab {
                         ui.selectable_value(
                             &mut self.selected_top_tab_id,
                             "presets".into(),
-                            RichText::new("Presets").raised().size(15.0),
+                            RichText::new(tr("Presets", "预设")).raised().size(15.0),
                         );
                         for entry in &mut self.top_level_entries {
                             ui.selectable_value(

@@ -9,7 +9,9 @@ use crate::{
 };
 use alvr_common::{
     ALVR_VERSION, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
-    dbg_connection, debug, error, info,
+    dbg_connection, debug, error,
+    i18n::{tr, tr_with},
+    info,
     parking_lot::{Condvar, Mutex, RwLock},
     wait_rwlock, warn,
 };
@@ -26,6 +28,7 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
+    net::SocketAddr,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -36,16 +39,44 @@ use crate::audio;
 #[cfg(not(target_os = "android"))]
 use alvr_audio as audio;
 
-const INITIAL_MESSAGE: &str = concat!(
-    "Searching for streamer...\n",
-    "Open ALVR on your PC then click \"Trust\"\n",
-    "next to the device entry",
-);
-const SUCCESS_CONNECT_MESSAGE: &str = "Successful connection!\nPlease wait...";
-const STREAM_STARTING_MESSAGE: &str = "The stream will begin soon\nPlease wait...";
-const SERVER_RESTART_MESSAGE: &str = "The streamer is restarting\nPlease wait...";
-const SERVER_DISCONNECTED_MESSAGE: &str = "The streamer has disconnected.";
-const CONNECTION_TIMEOUT_MESSAGE: &str = "Connection timeout.";
+fn initial_message() -> &'static str {
+    tr(
+        concat!(
+            "Searching for streamer...\n",
+            "Open ALVR on your PC then click \"Trust\"\n",
+            "next to the device entry",
+        ),
+        concat!(
+            "正在搜索串流端...\n",
+            "请在电脑端打开 ALVR，\n",
+            "然后点击设备条目旁的“信任”",
+        ),
+    )
+}
+fn success_connect_message() -> &'static str {
+    tr(
+        "Successful connection!\nPlease wait...",
+        "连接成功！\n请稍候...",
+    )
+}
+fn stream_starting_message() -> &'static str {
+    tr(
+        "The stream will begin soon\nPlease wait...",
+        "串流即将开始\n请稍候...",
+    )
+}
+fn server_restart_message() -> &'static str {
+    tr(
+        "The streamer is restarting\nPlease wait...",
+        "串流端正在重启\n请稍候...",
+    )
+}
+fn server_disconnected_message() -> &'static str {
+    tr("The streamer has disconnected.", "串流端已断开连接。")
+}
+fn connection_timeout_message() -> &'static str {
+    tr("Connection timeout.", "连接超时。")
+}
 
 const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -71,8 +102,9 @@ pub struct ConnectionContext {
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
+    let hostname_label = tr("hostname", "主机名");
     let message = format!(
-        "ALVR v{}\nhostname: {}\nIP: {}\n\n{message}",
+        "ALVR v{}\n{hostname_label}: {}\nIP: {}\n\n{message}",
         *ALVR_VERSION,
         Config::load().hostname,
         alvr_system_info::local_ip(),
@@ -95,7 +127,7 @@ pub fn connection_lifecycle_loop(
 ) {
     dbg_connection!("connection_lifecycle_loop: Begin");
 
-    set_hud_message(&event_queue, INITIAL_MESSAGE);
+    set_hud_message(&event_queue, initial_message());
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         if *lifecycle_state.read() == LifecycleState::Resumed {
@@ -105,7 +137,10 @@ pub fn connection_lifecycle_loop(
                 Arc::clone(&lifecycle_state),
                 Arc::clone(&event_queue),
             ) {
-                let message = format!("Connection error:\n{e}\nCheck the PC for more details");
+                let message = tr_with(
+                    || format!("Connection error:\n{e}\nCheck the PC for more details"),
+                    || format!("连接错误:\n{e}\n请在电脑端查看详情"),
+                );
                 set_hud_message(&event_queue, &message);
                 error!("Connection error: {e}");
             }
@@ -130,11 +165,12 @@ fn connection_pipeline(
 ) -> ConResult {
     dbg_connection!("connection_pipeline: Begin");
 
-    let (mut handshake_connection, server_ip) = {
+    let (mut handshake_connection, server_addr) = {
         let config = Config::load();
         let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
         let listener_socket =
             alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
+        let mut last_hud_ip = alvr_system_info::local_ip();
 
         loop {
             if *lifecycle_state.write() != LifecycleState::Resumed {
@@ -143,11 +179,17 @@ fn connection_pipeline(
 
             announcer_socket.announce().ok();
 
+            let current_ip = alvr_system_info::local_ip();
+            if current_ip != last_hud_ip && !current_ip.is_unspecified() {
+                last_hud_ip = current_ip;
+                set_hud_message(&event_queue, initial_message());
+            }
+
             if let Ok(pair) = HandshakeConnection::connect_to(
                 SOCKET_INIT_RETRY_INTERVAL,
                 PeerType::Server(&listener_socket),
             ) {
-                set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                set_hud_message(&event_queue, success_connect_message());
                 break pair;
             }
         }
@@ -168,7 +210,7 @@ fn connection_pipeline(
             ConnectionAcceptedInfo {
                 client_protocol_id: alvr_common::protocol_id_u64(),
                 platform_string: capabilities.platform.to_string(),
-                server_ip,
+                server_ip: server_addr.ip(),
                 streaming_capabilities: Some(
                     VideoStreamingCapabilities {
                         default_view_resolution: capabilities.default_view_resolution,
@@ -204,6 +246,16 @@ fn connection_pipeline(
         settings.connection.statistics_history_size,
     ));
 
+    let android_net_handle = alvr_system_info::usb_ncm_network_info().and_then(|ncm| {
+        let is_usb_peer = match server_addr {
+            SocketAddr::V6(v6) => v6.scope_id() != 0 && v6.scope_id() == ncm.scope_id,
+            SocketAddr::V4(v4) => {
+                v4.ip().is_link_local() && ncm.addrs.iter().any(|addr| addr.is_ipv4())
+            }
+        };
+        is_usb_peer.then_some(ncm.net_handle)
+    });
+
     dbg_connection!("connection_pipeline: Finishing handshake");
     let mut socket = match SocketConnection::from_server_connection(
         handshake_connection,
@@ -213,22 +265,23 @@ fn connection_pipeline(
             max_packet_size: settings.connection.packet_size as _,
             dscp: settings.connection.dscp,
         },
+        android_net_handle,
     ) {
         Ok(ServerConnectionResult::Connected(socket)) => socket,
         Ok(ServerConnectionResult::Restarting) => {
             info!("Server restarting");
-            set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
+            set_hud_message(&event_queue, server_restart_message());
             return Ok(());
         }
         Err(e) => {
             info!("Disconnected from server. Cause: {e}");
-            set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+            set_hud_message(&event_queue, server_disconnected_message());
             return Ok(());
         }
     };
 
     info!("Stream starting");
-    set_hud_message(&event_queue, STREAM_STARTING_MESSAGE);
+    set_hud_message(&event_queue, stream_starting_message());
     info!("Connected to server");
 
     let preferred_transports = settings.connection.preferred_stream_transports;
@@ -434,7 +487,7 @@ fn connection_pipeline(
                     && let Err(e) = sender.send_header(&packet)
                 {
                     info!("Disconnected from server. Cause: {e:?}");
-                    set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                    set_hud_message(&event_queue, server_disconnected_message());
 
                     break;
                 }
@@ -491,8 +544,9 @@ fn connection_pipeline(
                             });
                     }
                     Ok(ServerControlPacket::Restarting) => {
-                        info!("{SERVER_RESTART_MESSAGE}");
-                        set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
+                        let msg = server_restart_message();
+                        info!("{msg}");
+                        set_hud_message(&event_queue, msg);
                         disconnect_notif.notify_one();
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
@@ -509,16 +563,18 @@ fn connection_pipeline(
                     ) => {}
                     Err(ConnectionError::TryAgain(_)) => {
                         if Instant::now() > disconnection_deadline {
-                            info!("{CONNECTION_TIMEOUT_MESSAGE}");
-                            set_hud_message(&event_queue, CONNECTION_TIMEOUT_MESSAGE);
+                            let msg = connection_timeout_message();
+                            info!("{msg}");
+                            set_hud_message(&event_queue, msg);
                             disconnect_notif.notify_one();
                         } else {
                             continue;
                         }
                     }
                     Err(e) => {
-                        info!("{SERVER_DISCONNECTED_MESSAGE} Cause: {e}");
-                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        let msg = server_disconnected_message();
+                        info!("{msg} Cause: {e}");
+                        set_hud_message(&event_queue, msg);
                         disconnect_notif.notify_one();
                     }
                 }
@@ -542,7 +598,7 @@ fn connection_pipeline(
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(e) => {
                         info!("Disconnected from server. Cause: {e}");
-                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        set_hud_message(&event_queue, server_disconnected_message());
                         disconnect_notif.notify_one();
 
                         return;

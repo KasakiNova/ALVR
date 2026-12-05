@@ -18,14 +18,22 @@ use alvr_graphics::GraphicsContext;
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, PerformanceLevel};
 use alvr_system_info::Platform;
 use extra_extensions::{
-    BD_MOTION_TRACKING_EXTENSION_NAME, META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
-    PICO_CONFIGURATION_EXTENSION_NAME,
+    BD_MOTION_TRACKING_EXTENSION_NAME,
+    EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME,
+    META_BODY_TRACKING_FIDELITY_EXTENSION_NAME, PICO_CONFIGURATION_EXTENSION_NAME,
 };
 use interaction::{InteractionContext, InteractionSourcesConfig};
 use lobby::Lobby;
 use openxr as xr;
 use passthrough::PassthroughLayer;
-use std::{ffi::CStr, path::Path, rc::Rc, sync::Arc, thread, time::Duration};
+use std::{
+    ffi::{CStr, CString},
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 use stream::StreamContext;
 
 fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
@@ -159,6 +167,7 @@ fn create_session(
 
 pub fn entry_point() {
     alvr_client_core::init_logging();
+    alvr_system_info::init_system_language();
 
     const LEGACY_OPENXR_VERSION: xr::Version = xr::Version::new(1, 0, 34);
     const CURRENT_OPENXR_VERSION: xr::Version = xr::Version::new(1, 1, 36);
@@ -227,12 +236,13 @@ pub fn entry_point() {
     selected_exts.meta_simultaneous_hands_and_controllers = true;
     selected_exts.meta_detached_controllers = true;
     selected_exts.other = [
+        EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME,
         META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
         BD_MOTION_TRACKING_EXTENSION_NAME,
         PICO_CONFIGURATION_EXTENSION_NAME,
     ]
     .into_iter()
-    .map(|s| s.as_bytes().to_vec())
+    .map(|s| CString::new(s).unwrap().into_bytes_with_nul())
     .collect();
 
     selected_exts = selected_exts.intersection(&available_exts);
@@ -251,6 +261,7 @@ pub fn entry_point() {
                 .to_owned()
         })
         .collect::<Vec<_>>();
+    info!("OpenXR extra extensions enabled: {other_exts:?}");
 
     let xr_instance = xr_entry
         .create_instance(

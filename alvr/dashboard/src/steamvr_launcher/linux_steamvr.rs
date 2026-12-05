@@ -3,13 +3,23 @@ use std::path::Path;
 use std::process::Command;
 
 use alvr_common::anyhow::bail;
-use alvr_common::{debug, error, info, warn};
+use alvr_common::{
+    debug, error,
+    i18n::{tr, tr_with},
+    info, warn,
+};
 use sysinfo::Process;
 
 pub fn launch_steamvr_with_steam() {
     if let Err(e) = super::spawn_and_reap(Command::new("steam").args(["steam://rungameid/250820"]))
     {
-        error!("Failed to launch SteamVR through Steam: {e}");
+        error!(
+            "{}",
+            tr_with(
+                || format!("Failed to launch SteamVR through Steam: {e}"),
+                || format!("通过 Steam 启动 SteamVR 失败：{e}"),
+            )
+        );
     }
 }
 
@@ -30,7 +40,11 @@ pub fn maybe_wrap_vrcompositor_launcher() -> alvr_common::anyhow::Result<()> {
         Ok(exists) => {
             if !exists {
                 bail!(
-                    "SteamVR Linux files missing, aborting startup, please re-check compatibility tools for SteamVR, verify integrity of files for SteamVR and make sure you're not using Flatpak Steam with non-Flatpak ALVR."
+                    "{}",
+                    tr(
+                        "SteamVR Linux files missing, aborting startup, please re-check compatibility tools for SteamVR, verify integrity of files for SteamVR and make sure you're not using Flatpak Steam with non-Flatpak ALVR.",
+                        "未找到 SteamVR Linux 文件，已中止启动。请重新检查 SteamVR 的兼容工具设置、验证 SteamVR 文件完整性，并确保未将 Flatpak 版 Steam 与非 Flatpak 版 ALVR 混用。",
+                    )
                 );
             }
         }
@@ -130,7 +144,13 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
 
     if have_amd_igpu || have_amd_dgpu {
         let is_any_amd_driver_invalid = device_infos.iter().any(|gpu| {
-            info!("Driver name: {}", gpu.0.get_info().driver);
+            info!(
+                "{}",
+                tr_with(
+                    || format!("Driver name: {}", gpu.0.get_info().driver),
+                    || format!("驱动名称：{}", gpu.0.get_info().driver),
+                )
+            );
             match gpu.0.get_info().driver.as_str() {
                 "AMD proprietary driver" | "AMD open-source driver" => true, // AMDGPU-Pro | AMDVLK
                 _ => false,
@@ -138,10 +158,17 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
         });
         if is_any_amd_driver_invalid {
             error!(
-                "Amdvlk or amdgpu-pro vulkan drivers detected, SteamVR may not function properly. \
+                "{}",
+                tr(
+                    "Amdvlk or amdgpu-pro vulkan drivers detected, SteamVR may not function properly. \
             Please remove them or make them unavailable for SteamVR and games you're trying to launch.\n\
             For more detailed info visit the wiki: \
-            https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting#artifacting-no-steamvr-overlay-or-graphical-glitches-in-streaming-view"
+            https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting#artifacting-no-steamvr-overlay-or-graphical-glitches-in-streaming-view",
+                    "检测到 amdvlk 或 amdgpu-pro Vulkan 驱动，SteamVR 可能无法正常运行。\
+            请卸载这些驱动，或确保 SteamVR 和要启动的游戏不使用它们。\n\
+            详情请查看 Wiki：\
+            https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting#artifacting-no-steamvr-overlay-or-graphical-glitches-in-streaming-view",
+                )
             )
         }
     }
@@ -158,9 +185,19 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
         Ok(dir) => dir,
         Err(e) => {
             error!(
-                "Couldn't find OpenVR or SteamVR files. \
+                "{}",
+                tr_with(
+                    || format!(
+                        "Couldn't find OpenVR or SteamVR files. \
                 Please make sure you have installed and ran SteamVR at least once. \
                 Or if you're using Flatpak Steam, make sure to use ALVR Dashboard from Flatpak ALVR. {e}"
+                    ),
+                    || format!(
+                        "未找到 OpenVR 或 SteamVR 文件。\
+                请确保您已安装并至少运行过一次 SteamVR。\
+                如果您使用的是 Flatpak 版 Steam，请务必使用 Flatpak 版 ALVR 控制台。{e}"
+                    ),
+                )
             );
             return;
         }
@@ -174,8 +211,14 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
         .unwrap();
     debug!("vrmonitor_path: {}", vrmonitor_path_string);
 
-    let steamvr_opts = "For functioning VR you need to put the following line into SteamVR's launch options and restart it:";
-    let game_opts = "And this similar line to the launch options of ALL games that you're trying to launch from steam:";
+    let steamvr_opts = tr(
+        "For functioning VR you need to put the following line into SteamVR's launch options and restart it:",
+        "为使 VR 正常工作，请将以下内容添加到 SteamVR 的启动选项中并重启 SteamVR：",
+    );
+    let game_opts = tr(
+        "And this similar line to the launch options of ALL games that you're trying to launch from steam:",
+        "同时请将以下类似内容添加到您要从 Steam 启动的所有游戏的启动选项中：",
+    );
 
     let mut vrmonitor_path_written = false;
     if have_igpu {
@@ -202,17 +245,28 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
             vrmonitor_path_written = true;
         } else {
             warn!(
-                "Beware, using just integrated graphics might lead to very poor performance in SteamVR and VR games."
+                "{}",
+                tr(
+                    "Beware, using just integrated graphics might lead to very poor performance in SteamVR and VR games.",
+                    "注意：仅使用集成显卡可能导致 SteamVR 和 VR 游戏性能极差。",
+                )
             );
             warn!(
-                "For more information, please refer to the wiki: https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting"
+                "{}",
+                tr(
+                    "For more information, please refer to the wiki: https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting",
+                    "更多信息请参阅 Wiki：https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting",
+                )
             )
         }
     }
     if !vrmonitor_path_written {
         warn!(
-            "Make sure you have put the following line in your SteamVR launch options and restart it:\n\
-            {vrmonitor_path_string} %command%"
+            "{}\n{vrmonitor_path_string} %command%",
+            tr(
+                "Make sure you have put the following line in your SteamVR launch options and restart it:",
+                "请确保已将以下内容添加到 SteamVR 的启动选项中并重启 SteamVR：",
+            )
         )
     }
 }
@@ -243,21 +297,36 @@ fn linux_encoder_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
                                     // todo: probe for AV1 when will be available in nvml-wrapper
                                 }
                                 Err(e) => {
-                                    error!("Failed to acquire NVML device with error: {}", e)
+                                    error!(
+                                        "{}",
+                                        tr_with(
+                                            || format!(
+                                                "Failed to acquire NVML device with error: {e}"
+                                            ),
+                                            || format!("获取 NVML 设备失败，错误：{e}"),
+                                        )
+                                    )
                                 }
                             }
                         }
                     }
-                    Err(e) => {
-                        alvr_common::show_e(format!("Can't initialize NVML engine, error: {e}."))
-                    }
+                    Err(e) => alvr_common::show_e(tr_with(
+                        || format!("Can't initialize NVML engine, error: {e}."),
+                        || format!("无法初始化 NVML 引擎，错误：{e}。"),
+                    )),
                 }
             }
             DeviceInfo::Amd { device_type: _ } | DeviceInfo::Intel { device_type: _ } => {
                 let libva_display_open = libva::Display::open();
                 if let Some(libva_display) = libva_display_open {
                     if let Ok(vendor_string) = libva_display.query_vendor_string() {
-                        info!("GPU Encoder vendor: {}", vendor_string);
+                        info!(
+                            "{}",
+                            tr_with(
+                                || format!("GPU Encoder vendor: {vendor_string}"),
+                                || format!("GPU 编码器厂商：{vendor_string}"),
+                            )
+                        );
                     }
                     probe_libva_encoder_profile(
                         &libva_display,
@@ -278,20 +347,25 @@ fn linux_encoder_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
                         false,
                     );
                 } else {
-                    alvr_common::show_e(
+                    alvr_common::show_e(tr(
                         "Couldn't find VA-API runtime on system, \
                         you unlikely to have hardware encoding. \
                         Please install VA-API runtime for your distribution \
                         and make sure it works (Manjaro, Fedora affected). \
                         For detailed advice, check wiki: \
                         https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting#failed-to-create-vaapi-encoder",
-                    );
+                        "系统中未找到 VA-API 运行时，您可能无法使用硬件编码。\
+                        请为您的发行版安装 VA-API 运行时并确保其正常工作（Manjaro、Fedora 用户常受此影响）。\
+                        详细说明请查看 Wiki：\
+                        https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting#failed-to-create-vaapi-encoder",
+                    ));
                 }
             }
-            _ => alvr_common::show_e(
+            _ => alvr_common::show_e(tr(
                 "Couldn't determine gpu for hardware encoding. \
             You will likely fallback to software encoding.",
-            ),
+                "无法识别用于硬件编码的 GPU，可能会回退到软件编码。",
+            )),
         }
     }
 }
@@ -303,12 +377,23 @@ fn probe_nvenc_encoder_profile(
 ) {
     match device.encoder_capacity(encoder_type) {
         Ok(_) => {
-            info!("GPU supports {} profile.", profile_name);
+            info!(
+                "{}",
+                tr_with(
+                    || format!("GPU supports {profile_name} profile."),
+                    || format!("GPU 支持 {profile_name} 编码配置。"),
+                )
+            );
         }
         Err(e) => {
             if matches!(e, nvml_wrapper::error::NvmlError::NotSupported) {
-                alvr_common::show_e(format!(
-                    "Your NVIDIA gpu doesn't support {profile_name}. Please make sure CUDA is installed properly. Error: {e}"
+                alvr_common::show_e(tr_with(
+                    || format!(
+                        "Your NVIDIA gpu doesn't support {profile_name}. Please make sure CUDA is installed properly. Error: {e}"
+                    ),
+                    || format!(
+                        "您的 NVIDIA GPU 不支持 {profile_name}。请确保 CUDA 已正确安装。错误：{e}"
+                    ),
                 ))
             } else {
                 error!("{}", e)
@@ -326,23 +411,45 @@ fn probe_libva_encoder_profile(
     let profile_probe = libva_display.query_config_entrypoints(profile_type);
     let mut message = String::new();
     if profile_probe.is_err() {
-        message = format!("Couldn't find {profile_name} encoder.");
+        message = tr_with(
+            || format!("Couldn't find {profile_name} encoder."),
+            || format!("未找到 {profile_name} 编码器。"),
+        );
     } else if let Ok(profile) = profile_probe {
         if profile.is_empty() {
-            message = format!("{profile_name} profile entrypoint is empty.");
+            message = tr_with(
+                || format!("{profile_name} profile entrypoint is empty."),
+                || format!("{profile_name} 配置文件的入口点为空。"),
+            );
         } else if !profile.contains(&libva::VAEntrypoint::VAEntrypointEncSlice) {
-            message = format!("{profile_name} profile does not contain encoding entrypoint.");
+            message = tr_with(
+                || format!("{profile_name} profile does not contain encoding entrypoint."),
+                || format!("{profile_name} 配置文件不包含编码入口点。"),
+            );
         }
     }
     if !message.is_empty() {
         if is_critical {
-            error!("{} Your gpu may not suport encoding with this.", message);
+            error!(
+                "{}",
+                tr_with(
+                    || format!("{message} Your gpu may not suport encoding with this."),
+                    || format!("{message} 您的 GPU 可能不支持此编码方式。"),
+                )
+            );
         } else {
             info!(
-                "{}
+                "{}",
+                tr_with(
+                    || format!(
+                        "{message}
                 Your gpu may not suport encoding with this. \
-            If you're not using this encoder, ignore this message.",
-                message
+            If you're not using this encoder, ignore this message."
+                    ),
+                    || format!(
+                        "{message} 您的 GPU 可能不支持此编码方式。如果您未使用此编码器，请忽略此消息。"
+                    ),
+                )
             );
         }
     }

@@ -57,6 +57,7 @@ dist
 
 # dependencies installed by xtask
 deps
+/tmp/
 
 # dependencies installed by node
 node_modules
@@ -73,3 +74,5 @@ CMakeLists.txt
 cmake-build-debug/
 
 *.jks
+
+.codegraph

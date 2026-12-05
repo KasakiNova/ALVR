@@ -1,6 +1,7 @@
 mod actions;
 mod ui;
 
+use alvr_common::i18n::tr;
 use eframe::egui::{IconData, ViewportBuilder};
 use ico::IconDir;
 use std::{collections::BTreeMap, env, fs, io::Cursor, sync::mpsc, thread};
@@ -66,7 +67,7 @@ fn main() {
     }
 
     eframe::run_native(
-        "ALVR Launcher",
+        tr("ALVR Launcher", "ALVR 启动器"),
         eframe::NativeOptions {
             viewport: ViewportBuilder::default()
                 .with_app_id("alvr.launcher")

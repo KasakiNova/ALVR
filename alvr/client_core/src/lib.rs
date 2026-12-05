@@ -94,6 +94,8 @@ impl ClientCoreContext {
     pub fn new(capabilities: ClientCapabilities, additional_permissions: Vec<&str>) -> Self {
         dbg_client_core!("Create");
 
+        alvr_system_info::init_system_language();
+
         // Make sure to reset config in case of version compat mismatch.
         if Config::load().protocol_id != alvr_common::protocol_id() {
             // NB: Config::default() sets the current protocol ID
@@ -139,11 +141,15 @@ impl ClientCoreContext {
     pub fn resume(&self) {
         dbg_client_core!("resume");
 
+        alvr_system_info::request_usb_ncm();
+
         *self.lifecycle_state.write() = LifecycleState::Resumed;
     }
 
     pub fn pause(&self) {
         dbg_client_core!("pause");
+
+        alvr_system_info::release_usb_ncm();
 
         let mut connection_state_lock = self.connection_context.state.write();
 
@@ -336,6 +342,8 @@ impl Drop for ClientCoreContext {
         if let Some(thread) = self.connection_thread.lock().take() {
             thread.join().ok();
         }
+
+        alvr_system_info::release_usb_ncm();
 
         #[cfg(target_os = "android")]
         alvr_system_info::set_wifi_lock(false);

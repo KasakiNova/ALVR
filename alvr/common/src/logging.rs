@@ -205,7 +205,11 @@ pub fn set_panic_hook() {
             let panic_str = panic_info.to_string();
             move || {
                 if let Some(callback) = POPUP_CALLBACK.get() {
-                    callback("ALVR panicked", &panic_str, LogSeverity::Error);
+                    callback(
+                        crate::i18n::tr("ALVR panicked", "ALVR 崩溃"),
+                        &panic_str,
+                        LogSeverity::Error,
+                    );
                 }
             }
         });
@@ -217,7 +221,11 @@ pub fn show_w<W: Display + Send + 'static>(w: W) {
 
     std::thread::spawn(move || {
         if let Some(callback) = POPUP_CALLBACK.get() {
-            callback("ALVR warning", &w.to_string(), LogSeverity::Warning);
+            callback(
+                crate::i18n::tr("ALVR warning", "ALVR 警告"),
+                &w.to_string(),
+                LogSeverity::Warning,
+            );
         }
     });
 }
@@ -241,7 +249,11 @@ fn show_e_block<E: Display>(e: E, blocking: bool) {
             let err_string = err_string.clone();
             move || {
                 if let Some(callback) = POPUP_CALLBACK.get() {
-                    callback("ALVR error", &err_string, LogSeverity::Error);
+                    callback(
+                        crate::i18n::tr("ALVR error", "ALVR 错误"),
+                        &err_string,
+                        LogSeverity::Error,
+                    );
                 }
             }
         };

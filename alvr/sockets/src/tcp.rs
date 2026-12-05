@@ -2,22 +2,63 @@ use super::{
     MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket,
     SHARD_COMMON_PREFIX_SIZE, ShardPrefix, SocketConnectionConfig, StreamRecvQueues,
 };
-use crate::LOCAL_IP;
-use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, parking_lot::Mutex};
-use socket2::Socket;
+use crate::canonicalize_socket_addr;
+use alvr_common::{
+    ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, parking_lot::Mutex, warn,
+};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
     collections::HashMap,
     io::Write,
     mem::{self, MaybeUninit},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{
+        IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+    },
     sync::Arc,
     time::Duration,
 };
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE + mem::size_of::<u32>(); // shard size
 
+fn bind_dual_stack_v6(port: u16) -> Result<Socket> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&SockAddr::from(SocketAddrV6::new(
+        Ipv6Addr::UNSPECIFIED,
+        port,
+        0,
+        0,
+    )))?;
+    socket.listen(128)?;
+
+    Ok(socket)
+}
+
+fn bind_v4(port: u16) -> Result<Socket> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&SockAddr::from(SocketAddrV4::new(
+        Ipv4Addr::UNSPECIFIED,
+        port,
+    )))?;
+    socket.listen(128)?;
+
+    Ok(socket)
+}
+
 pub fn bind(timeout: Duration, port: u16) -> Result<TcpListener> {
-    let socket: Socket = TcpListener::bind((LOCAL_IP, port))?.into();
+    let socket = match bind_dual_stack_v6(port) {
+        Ok(socket) => socket,
+        Err(e) => {
+            warn!(
+                "Failed to bind dual-stack IPv6 TCP listener on port {port}, falling back to IPv4: {e}"
+            );
+            bind_v4(port)?
+        }
+    };
 
     socket.set_read_timeout(Some(timeout))?;
 
@@ -28,47 +69,51 @@ pub fn accept_from_server(
     listener: &TcpListener,
     server_ip: Option<IpAddr>,
     timeout: Duration,
-) -> ConResult<TcpStream> {
+) -> ConResult<(TcpStream, SocketAddr)> {
     // Uses timeout set during bind()
     let (socket, server_address) = listener.accept().handle_try_again()?;
+    let server_address = canonicalize_socket_addr(server_address);
 
-    if let Some(ip) = server_ip
-        && server_address.ip() != ip
-    {
-        con_bail!(
-            "Connected to wrong client: Expected: {ip}, Found {}",
-            server_address.ip()
-        );
+    if let Some(ip) = server_ip {
+        let expected_ip = canonicalize_socket_addr(SocketAddr::new(ip, 0)).ip();
+        if server_address.ip() != expected_ip {
+            con_bail!(
+                "Connected to wrong client: Expected: {expected_ip}, Found {}",
+                server_address.ip()
+            );
+        }
     }
 
     socket.set_read_timeout(Some(timeout)).to_con()?;
     socket.set_nodelay(true).to_con()?;
 
-    Ok(socket)
+    Ok((socket, server_address))
 }
 
 pub fn connect_to_client(
     timeout: Duration,
-    client_ips: &[IpAddr],
-    port: u16,
-) -> ConResult<TcpStream> {
-    let split_timeout = timeout / client_ips.len() as u32;
+    client_addrs: &[SocketAddr],
+) -> ConResult<(TcpStream, SocketAddr)> {
+    if client_addrs.is_empty() {
+        return alvr_common::try_again();
+    }
 
-    let mut res = alvr_common::try_again();
-    for ip in client_ips {
-        res = TcpStream::connect_timeout(&SocketAddr::new(*ip, port), split_timeout)
-            .handle_try_again();
+    let split_timeout = timeout / client_addrs.len() as u32;
 
-        if res.is_ok() {
-            break;
+    let mut last_err = alvr_common::try_again();
+    for &addr in client_addrs {
+        match TcpStream::connect_timeout(&addr, split_timeout).handle_try_again() {
+            Ok(socket) => {
+                socket.set_read_timeout(Some(timeout)).to_con()?;
+                socket.set_nodelay(true).to_con()?;
+
+                return Ok((socket, canonicalize_socket_addr(addr)));
+            }
+            Err(e) => last_err = Err(e),
         }
     }
-    let socket = res?;
 
-    socket.set_read_timeout(Some(timeout)).to_con()?;
-    socket.set_nodelay(true).to_con()?;
-
-    Ok(socket)
+    last_err
 }
 
 pub struct MultiplexedTcpWriter {

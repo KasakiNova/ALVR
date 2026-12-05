@@ -36,7 +36,7 @@ use alvr_sockets::{
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     process::Command,
     sync::{Arc, mpsc::RecvTimeoutError},
     thread,
@@ -298,93 +298,149 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     };
 
     let mut wired_connection = None;
+    let mut active_usb_ncm_source_hostname: Option<String> = None;
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
-        dbg_connection!("discovery_loop: Try connect to wired device");
+        let (enable_usb_ncm, discovery_config) = {
+            let session_manager_lock = SESSION_MANAGER.read();
+            let connection = &session_manager_lock.settings().connection;
+            (
+                connection.enable_usb_ncm,
+                connection.client_discovery.clone(),
+            )
+        };
 
-        let mut wired_client_ips = HashMap::new();
-        if SESSION_MANAGER
-            .read()
-            .client_list()
-            .iter()
-            .any(|(hostname, info)| {
-                info.connection_state == ConnectionState::Disconnected
-                    && hostname.as_str() == WIRED_CLIENT_HOSTNAME
-            })
-        {
-            // Make sure the wired connection is created once and kept alive
-            let wired_connection = if let Some(connection) = &wired_connection {
-                connection
-            } else {
-                let connection = match WiredConnection::new(
-                    FILESYSTEM_LAYOUT.get().unwrap(),
-                    |downloaded, maybe_total| {
-                        if let Some(total) = maybe_total {
-                            alvr_events::send_event(EventType::Adb(AdbEvent {
-                                download_progress: downloaded as f32 / total as f32,
-                            }));
-                        };
-                    },
-                ) {
-                    Ok(connection) => connection,
+        let (wired_enabled, wired_disconnected) = {
+            let session_manager_lock = SESSION_MANAGER.read();
+            match session_manager_lock.client_list().get(WIRED_CLIENT_HOSTNAME) {
+                Some(info) => (true, info.connection_state == ConnectionState::Disconnected),
+                None => (false, false),
+            }
+        };
+
+        if !wired_enabled || wired_disconnected {
+            active_usb_ncm_source_hostname = None;
+        }
+
+        let discovered_clients =
+            if (enable_usb_ncm && wired_enabled) || matches!(discovery_config, Switch::Enabled(_)) {
+                match welcome_socket.recv_all() {
+                    Ok(clients) => clients,
                     Err(e) => {
-                        error!("{e:?}");
-                        thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-                        continue;
+                        warn!("mDNS listening error: {e:?}");
+                        HashMap::new()
                     }
-                };
-
-                wired_connection = Some(connection);
-
-                wired_connection.as_ref().unwrap()
+                }
+            } else {
+                HashMap::new()
             };
 
-            let client_type;
-            let client_autolaunch;
-            {
-                let session_manager_lock = SESSION_MANAGER.read();
-                let connection = &session_manager_lock.settings().connection;
-                client_type = connection.wired_client_type.clone();
-                client_autolaunch = connection.wired_client_autolaunch.as_option().cloned();
+        dbg_connection!("discovery_loop: Try connect to wired device");
+
+        if enable_usb_ncm {
+            if wired_connection.is_some() {
+                wired_connection = None;
             }
 
-            let status = match wired_connection.setup(CLIENT_PORT, &client_type, client_autolaunch)
-            {
-                Ok(status) => status,
-                Err(e) => {
-                    error!("{e:?}");
+            if wired_disconnected {
+                let mut usb_ncm_targets = Vec::new();
+                let mut usb_ncm_addr_to_source = HashMap::new();
+                {
+                    let session_manager_lock = SESSION_MANAGER.read();
+                    let client_list = session_manager_lock.client_list();
+                    for (source_hostname, endpoints) in &discovered_clients {
+                        let source_active = client_list
+                            .get(source_hostname)
+                            .is_some_and(|c| c.connection_state != ConnectionState::Disconnected);
+                        if source_active {
+                            continue;
+                        }
+
+                        for ep in endpoints.iter().filter(|ep| ep.is_usb_ncm) {
+                            usb_ncm_targets.push((ep.addr, WIRED_CLIENT_HOSTNAME.to_owned()));
+                            usb_ncm_addr_to_source
+                                .entry(alvr_sockets::canonicalize_socket_addr(ep.addr))
+                                .or_insert_with(|| source_hostname.clone());
+                        }
+                    }
+                }
+
+                if !usb_ncm_targets.is_empty()
+                    && let Ok(connected_addr) = try_connect(
+                        Arc::clone(&ctx),
+                        Arc::clone(&lifecycle_state),
+                        usb_ncm_targets,
+                    )
+                {
+                    active_usb_ncm_source_hostname =
+                        usb_ncm_addr_to_source.get(&connected_addr).cloned();
                     thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                     continue;
                 }
-            };
+            }
+        } else {
+            let mut wired_client_targets = Vec::new();
+            if wired_disconnected {
+                // Make sure the wired connection is created once and kept alive
+                if wired_connection.is_none() {
+                    match WiredConnection::new(
+                        FILESYSTEM_LAYOUT.get().unwrap(),
+                        |downloaded, maybe_total| {
+                            if let Some(total) = maybe_total {
+                                alvr_events::send_event(EventType::Adb(AdbEvent {
+                                    download_progress: downloaded as f32 / total as f32,
+                                }));
+                            };
+                        },
+                    ) {
+                        Ok(connection) => wired_connection = Some(connection),
+                        Err(e) => error!("{e:?}"),
+                    }
+                }
 
-            #[cfg_attr(not(debug_assertions), expect(unused_variables))]
-            if let WiredConnectionStatus::NotReady(s) = status {
-                dbg_connection!("discovery_loop: Wired connection not ready: {s}");
+                if let Some(wired_connection) = &wired_connection {
+                    let (client_type, client_autolaunch) = {
+                        let session_manager_lock = SESSION_MANAGER.read();
+                        let connection = &session_manager_lock.settings().connection;
+                        (
+                            connection.wired_client_type.clone(),
+                            connection.wired_client_autolaunch.as_option().cloned(),
+                        )
+                    };
+
+                    match wired_connection.setup(CLIENT_PORT, &client_type, client_autolaunch) {
+                        Ok(WiredConnectionStatus::Ready) => {
+                            let client_addr =
+                                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, CLIENT_PORT));
+                            wired_client_targets
+                                .push((client_addr, WIRED_CLIENT_HOSTNAME.to_owned()));
+                        }
+                        #[cfg_attr(not(debug_assertions), expect(unused_variables))]
+                        Ok(WiredConnectionStatus::NotReady(s)) => {
+                            dbg_connection!("discovery_loop: Wired connection not ready: {s}");
+                        }
+                        Err(e) => error!("{e:?}"),
+                    }
+                }
+            }
+
+            if !wired_client_targets.is_empty()
+                && try_connect(
+                    Arc::clone(&ctx),
+                    Arc::clone(&lifecycle_state),
+                    wired_client_targets,
+                )
+                .is_ok()
+            {
                 thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                 continue;
             }
-
-            let client_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-            wired_client_ips.insert(client_ip, WIRED_CLIENT_HOSTNAME.to_owned());
-        }
-
-        if !wired_client_ips.is_empty()
-            && try_connect(
-                Arc::clone(&ctx),
-                Arc::clone(&lifecycle_state),
-                wired_client_ips,
-            )
-            .is_ok()
-        {
-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-            continue;
         }
 
         dbg_connection!("discovery_loop: Try connect to manual IPs");
 
-        let available_manual_client_ips = {
-            let mut manual_client_ips = HashMap::new();
+        let available_manual_client_targets = {
+            let mut manual_client_targets = Vec::new();
             for (hostname, connection_info) in
                 SESSION_MANAGER
                     .read()
@@ -393,20 +449,21 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                     .filter(|(hostname, info)| {
                         info.connection_state == ConnectionState::Disconnected
                             && hostname.as_str() != WIRED_CLIENT_HOSTNAME
+                            && active_usb_ncm_source_hostname.as_deref() != Some(hostname.as_str())
                     })
             {
                 for ip in &connection_info.manual_ips {
-                    manual_client_ips.insert(*ip, hostname.clone());
+                    manual_client_targets.push((SocketAddr::new(*ip, CLIENT_PORT), hostname.clone()));
                 }
             }
-            manual_client_ips
+            manual_client_targets
         };
 
-        if !available_manual_client_ips.is_empty()
+        if !available_manual_client_targets.is_empty()
             && try_connect(
                 Arc::clone(&ctx),
                 Arc::clone(&lifecycle_state),
-                available_manual_client_ips,
+                available_manual_client_targets,
             )
             .is_ok()
         {
@@ -414,31 +471,24 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             continue;
         }
 
-        let discovery_config = SESSION_MANAGER
-            .read()
-            .settings()
-            .connection
-            .client_discovery
-            .clone();
         if let Switch::Enabled(config) = discovery_config {
             dbg_connection!("discovery_loop: Discovering clients");
 
-            let clients = match welcome_socket.recv_all() {
-                Ok(clients) => clients,
-                Err(e) => {
-                    warn!("mDNS listening error: {e:?}");
-
-                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+            for (client_hostname, endpoints) in discovered_clients {
+                if active_usb_ncm_source_hostname.as_deref() == Some(client_hostname.as_str()) {
                     continue;
                 }
-            };
 
-            if clients.is_empty() {
-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-                continue;
-            }
+                let candidate_targets: Vec<(SocketAddr, String)> = endpoints
+                    .into_iter()
+                    .filter(|ep| enable_usb_ncm || !ep.is_usb_ncm)
+                    .map(|ep| (ep.addr, client_hostname.clone()))
+                    .collect();
 
-            for (client_hostname, client_ip) in clients {
+                if candidate_targets.is_empty() {
+                    continue;
+                }
+
                 let trusted = {
                     let mut session_manager = SESSION_MANAGER.write();
 
@@ -473,17 +523,15 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                     && let Err(e) = try_connect(
                         Arc::clone(&ctx),
                         Arc::clone(&lifecycle_state),
-                        [(client_ip, client_hostname.clone())].into_iter().collect(),
+                        candidate_targets,
                     )
                 {
                     error!("Could not initiate connection for {client_hostname}: {e}");
                 }
-
-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
             }
-        } else {
-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
         }
+
+        thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
     }
 
     alvr_common::dbg_connection!("discovery_loop: Joining connection threads");
@@ -499,16 +547,30 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
 fn try_connect(
     ctx: Arc<ConnectionContext>,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
-    mut client_ips: HashMap<IpAddr, String>,
-) -> ConResult {
+    client_targets: Vec<(SocketAddr, String)>,
+) -> ConResult<SocketAddr> {
+    if client_targets.is_empty() {
+        return alvr_common::try_again();
+    }
+
     dbg_connection!("try_connect: Finding client and creating handshake connection");
 
-    let (handshake_connection, client_ip, connection_result) = alvr_sockets::connect_to_client(
-        client_ips.keys().cloned().collect(),
-        Duration::from_secs(1),
-    )?;
+    let addrs: Vec<SocketAddr> = client_targets.iter().map(|(addr, _)| *addr).collect();
+    let (handshake_connection, client_addr, connection_result) =
+        alvr_sockets::connect_to_client(addrs, Duration::from_secs(1))?;
 
-    let Some(client_hostname) = client_ips.remove(&client_ip) else {
+    let canonical_addr = alvr_sockets::canonicalize_socket_addr(client_addr);
+    let Some(client_hostname) = client_targets
+        .iter()
+        .find(|(addr, _)| alvr_sockets::canonicalize_socket_addr(*addr) == canonical_addr)
+        .or_else(|| {
+            client_targets.iter().find(|(addr, _)| {
+                let addr = alvr_sockets::canonicalize_socket_addr(*addr);
+                addr.ip() == canonical_addr.ip() && addr.port() == canonical_addr.port()
+            })
+        })
+        .map(|(_, hostname)| hostname.clone())
+    else {
         con_bail!("unreachable");
     };
 
@@ -523,7 +585,7 @@ fn try_connect(
                 handshake_connection,
                 connection_result,
                 client_hostname.clone(),
-                client_ip,
+                canonical_addr.ip(),
             ) {
                 error!("Handshake error for {client_hostname}: {e}");
             }
@@ -543,7 +605,7 @@ fn try_connect(
         }
     }));
 
-    Ok(())
+    Ok(canonical_addr)
 }
 
 fn connection_pipeline(

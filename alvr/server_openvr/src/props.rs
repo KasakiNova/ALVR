@@ -643,7 +643,7 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                 0xFFFFFFFFFFFFFFFF_u64.to_string().as_str(),
             );
 
-            // OpenXR does not support controller battery
+            // Enabled dynamically in SetBattery once the client reports controller battery status
             set_prop(DeviceProvidesBatteryStatusBool, "false");
 
             // k_eControllerAxis_Joystick = 2

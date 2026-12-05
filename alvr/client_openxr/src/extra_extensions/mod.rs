@@ -1,3 +1,4 @@
+mod battery_state_display;
 mod body_tracking_bd;
 mod body_tracking_fb;
 mod eye_gaze_interaction;
@@ -10,6 +11,7 @@ mod multimodal_input;
 mod passthrough_fb;
 mod passthrough_htc;
 
+pub use battery_state_display::*;
 pub use body_tracking_bd::*;
 pub use body_tracking_fb::*;
 pub use eye_gaze_interaction::*;

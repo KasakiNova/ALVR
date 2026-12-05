@@ -1,4 +1,8 @@
 use egui::{self, Color32, Context, CornerRadius, Stroke, TextStyle, ThemePreference, Visuals};
+#[cfg(not(target_arch = "wasm32"))]
+use egui::{FontData, FontDefinitions, FontFamily};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, path::PathBuf, sync::Arc};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0, 76, 176);
 pub const BG: Color32 = Color32::from_rgb(30, 30, 30);
@@ -50,7 +54,108 @@ pub mod graph_colors {
     pub const RECORDED_BITRATE: Color32 = super::FG;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn cjk_font_candidates() -> Vec<(PathBuf, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        let fonts_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        [
+            ("msyh.ttc", 0),
+            ("msyh.ttf", 0),
+            ("simhei.ttf", 0),
+            ("simsun.ttc", 0),
+            ("Deng.ttf", 0),
+        ]
+        .into_iter()
+        .map(|(name, idx)| (fonts_dir.join(name), idx))
+        .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf", 0),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJKsc-Regular.otf",
+                0,
+            ),
+            (
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                0,
+            ),
+            (
+                "/usr/share/fonts/opentype/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                0,
+            ),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                2,
+            ),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+            ("/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            (
+                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                0,
+            ),
+        ]
+        .into_iter()
+        .map(|(path, idx)| (PathBuf::from(path), idx))
+        .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        [
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+            ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+        ]
+        .into_iter()
+        .map(|(path, idx)| (PathBuf::from(path), idx))
+        .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_cjk_fonts(ctx: &Context) {
+    let Some((bytes, index)) = cjk_font_candidates()
+        .into_iter()
+        .find_map(|(path, idx)| fs::read(path).ok().map(|bytes| (bytes, idx)))
+    else {
+        return;
+    };
+
+    let mut font_data = FontData::from_owned(bytes);
+    font_data.index = index;
+
+    let mut fonts = FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("cjk".to_owned(), Arc::new(font_data));
+
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            let insert_idx = usize::min(1, list.len());
+            list.insert(insert_idx, "cjk".to_owned());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 pub fn set_theme(ctx: &Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    configure_cjk_fonts(ctx);
+
     ctx.set_theme(ThemePreference::Dark);
 
     let mut style = (*ctx.global_style()).clone();

@@ -1,4 +1,5 @@
 use super::{INDENTATION_STEP, NestingInfo, SettingControl, collapsible, notice};
+use alvr_common::i18n::tr;
 use alvr_gui_common::{
     DisplayString,
     theme::{
@@ -120,16 +121,19 @@ impl Control {
                     }
                     if entry.steamvr_restart_flag {
                         ui.colored_label(WARNING_LIGHT, "⚠")
-                            .on_hover_text_at_pointer(
+                            .on_hover_text_at_pointer(tr(
                                 "Changing this setting will make SteamVR restart!\n\
                                 Please save your in-game progress first",
-                            );
+                                "更改此设置将重启 SteamVR！\n\
+                                请先保存您的游戏进度",
+                            ));
                     }
                     if entry.real_time_flag {
                         // The emoji is blue but it will be green in the UI
-                        ui.colored_label(OK_GREEN, "🔵").on_hover_text_at_pointer(
+                        ui.colored_label(OK_GREEN, "🔵").on_hover_text_at_pointer(tr(
                             "This setting can be changed in real-time during streaming!",
-                        );
+                            "此设置可在串流期间实时更改！",
+                        ));
                     }
                 });
 

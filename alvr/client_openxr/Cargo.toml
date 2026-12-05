@@ -27,10 +27,10 @@ libc = "0.2"
 ndk-context = "0.1"
 
 [package.metadata.android]
-package = "alvr.client.dev"                # Changed for Meta Store
+package = "alvr.client.novadev"            # Changed for Meta Store
 install_location = "auto"
 build_targets = ["aarch64-linux-android"]
-runtime_libs = "../../deps/android_openxr"
+runtime_libs = "../../tmp/android_openxr"
 resources = "resources"
 
 [package.metadata.android.signing.release]
@@ -60,6 +60,8 @@ required = true
 name = "android.permission.ACCESS_WIFI_STATE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_NETWORK_STATE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CHANGE_NETWORK_STATE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.CHANGE_WIFI_MULTICAST_STATE"
 [[package.metadata.android.uses_permission]]

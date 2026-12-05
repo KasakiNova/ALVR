@@ -2,15 +2,15 @@ use super::{
     MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket,
     SHARD_COMMON_PREFIX_SIZE, ShardPrefix, SocketConnectionConfig, StreamRecvQueues,
 };
-use crate::LOCAL_IP;
+use crate::canonicalize_socket_addr;
 use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result};
-use socket2::{MaybeUninitSlice, SockRef, Socket};
+use socket2::{Domain, MaybeUninitSlice, Protocol, SockAddr, SockRef, Socket, Type};
 use std::ffi::c_int;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     mem::MaybeUninit,
-    net::{IpAddr, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
     ptr,
     sync::Arc,
     time::{Duration, Instant},
@@ -38,11 +38,41 @@ fn socket_peek(socket: &Socket, buffer: &mut [u8]) -> ConResult<usize> {
         .0)
 }
 
-pub fn bind(local_port: u16, peer_ip: IpAddr, peer_port: u16) -> Result<UdpSocket> {
-    let socket = UdpSocket::bind((LOCAL_IP, local_port))?;
-    socket.connect((peer_ip, peer_port))?;
+pub fn bind(
+    local_port: u16,
+    peer_addr: SocketAddr,
+    android_net_handle: Option<u64>,
+) -> Result<UdpSocket> {
+    let peer_addr = canonicalize_socket_addr(peer_addr);
 
-    Ok(socket)
+    let (socket, local_addr) = match peer_addr {
+        SocketAddr::V4(_) => (
+            Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?,
+            SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local_port)),
+        ),
+        SocketAddr::V6(_) => {
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.set_only_v6(true)?;
+            (
+                socket,
+                SockAddr::from(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, local_port, 0, 0)),
+            )
+        }
+    };
+
+    #[cfg(target_os = "android")]
+    if let Some(net_handle) = android_net_handle {
+        use std::os::fd::AsRawFd;
+
+        crate::bind_socket_to_android_network(socket.as_raw_fd(), net_handle)?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = android_net_handle;
+
+    socket.bind(&local_addr)?;
+    socket.connect(&SockAddr::from(peer_addr))?;
+
+    Ok(socket.into())
 }
 
 pub fn probe_peer(socket: &UdpSocket, timeout: Duration) -> Result<bool> {

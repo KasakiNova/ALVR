@@ -1,5 +1,7 @@
+mod i18n_schema;
 mod settings;
 
+pub use i18n_schema::localize_schema;
 pub use settings::*;
 pub use settings_schema;
 
@@ -19,6 +21,12 @@ use std::{
 // SessionSettings is similar to Settings but it contains every branch, even unused ones. This is
 // the settings representation that the UI uses.
 pub type SessionSettings = settings::SettingsDefault;
+
+pub fn localized_settings_schema(default: SettingsDefault) -> SchemaNode {
+    let mut schema = Settings::schema(default);
+    i18n_schema::localize_schema(&mut schema, alvr_common::i18n::language());
+    schema
+}
 
 // Stores client-negotiated streaming parameters that are needed by C++ before
 // InitializeStreaming() is called (HMD device registration). Settings-derived fields are read
@@ -573,5 +581,348 @@ mod tests {
 
         assert_eq!(settings.video.preferred_fps, 60.0);
         assert!(settings.headset.controllers.as_option().is_none());
+    }
+
+    #[test]
+    fn test_session_migration_missing_enable_usb_ncm() {
+        let mut legacy_json = json::to_value(SessionConfig::default()).unwrap();
+        legacy_json["session_settings"]["video"]["preferred_fps"] = json::json!(90.0);
+        legacy_json["session_settings"]["connection"]["web_server_port"] = json::json!(8089);
+        legacy_json["session_settings"]["connection"]["client_discovery"]["enabled"] =
+            json::json!(false);
+
+        let removed = legacy_json["session_settings"]["connection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("enable_usb_ncm");
+        assert!(removed.is_some());
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&legacy_json).unwrap();
+
+        assert!(session.session_settings.connection.enable_usb_ncm);
+        let settings = session.to_settings();
+        assert!(settings.connection.enable_usb_ncm);
+        assert_eq!(settings.video.preferred_fps, 90.0);
+        assert_eq!(settings.connection.web_server_port, 8089);
+        assert!(settings.connection.client_discovery.as_option().is_none());
+
+        // Explicit false value must also be preserved when present.
+        legacy_json["session_settings"]["connection"]["enable_usb_ncm"] = json::json!(false);
+        let mut disabled_session = SessionConfig::default();
+        disabled_session.merge_from_json(&legacy_json).unwrap();
+        assert!(!disabled_session.session_settings.connection.enable_usb_ncm);
+        assert!(!disabled_session.to_settings().connection.enable_usb_ncm);
+    }
+
+    fn unwrap_transparent(mut node: &SchemaNode) -> &SchemaNode {
+        loop {
+            match node {
+                SchemaNode::Optional { content, .. } | SchemaNode::Switch { content, .. } => {
+                    node = content;
+                }
+                SchemaNode::Vector {
+                    default_element, ..
+                } => {
+                    node = default_element;
+                }
+                SchemaNode::Dictionary { default_value, .. } => {
+                    node = default_value;
+                }
+                _ => return node,
+            }
+        }
+    }
+
+    fn find_entry<'a>(
+        schema: &'a SchemaNode,
+        path: &str,
+    ) -> (&'a HashMap<String, String>, Option<&'a SchemaNode>) {
+        let mut current = Some(schema);
+        let mut last_strings = None;
+
+        for segment in path.split('.') {
+            let node = unwrap_transparent(
+                current.unwrap_or_else(|| panic!("no content node before segment `{segment}` in `{path}`")),
+            );
+            match node {
+                SchemaNode::Section { entries, .. } => {
+                    let entry = entries
+                        .iter()
+                        .find(|e| e.name == segment)
+                        .unwrap_or_else(|| panic!("missing section entry `{segment}` in `{path}`"));
+                    last_strings = Some(&entry.strings);
+                    current = Some(&entry.content);
+                }
+                SchemaNode::Choice { variants, .. } => {
+                    let variant = variants
+                        .iter()
+                        .find(|v| v.name == segment)
+                        .unwrap_or_else(|| panic!("missing choice variant `{segment}` in `{path}`"));
+                    last_strings = Some(&variant.strings);
+                    current = variant.content.as_ref();
+                }
+                other => panic!("unexpected node {other:?} before segment `{segment}` in `{path}`"),
+            }
+        }
+
+        (last_strings.expect("path must not be empty"), current)
+    }
+
+    fn contains_cjk(text: &str) -> bool {
+        text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    fn assert_no_cjk_in_schema(node: &SchemaNode, path: &str) {
+        match node {
+            SchemaNode::Section { entries, .. } => {
+                for entry in entries {
+                    let child_path = if path.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{path}.{}", entry.name)
+                    };
+                    for (k, v) in &entry.strings {
+                        assert!(
+                            !contains_cjk(v),
+                            "unexpected CJK in English schema at `{child_path}.{k}`: {v:?}"
+                        );
+                    }
+                    assert_no_cjk_in_schema(&entry.content, &child_path);
+                }
+            }
+            SchemaNode::Choice { variants, .. } => {
+                for variant in variants {
+                    let child_path = if path.is_empty() {
+                        variant.name.clone()
+                    } else {
+                        format!("{path}.{}", variant.name)
+                    };
+                    for (k, v) in &variant.strings {
+                        assert!(
+                            !contains_cjk(v),
+                            "unexpected CJK in English schema at `{child_path}.{k}`: {v:?}"
+                        );
+                    }
+                    if let Some(content) = &variant.content {
+                        assert_no_cjk_in_schema(content, &child_path);
+                    }
+                }
+            }
+            SchemaNode::Optional { content, .. } | SchemaNode::Switch { content, .. } => {
+                assert_no_cjk_in_schema(content, path);
+            }
+            SchemaNode::Array(elements) => {
+                for element in elements {
+                    assert_no_cjk_in_schema(element, path);
+                }
+            }
+            SchemaNode::Vector {
+                default_element, ..
+            } => assert_no_cjk_in_schema(default_element, path),
+            SchemaNode::Dictionary { default_value, .. } => {
+                assert_no_cjk_in_schema(default_value, path);
+            }
+            SchemaNode::Number { suffix, .. } => {
+                if let Some(suffix) = suffix {
+                    assert!(
+                        !contains_cjk(suffix),
+                        "unexpected CJK in English schema suffix at `{path}`: {suffix:?}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_settings_schema_en_verbatim() {
+        let mut schema = Settings::schema(session_settings_default());
+        localize_schema(&mut schema, alvr_common::Language::En);
+
+        assert_no_cjk_in_schema(&schema, "");
+
+        for tab in ["video", "audio", "headset", "connection", "extra"] {
+            let (strings, _) = find_entry(&schema, tab);
+            assert!(
+                !strings.contains_key("display_name"),
+                "upstream English top-level tab `{tab}` should not have custom display_name"
+            );
+        }
+
+        let (ncm_strings, _) = find_entry(&schema, "connection.enable_usb_ncm");
+        assert_eq!(
+            ncm_strings.get("display_name").map(String::as_str),
+            Some("Enable USB NCM")
+        );
+        assert!(
+            ncm_strings
+                .get("help")
+                .is_some_and(|h| h.contains("USB NCM direct networking"))
+        );
+
+        let (_, Some(SchemaNode::Number { suffix, .. })) =
+            find_entry(&schema, "video.max_buffering_frames")
+        else {
+            panic!("expected Number node for video.max_buffering_frames");
+        };
+        assert_eq!(suffix.as_deref(), Some(" frames"));
+    }
+
+    #[test]
+    fn test_settings_schema_zh_cn_and_zero_unused_keys() {
+        let entry_keys = i18n_schema::all_zh_cn_entry_keys();
+        assert!(
+            entry_keys.windows(2).all(|w| w[0] < w[1]),
+            "ZH_CN_ENTRIES must be strictly sorted for binary search"
+        );
+        let suffix_keys = i18n_schema::all_zh_cn_suffix_keys();
+        assert!(
+            suffix_keys.windows(2).all(|w| w[0] < w[1]),
+            "ZH_CN_SUFFIXES must be strictly sorted for binary search"
+        );
+
+        let mut schema = Settings::schema(session_settings_default());
+        let matched = i18n_schema::localize_zh_cn_and_collect_matches(&mut schema);
+
+        let unused_entries: Vec<&str> = entry_keys
+            .into_iter()
+            .filter(|k| !matched.entries.contains(*k))
+            .collect();
+        assert!(
+            unused_entries.is_empty(),
+            "unused ZH_CN_ENTRIES keys: {unused_entries:?}"
+        );
+
+        let unused_suffixes: Vec<&str> = suffix_keys
+            .into_iter()
+            .filter(|k| !matched.suffixes.contains(*k))
+            .collect();
+        assert!(
+            unused_suffixes.is_empty(),
+            "unused ZH_CN_SUFFIXES keys: {unused_suffixes:?}"
+        );
+
+        for (path, expected_name) in [
+            ("video", "视频"),
+            ("audio", "音频"),
+            ("headset", "头显"),
+            ("connection", "连接"),
+            ("extra", "其他"),
+            ("connection.enable_usb_ncm", "启用 USB NCM"),
+            ("connection.wired_client_type.Store", "应用商店版"),
+            ("connection.wired_client_type.Github", "GitHub 版"),
+            ("connection.wired_client_type.Custom", "自定义"),
+            ("extra.logging.notification_level.Error", "错误"),
+            ("extra.logging.notification_level.Warning", "警告"),
+            ("extra.logging.notification_level.Info", "信息"),
+            ("extra.logging.notification_level.Debug", "调试"),
+            ("extra.logging.client_log_report_level.Error", "错误"),
+            ("extra.logging.client_log_report_level.Warning", "警告"),
+            ("extra.logging.client_log_report_level.Info", "信息"),
+            ("extra.logging.client_log_report_level.Debug", "调试"),
+            ("extra.logging.debug_groups.server_impl", "服务端实现"),
+            ("extra.logging.debug_groups.decoder", "解码器"),
+            ("video.color_correction.sharpening", "锐化"),
+            ("video.clientside_post_processing.sharpening", "锐化"),
+            ("headset.controllers.hand_tracking_interaction", "手势交互"),
+            (
+                "headset.controllers.hand_tracking_interaction.only_touch",
+                "仅触发触摸",
+            ),
+            ("extra.capture", "捕获与录制"),
+            ("extra.capture.rolling_video_files", "循环分段录像"),
+            ("extra.language", "界面语言"),
+            ("extra.language.System", "跟随系统"),
+            ("extra.language.SimplifiedChinese", "简体中文"),
+        ] {
+            let (strings, _) = find_entry(&schema, path);
+            assert_eq!(
+                strings.get("display_name").map(String::as_str),
+                Some(expected_name),
+                "unexpected ZhCn display_name at `{path}`"
+            );
+        }
+
+        let (ncm_strings, _) = find_entry(&schema, "connection.enable_usb_ncm");
+        assert!(
+            ncm_strings
+                .get("help")
+                .is_some_and(|h| h.contains("USB NCM 网络直连"))
+        );
+
+        for path in [
+            "video.max_buffering_frames",
+            "video.bitrate.mode.Adaptive.decoder_latency_limiter.latency_overstep_frames",
+            "headset.controllers.steamvr_pipeline_frames",
+            "connection.statistics_history_size",
+        ] {
+            let (_, Some(SchemaNode::Number { suffix, .. })) = find_entry(&schema, path) else {
+                panic!("expected Number node at `{path}`");
+            };
+            assert_eq!(
+                suffix.as_deref(),
+                Some(" 帧"),
+                "unexpected ZhCn suffix at `{path}`"
+            );
+        }
+
+        let (mic_strings, _) = find_entry(&schema, "audio.microphone");
+        #[cfg(windows)]
+        assert!(mic_strings.contains_key("notice"));
+        #[cfg(not(windows))]
+        assert!(!mic_strings.contains_key("notice"));
+
+        let (script_strings, _) = find_entry(&schema, "connection.enable_on_connect_script");
+        #[cfg(windows)]
+        assert!(
+            script_strings
+                .get("help")
+                .is_some_and(|h| h.contains("on_connect.bat"))
+        );
+        #[cfg(not(windows))]
+        assert!(
+            script_strings
+                .get("help")
+                .is_some_and(|h| h.contains("on_connect.sh"))
+        );
+    }
+
+    #[test]
+    fn test_settings_schema_follows_global_language() {
+        let prev = alvr_common::i18n::language();
+
+        alvr_common::i18n::set_language(alvr_common::Language::En);
+        let en_schema = localized_settings_schema(session_settings_default());
+        let (en_ncm, _) = find_entry(&en_schema, "connection.enable_usb_ncm");
+        assert_eq!(
+            en_ncm.get("display_name").map(String::as_str),
+            Some("Enable USB NCM")
+        );
+
+        alvr_common::i18n::set_language(alvr_common::Language::ZhCn);
+        let zh_schema = localized_settings_schema(session_settings_default());
+        let (zh_video, _) = find_entry(&zh_schema, "video");
+        assert_eq!(zh_video.get("display_name").map(String::as_str), Some("视频"));
+        let (zh_ncm, _) = find_entry(&zh_schema, "connection.enable_usb_ncm");
+        assert_eq!(
+            zh_ncm.get("display_name").map(String::as_str),
+            Some("启用 USB NCM")
+        );
+
+        alvr_common::i18n::set_language(prev);
+    }
+
+    #[test]
+    fn test_session_migration_missing_language_defaults_to_system() {
+        let mut legacy_json = json::to_value(SessionConfig::default()).unwrap();
+        legacy_json["session_settings"]["extra"]
+            .as_object_mut()
+            .unwrap()
+            .remove("language");
+
+        let mut merged = SessionConfig::default();
+        merged.merge_from_json(&legacy_json).unwrap();
+        assert_eq!(merged.to_settings().extra.language, LanguageSetting::System);
     }
 }

@@ -1,7 +1,12 @@
 use crate::{
     InstallationInfo, Progress, ReleaseChannelsInfo, ReleaseInfo, UiMessage, WorkerMessage,
 };
-use alvr_common::{ToAny, anyhow::Result, semver::Version};
+use alvr_common::{
+    ToAny,
+    anyhow::Result,
+    i18n::{tr, tr_with},
+    semver::Version,
+};
 use anyhow::{Context, bail};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
@@ -136,7 +141,7 @@ fn install_and_launch_apk(
     release: ReleaseInfo,
 ) -> Result<()> {
     worker_message_sender.send(WorkerMessage::ProgressUpdate(Progress {
-        message: "Starting install".into(),
+        message: tr("Starting install", "开始安装").into(),
         progress: 0.0,
     }))?;
 
@@ -144,15 +149,15 @@ fn install_and_launch_apk(
     let apk_name = "alvr_client_android.apk";
     let apk_path = root.join(apk_name);
     if !apk_path.exists() {
-        let apk_url = release
-            .assets
-            .get(apk_name)
-            .ok_or(anyhow::anyhow!("Unable to determine download URL"))?;
+        let apk_url = release.assets.get(apk_name).ok_or(anyhow::anyhow!(tr(
+            "Unable to determine download URL",
+            "无法确定下载链接"
+        )))?;
         let apk_buffer = alvr_adb::commands::download(apk_url, |downloaded, total| {
             let progress = total.map_or(0.0, |t| downloaded as f32 / t as f32);
             worker_message_sender
                 .send(WorkerMessage::ProgressUpdate(Progress {
-                    message: "Downloading Client APK".into(),
+                    message: tr("Downloading Client APK", "正在下载客户端 APK").into(),
                     progress,
                 }))
                 .ok();
@@ -166,7 +171,7 @@ fn install_and_launch_apk(
         let progress = total.map_or(0.0, |t| downloaded as f32 / t as f32);
         worker_message_sender
             .send(WorkerMessage::ProgressUpdate(Progress {
-                message: "Downloading ADB".into(),
+                message: tr("Downloading ADB", "正在下载 ADB").into(),
                 progress,
             }))
             .ok();
@@ -175,14 +180,18 @@ fn install_and_launch_apk(
     let device_serial = alvr_adb::commands::list_devices(&adb_path)?
         .iter()
         .find_map(|d| d.serial.clone())
-        .ok_or(anyhow::anyhow!("Failed to find connected device"))?;
+        .ok_or(anyhow::anyhow!(tr(
+            "Failed to find connected device",
+            "未找到已连接的设备"
+        )))?;
 
     let v = if release.version.starts_with('v') {
         release.version[1..].to_string()
     } else {
         release.version
     };
-    let version = Version::parse(&v).context("Failed to parse release version")?;
+    let version =
+        Version::parse(&v).context(tr("Failed to parse release version", "解析版本号失败"))?;
     let stable = version.pre.is_empty() && !version.build.contains("nightly");
     let application_id = if stable {
         alvr_system_info::PACKAGE_NAME_GITHUB_STABLE
@@ -192,14 +201,14 @@ fn install_and_launch_apk(
 
     if alvr_adb::commands::is_package_installed(&adb_path, &device_serial, application_id)? {
         worker_message_sender.send(WorkerMessage::ProgressUpdate(Progress {
-            message: "Uninstalling old APK".into(),
+            message: tr("Uninstalling old APK", "正在卸载旧版 APK").into(),
             progress: 0.0,
         }))?;
         alvr_adb::commands::uninstall_package(&adb_path, &device_serial, application_id)?;
     }
 
     worker_message_sender.send(WorkerMessage::ProgressUpdate(Progress {
-        message: "Installing new APK".into(),
+        message: tr("Installing new APK", "正在安装新版 APK").into(),
         progress: 0.0,
     }))?;
     alvr_adb::commands::install_package(&adb_path, &device_serial, &apk_path.to_string_lossy())?;
@@ -230,7 +239,10 @@ async fn download(
                 }))?
             }
             None => worker_message_sender.send(WorkerMessage::ProgressUpdate(Progress {
-                message: format!("{message} (Progress unavailable)"),
+                message: tr_with(
+                    || format!("{message} (Progress unavailable)"),
+                    || format!("{message}（无法获取进度）"),
+                ),
                 progress: 0.5,
             }))?,
         }
@@ -246,7 +258,7 @@ async fn install_server(
     req_client: &reqwest::Client,
 ) -> Result<()> {
     worker_message_sender.send(WorkerMessage::ProgressUpdate(Progress {
-        message: "Starting install".into(),
+        message: tr("Starting install", "开始安装").into(),
         progress: 0.0,
     }))?;
 
@@ -256,14 +268,14 @@ async fn install_server(
         "alvr_streamer_linux.tar.gz"
     };
 
-    let url = release_info
-        .assets
-        .get(file_name)
-        .ok_or(anyhow::anyhow!("Unable to determine download link"))?;
+    let url = release_info.assets.get(file_name).ok_or(anyhow::anyhow!(tr(
+        "Unable to determine download link",
+        "无法确定下载链接"
+    )))?;
 
     let buffer = download(
         worker_message_sender,
-        "Downloading Streamer",
+        tr("Downloading Streamer", "正在下载串流端"),
         url,
         req_client,
     )
@@ -371,7 +383,7 @@ pub fn launch_dashboard(version: &str) -> Result<()> {
     } else if cfg!(target_os = "linux") {
         installation_dir.join("alvr_streamer_linux/bin/alvr_dashboard")
     } else {
-        bail!("Unsupported platform")
+        bail!("{}", tr("Unsupported platform", "不支持的平台"))
     };
 
     Command::new(dashboard_path).spawn()?;
