@@ -2,7 +2,7 @@ use alvr_common::{DeviceMotion, LogEntry, LogSeverity, Pose, info};
 use alvr_packets::{ButtonValue, FaceData};
 use alvr_session::SessionConfig;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct StatisticsSummary {
@@ -139,6 +139,28 @@ impl Event {
     }
 }
 
+type EventCallback = fn(EventType);
+type HasSubscribersCallback = fn() -> bool;
+
+static EVENT_CALLBACK: OnceLock<EventCallback> = OnceLock::new();
+static HAS_SUBSCRIBERS_CALLBACK: OnceLock<HasSubscribersCallback> = OnceLock::new();
+
+pub fn set_event_callback(callback: EventCallback, has_subscribers: HasSubscribersCallback) {
+    let _ = EVENT_CALLBACK.set(callback);
+    let _ = HAS_SUBSCRIBERS_CALLBACK.set(has_subscribers);
+}
+
+pub fn has_subscribers() -> bool {
+    HAS_SUBSCRIBERS_CALLBACK.get().is_some_and(|f| f())
+}
+
 pub fn send_event(event_type: EventType) {
-    info!("{}", serde_json::to_string(&event_type).unwrap());
+    if let Some(callback) = EVENT_CALLBACK.get() {
+        callback(event_type);
+    } else if !matches!(
+        event_type,
+        EventType::GraphStatistics(_) | EventType::StatisticsSummary(_)
+    ) {
+        info!("{}", serde_json::to_string(&event_type).unwrap());
+    }
 }

@@ -91,7 +91,6 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
                 )
                 .route("/buttons", routing::post(set_buttons))
                 .route("/insert-idr", routing::post(insert_idr))
-                .route("/capture-frame", routing::post(capture_frame))
                 .nest(
                     "/recording",
                     Router::new()
@@ -206,16 +205,12 @@ async fn insert_idr(State(ctx): State<Arc<ConnectionContext>>) {
     ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
 }
 
-async fn capture_frame(State(ctx): State<Arc<ConnectionContext>>) {
-    ctx.events_sender.send(ServerCoreEvent::CaptureFrame).ok();
-}
-
 async fn start_recording(State(ctx): State<Arc<ConnectionContext>>) {
     crate::create_recording_file(&ctx, crate::SESSION_MANAGER.read().settings())
 }
 
 async fn stop_recording(State(ctx): State<Arc<ConnectionContext>>) {
-    *ctx.video_recording_file.lock() = None;
+    crate::stop_recording(&ctx);
 }
 
 async fn add_firewall_rules() {

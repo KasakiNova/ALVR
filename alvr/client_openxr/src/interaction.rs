@@ -150,13 +150,15 @@ pub struct InteractionSourcesConfig {
 
 impl InteractionSourcesConfig {
     pub fn new(config: &ClientStreamConfig) -> Self {
+        let face_tracking = config.settings.headset.face_tracking.as_option();
+        let eye_tracking_osc_override =
+            face_tracking.is_some_and(|c| c.eye_tracking_osc_override.enabled());
+
         Self {
-            face_tracking: config
-                .settings
-                .headset
-                .face_tracking
-                .as_option()
-                .map(|c| c.sources.clone()),
+            face_tracking: face_tracking.map(|c| c.sources.clone()).filter(|sources| {
+                !eye_tracking_osc_override
+                    || *sources == FaceTrackingSourcesConfig::PreferFullFaceTracking
+            }),
             body_tracking: config
                 .settings
                 .headset
@@ -696,6 +698,7 @@ pub fn get_reference_space(
         .unwrap()
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn get_head_data(
     xr_session: &xr::Session<xr::OpenGlEs>,
     platform: Platform,
@@ -704,6 +707,7 @@ pub fn get_head_data(
     time: Duration,
     future_time: Duration,
     last_view_params: &[ViewParams; 2],
+    check_views: bool,
 ) -> Option<(DeviceMotion, Option<[ViewParams; 2]>)> {
     let xr_time = crate::to_xr_time(time);
 
@@ -714,20 +718,6 @@ pub fn get_head_data(
     if !head_location
         .location_flags
         .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-    {
-        return None;
-    }
-
-    let (view_flags, views) = xr_session
-        .locate_views(
-            xr::ViewConfigurationType::PRIMARY_STEREO,
-            xr_time,
-            stage_reference_space,
-        )
-        .ok()?;
-
-    if !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
-        || !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
     {
         return None;
     }
@@ -782,23 +772,41 @@ pub fn get_head_data(
         }
     }
 
-    let last_ipd_m = last_view_params[0]
-        .pose
-        .position
-        .distance(last_view_params[1].pose.position);
-    let current_ipd_m = crate::from_xr_vec3(views[1].pose.position)
-        .distance(crate::from_xr_vec3(views[0].pose.position));
-    let view_params = if f32::abs(current_ipd_m - last_ipd_m) > IPD_CHANGE_EPS {
-        Some([
-            ViewParams {
-                pose: motion.pose.inverse() * crate::from_xr_pose(views[0].pose),
-                fov: crate::from_xr_fov(views[0].fov),
-            },
-            ViewParams {
-                pose: motion.pose.inverse() * crate::from_xr_pose(views[1].pose),
-                fov: crate::from_xr_fov(views[1].fov),
-            },
-        ])
+    let view_params = if check_views {
+        let (view_flags, views) = xr_session
+            .locate_views(
+                xr::ViewConfigurationType::PRIMARY_STEREO,
+                xr_time,
+                stage_reference_space,
+            )
+            .ok()?;
+
+        if !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
+            || !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
+        {
+            return None;
+        }
+
+        let last_ipd_m = last_view_params[0]
+            .pose
+            .position
+            .distance(last_view_params[1].pose.position);
+        let current_ipd_m = crate::from_xr_vec3(views[1].pose.position)
+            .distance(crate::from_xr_vec3(views[0].pose.position));
+        if f32::abs(current_ipd_m - last_ipd_m) > IPD_CHANGE_EPS {
+            Some([
+                ViewParams {
+                    pose: motion.pose.inverse() * crate::from_xr_pose(views[0].pose),
+                    fov: crate::from_xr_fov(views[0].fov),
+                },
+                ViewParams {
+                    pose: motion.pose.inverse() * crate::from_xr_pose(views[1].pose),
+                    fov: crate::from_xr_fov(views[1].fov),
+                },
+            ])
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -813,12 +821,13 @@ pub fn get_hand_data(
     reference_space: &xr::Space,
     time: Duration,
     future_time: Duration,
+    hand_joints_time: Duration,
     hand_source: &HandInteraction,
     last_controller_pose: &mut Pose,
     last_palm_pose: &mut Pose,
 ) -> HandData {
     let xr_time = crate::to_xr_time(time);
-    let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
+    let xr_hand_joints_time = crate::to_xr_time(hand_joints_time);
 
     let grip_motion = if hand_source
         .grip_action
@@ -913,7 +922,7 @@ pub fn get_hand_data(
 
     let skeleton_joints = if let Some(tracker) = &hand_source.skeleton_tracker
         && let Some(joint_locations) = reference_space
-            .locate_hand_joints(tracker, xr_now)
+            .locate_hand_joints(tracker, xr_hand_joints_time)
             .ok()
             .flatten()
     {
@@ -931,12 +940,7 @@ pub fn get_hand_data(
             last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
         }
 
-        let mut joints: [_; 26] = joint_locations
-            .iter()
-            .map(|j| crate::from_xr_pose(j.pose))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let mut joints = std::array::from_fn(|i| crate::from_xr_pose(joint_locations[i].pose));
 
         joints[0] = *last_palm_pose;
 

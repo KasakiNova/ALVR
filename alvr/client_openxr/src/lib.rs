@@ -127,6 +127,29 @@ fn set_performance_level(
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn set_android_thread_type(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    thread_type: xr::AndroidThreadTypeKHR,
+) {
+    if let Some(thread_settings) = xr_session.instance().exts().khr_android_thread_settings {
+        let tid = unsafe { libc::gettid() } as u32;
+        let res = unsafe {
+            (thread_settings.set_android_application_thread)(xr_session.as_raw(), thread_type, tid)
+        };
+        if res != xr::sys::Result::SUCCESS {
+            alvr_common::warn!("Failed to set Android OpenXR thread type {thread_type:?}: {res:?}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn set_android_thread_type(
+    _xr_session: &xr::Session<xr::OpenGlEs>,
+    _thread_type: xr::AndroidThreadTypeKHR,
+) {
+}
+
 fn default_view() -> xr::View {
     xr::View {
         pose: xr::Posef {
@@ -229,6 +252,7 @@ pub fn entry_point() {
     #[cfg(target_os = "android")]
     {
         selected_exts.khr_android_create_instance = true;
+        selected_exts.khr_android_thread_settings = true;
     }
     selected_exts.khr_convert_timespec_time = true;
     selected_exts.khr_opengl_es_enable = true;
@@ -435,6 +459,11 @@ pub fn entry_point() {
                             xr_session
                                 .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
                                 .unwrap();
+
+                            set_android_thread_type(
+                                &xr_session,
+                                xr::AndroidThreadTypeKHR::RENDERER_MAIN,
+                            );
 
                             core_context.resume();
 

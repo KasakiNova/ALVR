@@ -109,12 +109,16 @@ impl Lobby {
 
         // future_time doesn't have to be any particular value, just something after vsync_time
         let future_time = vsync_time + Duration::from_millis(80);
+        let hand_joints_time = crate::xr_runtime_now(self.xr_session.instance())
+            .map(crate::from_xr_time)
+            .unwrap_or(vsync_time);
         let left_hand_data = interaction::get_hand_data(
             &self.xr_session,
             self.platform,
             &self.reference_space,
             vsync_time,
             future_time,
+            hand_joints_time,
             &self.interaction_ctx.read().hands_interaction[0],
             &mut Pose::default(),
             &mut Pose::default(),
@@ -125,6 +129,7 @@ impl Lobby {
             &self.reference_space,
             vsync_time,
             future_time,
+            hand_joints_time,
             &self.interaction_ctx.read().hands_interaction[1],
             &mut Pose::default(),
             &mut Pose::default(),

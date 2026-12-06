@@ -18,7 +18,7 @@ pub use tracking::HandType;
 use crate::connection::VideoPacket;
 use alvr_common::{
     AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
-    Pose, ViewParams, dbg_server_core, error,
+    Pose, RelaxedAtomic, ViewParams, dbg_server_core, error,
     glam::{Quat, UVec2, Vec2},
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
@@ -40,7 +40,7 @@ use std::{
     env,
     ffi::OsStr,
     fs::File,
-    io::Write,
+    io::{BufWriter, Write},
     sync::{
         Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -98,11 +98,59 @@ pub enum ServerCoreEvent {
     },
     Buttons(Vec<ButtonEntry>), // Note: this is after mapping
     RequestIDR,
-    CaptureFrame,
     GameRenderLatencyFeedback(Duration), // only used for SteamVR
     ShutdownPending,
     RestartPending,
     ProximityState(bool),
+}
+
+const VIDEO_RECORDING_CHANNEL_CAPACITY: usize = 64;
+
+struct VideoRecordingWriter {
+    sender: Option<SyncSender<Vec<u8>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl VideoRecordingWriter {
+    fn new(file: File, initial_config: Option<Vec<u8>>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(VIDEO_RECORDING_CHANNEL_CAPACITY);
+        let worker = thread::spawn(move || {
+            let mut writer = BufWriter::new(file);
+            if let Some(config) = initial_config
+                && let Err(e) = writer.write_all(&config)
+            {
+                error!("Failed to write video recording header: {e}");
+                return;
+            }
+            while let Ok(chunk) = receiver.recv() {
+                if let Err(e) = writer.write_all(&chunk) {
+                    error!("Failed to write video recording frame: {e}");
+                    break;
+                }
+            }
+            writer.flush().ok();
+        });
+
+        Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        }
+    }
+
+    fn write(&self, data: Vec<u8>) {
+        if let Some(sender) = &self.sender
+            && matches!(sender.try_send(data), Err(TrySendError::Full(_)))
+        {
+            warn!("Video recording queue full, dropping recorded frame to avoid encoder stall");
+        }
+    }
+
+    fn close_and_join(mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            worker.join().ok();
+        }
+    }
 }
 
 pub struct ConnectionContext {
@@ -112,7 +160,8 @@ pub struct ConnectionContext {
     tracking_manager: RwLock<TrackingManager>,
     decoder_config: Mutex<Option<DecoderInitializationConfig>>,
     video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
-    video_recording_file: Mutex<Option<File>>,
+    video_recording_file: Mutex<Option<VideoRecordingWriter>>,
+    recording_active: RelaxedAtomic,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
@@ -133,12 +182,21 @@ pub fn create_recording_file(connection_context: &ConnectionContext, settings: &
     ));
 
     match File::create(path) {
-        Ok(mut file) => {
-            if let Some(config) = &*connection_context.decoder_config.lock() {
-                file.write_all(&config.config_buffer).ok();
-            }
+        Ok(file) => {
+            let initial_config = connection_context
+                .decoder_config
+                .lock()
+                .as_ref()
+                .map(|config| config.config_buffer.clone());
 
-            *connection_context.video_recording_file.lock() = Some(file);
+            let writer = VideoRecordingWriter::new(file, initial_config);
+            let prev = connection_context
+                .video_recording_file
+                .lock()
+                .replace(writer);
+            connection_context.recording_active.set(true);
+            // Drop previous writer outside lock; its background thread flushes and exits cleanly.
+            drop(prev);
 
             connection_context
                 .events_sender
@@ -149,6 +207,12 @@ pub fn create_recording_file(connection_context: &ConnectionContext, settings: &
             error!("Failed to record video on disk: {e}");
         }
     }
+}
+
+pub fn stop_recording(connection_context: &ConnectionContext) {
+    connection_context.recording_active.set(false);
+    let prev = connection_context.video_recording_file.lock().take();
+    drop(prev);
 }
 
 pub fn notify_restart_driver() {
@@ -163,8 +227,8 @@ pub fn notify_restart_driver() {
     }
 }
 
-pub fn settings() -> Settings {
-    SESSION_MANAGER.read().settings().clone()
+pub fn settings() -> Arc<Settings> {
+    SESSION_MANAGER.read().settings_arc()
 }
 
 pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
@@ -210,7 +274,7 @@ impl ServerCoreContext {
         let (events_sender, events_receiver) = mpsc::channel();
 
         // Create a temporary StatisticsManager until a headset connects
-        let initial_settings = SESSION_MANAGER.read().settings().clone();
+        let initial_settings = settings();
         let stats = StatisticsManager::new(
             initial_settings.connection.statistics_history_size,
             Duration::from_secs_f32(1.0 / 90.0),
@@ -231,6 +295,7 @@ impl ServerCoreContext {
             decoder_config: Mutex::new(None),
             video_mirror_sender: Mutex::new(None),
             video_recording_file: Mutex::new(None),
+            recording_active: RelaxedAtomic::new(false),
             connection_threads: Mutex::new(Vec::new()),
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
@@ -314,8 +379,7 @@ impl ServerCoreContext {
             .map(|stats| stats.motion_to_photon_latency_average())
             .unwrap_or_default();
 
-        let max_prediction =
-            Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
+        let max_prediction = Duration::from_millis(settings().headset.max_prediction_ms);
 
         if latency > max_prediction {
             warn!("Latency is too high. Clamping prediction");
@@ -340,35 +404,32 @@ impl ServerCoreContext {
     pub fn send_haptics(&self, haptics: Haptics) {
         dbg_server_core!("send_haptics");
 
-        let haptics_config = {
-            let session_manager_lock = SESSION_MANAGER.read();
+        let settings = settings();
 
-            if session_manager_lock.settings().extra.logging.log_haptics {
-                alvr_events::send_event(EventType::Haptics(HapticsEvent {
-                    path: DEVICE_ID_TO_PATH.get(&haptics.device_id).map_or_else(
-                        || format!("Unknown (ID: {:#16x})", haptics.device_id),
-                        |p| (*p).to_owned(),
-                    ),
-                    duration: haptics.duration,
-                    frequency: haptics.frequency,
-                    amplitude: haptics.amplitude,
-                }))
-            }
+        if settings.extra.logging.log_haptics {
+            alvr_events::send_event(EventType::Haptics(HapticsEvent {
+                path: DEVICE_ID_TO_PATH.get(&haptics.device_id).map_or_else(
+                    || format!("Unknown (ID: {:#16x})", haptics.device_id),
+                    |p| (*p).to_owned(),
+                ),
+                duration: haptics.duration,
+                frequency: haptics.frequency,
+                amplitude: haptics.amplitude,
+            }))
+        }
 
-            session_manager_lock
-                .settings()
-                .headset
-                .controllers
-                .as_option()
-                .and_then(|c| c.haptics.as_option().cloned())
-        };
+        let haptics_config = settings
+            .headset
+            .controllers
+            .as_option()
+            .and_then(|c| c.haptics.as_option());
 
         if let (Some(config), Some(sender)) = (
             haptics_config,
             &mut *self.connection_context.haptics_sender.lock(),
         ) {
             sender
-                .send_header(&haptics::map_haptics(&config, haptics))
+                .send_header(&haptics::map_haptics(config, haptics))
                 .ok();
         }
     }
@@ -380,8 +441,10 @@ impl ServerCoreContext {
             sender.send(config_buffer.clone()).ok();
         }
 
-        if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
-            file.write_all(&config_buffer).ok();
+        if self.connection_context.recording_active.value()
+            && let Some(writer) = &*self.connection_context.video_recording_file.lock()
+        {
+            writer.write(config_buffer.clone());
         }
 
         *self.connection_context.decoder_config.lock() = Some(DecoderInitializationConfig {
@@ -408,17 +471,13 @@ impl ServerCoreContext {
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
+            let settings = settings();
 
             if is_idr {
                 STREAM_CORRUPTED.store(false, Ordering::SeqCst);
             }
 
-            if let Switch::Enabled(config) = &SESSION_MANAGER
-                .read()
-                .settings()
-                .extra
-                .capture
-                .rolling_video_files
+            if let Switch::Enabled(config) = &settings.extra.capture.rolling_video_files
                 && Instant::now()
                     > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
             {
@@ -428,28 +487,25 @@ impl ServerCoreContext {
                     .ok();
 
                 if is_idr {
-                    create_recording_file(
-                        &self.connection_context,
-                        SESSION_MANAGER.read().settings(),
-                    );
+                    create_recording_file(&self.connection_context, &settings);
                     *LAST_IDR_INSTANT.lock() = Instant::now();
                 }
             }
 
             if !STREAM_CORRUPTED.load(Ordering::SeqCst)
-                || !SESSION_MANAGER
-                    .read()
-                    .settings()
-                    .connection
-                    .avoid_video_glitching
+                || !settings.connection.avoid_video_glitching
             {
-                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
-                    sender.send(nal_buffer.clone()).ok();
-                }
-
-                if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
-                    file.write_all(&nal_buffer).ok();
-                }
+                let mirror_buf = self
+                    .connection_context
+                    .video_mirror_sender
+                    .lock()
+                    .is_some()
+                    .then(|| nal_buffer.clone());
+                let record_buf = self
+                    .connection_context
+                    .recording_active
+                    .value()
+                    .then(|| nal_buffer.clone());
 
                 let sender_result = sender.try_send(VideoPacket {
                     header: VideoPacketHeader {
@@ -467,6 +523,18 @@ impl ServerCoreContext {
                         .send(ServerCoreEvent::RequestIDR)
                         .ok();
                     warn!("Dropping video packet. Reason: Can't push to network");
+                }
+
+                if let Some(buf) = mirror_buf
+                    && let Some(mirror_sender) = &*self.connection_context.video_mirror_sender.lock()
+                {
+                    mirror_sender.send(buf).ok();
+                }
+
+                if let Some(buf) = record_buf
+                    && let Some(writer) = &*self.connection_context.video_recording_file.lock()
+                {
+                    writer.write(buf);
                 }
             } else {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
@@ -486,13 +554,12 @@ impl ServerCoreContext {
     pub fn get_dynamic_encoder_params(&self) -> Option<DynamicEncoderParams> {
         dbg_server_core!("get_dynamic_encoder_params");
 
-        let pair = {
-            let session_manager_lock = SESSION_MANAGER.read();
-            self.connection_context
-                .bitrate_manager
-                .lock()
-                .get_encoder_params(&session_manager_lock.settings().video.bitrate)
-        };
+        let settings = settings();
+        let pair = self
+            .connection_context
+            .bitrate_manager
+            .lock()
+            .get_encoder_params(&settings.video.bitrate);
 
         pair.map(|(params, stats)| {
             if let Some(stats_manager) = &mut *self.connection_context.statistics_manager.write() {
@@ -517,17 +584,11 @@ impl ServerCoreContext {
             stats.report_frame_present(target_timestamp, offset);
         }
 
-        let session_manager_lock = SESSION_MANAGER.read();
+        let settings = settings();
         self.connection_context
             .bitrate_manager
             .lock()
-            .report_frame_present(
-                &session_manager_lock
-                    .settings()
-                    .video
-                    .bitrate
-                    .adapt_to_framerate,
-            );
+            .report_frame_present(&settings.video.bitrate.adapt_to_framerate);
     }
 
     pub fn duration_until_next_vsync(&self) -> Option<Duration> {
@@ -603,9 +664,13 @@ impl Drop for ServerCoreContext {
             thread::sleep(Duration::from_millis(100));
         }
 
-        // Dropping the webserver runtime is bugged on linux and will prevent StemVR shutdown
-        if !cfg!(target_os = "linux") {
-            self.webserver_runtime.take();
+        // Ensure any in-flight video recording and session.json writes are flushed before shutdown
+        self.connection_context.recording_active.set(false);
+        if let Some(writer) = self.connection_context.video_recording_file.lock().take() {
+            writer.close_and_join();
         }
+        SESSION_MANAGER.read().flush_session();
+
+        self.webserver_runtime.take();
     }
 }

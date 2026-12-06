@@ -96,49 +96,101 @@ const SHARD_COMMON_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
     + mem::size_of::<u32>() // shards count
     + mem::size_of::<u32>(); // shards index
 
-fn configure_socket(socket: &Socket, config: &SocketConnectionConfig) -> Result<()> {
+const UDP_MAX_SEND_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
+const UDP_MAX_RECV_BUFFER_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT_BYTES: u32 = 64 * 1024; // 64 KiB
+
+fn resolve_buffer_size(
+    size: SocketBufferSize,
+    transport: SocketTransport,
+    is_send: bool,
+) -> Option<usize> {
+    match (transport, size) {
+        (_, SocketBufferSize::Default) => None,
+        // Keep TCP buffers on OS dynamic autotuning unless explicitly overridden;
+        // locking TCP SO_SNDBUF/SO_RCVBUF to huge values causes bufferbloat and disables autotuning.
+        (SocketTransport::Tcp, SocketBufferSize::Maximum) => None,
+        (SocketTransport::Udp, SocketBufferSize::Maximum) => Some(if is_send {
+            UDP_MAX_SEND_BUFFER_SIZE
+        } else {
+            UDP_MAX_RECV_BUFFER_SIZE
+        }),
+        // socket2 casts buffer size to c_int; clamp to i32::MAX to prevent negative wrap-around.
+        (_, SocketBufferSize::Custom(bytes)) => Some((bytes as usize).min(i32::MAX as usize)),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_tcp_notsent_lowat(socket: &Socket, bytes: u32) {
+    use std::{
+        ffi::{c_int, c_void},
+        os::fd::AsRawFd,
+    };
+
+    const IPPROTO_TCP: c_int = 6;
+    const TCP_NOTSENT_LOWAT: c_int = 25;
+
+    unsafe extern "C" {
+        fn setsockopt(
+            sockfd: c_int,
+            level: c_int,
+            optname: c_int,
+            optval: *const c_void,
+            optlen: u32,
+        ) -> c_int;
+    }
+
+    let val = bytes;
+    // Ignore errors gracefully so older kernels without TCP_NOTSENT_LOWAT keep working.
+    unsafe {
+        setsockopt(
+            socket.as_raw_fd(),
+            IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&raw const val).cast(),
+            mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn configure_socket(
+    socket: &Socket,
+    config: &SocketConnectionConfig,
+    transport: SocketTransport,
+) -> Result<()> {
     info!(
         "Initial socket buffer size: send: {}B, recv: {}B",
         socket.send_buffer_size()?,
         socket.recv_buffer_size()?
     );
 
-    {
-        let maybe_size = match config.buffer_config.send_size_bytes {
-            SocketBufferSize::Default => None,
-            SocketBufferSize::Maximum => Some(u32::MAX),
-            SocketBufferSize::Custom(size) => Some(size),
-        };
-
-        if let Some(size) = maybe_size {
-            if let Err(e) = socket.set_send_buffer_size(size as usize) {
-                info!("Error setting socket send buffer: {e}");
-            } else {
-                info!(
-                    "Set socket send buffer succeeded: {}",
-                    socket.send_buffer_size()?
-                );
-            }
+    if let Some(size) = resolve_buffer_size(config.buffer_config.send_size_bytes, transport, true) {
+        if let Err(e) = socket.set_send_buffer_size(size) {
+            info!("Error setting socket send buffer: {e}");
+        } else {
+            info!(
+                "Set socket send buffer succeeded: {}",
+                socket.send_buffer_size()?
+            );
         }
     }
 
+    if let Some(size) = resolve_buffer_size(config.buffer_config.recv_size_bytes, transport, false)
     {
-        let maybe_size = match config.buffer_config.recv_size_bytes {
-            SocketBufferSize::Default => None,
-            SocketBufferSize::Maximum => Some(u32::MAX),
-            SocketBufferSize::Custom(size) => Some(size),
-        };
-
-        if let Some(size) = maybe_size {
-            if let Err(e) = socket.set_recv_buffer_size(size as usize) {
-                info!("Error setting socket recv buffer: {e}");
-            } else {
-                info!(
-                    "Set socket recv buffer succeeded: {}",
-                    socket.recv_buffer_size()?
-                );
-            }
+        if let Err(e) = socket.set_recv_buffer_size(size) {
+            info!("Error setting socket recv buffer: {e}");
+        } else {
+            info!(
+                "Set socket recv buffer succeeded: {}",
+                socket.recv_buffer_size()?
+            );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(transport, SocketTransport::Tcp) {
+        set_tcp_notsent_lowat(socket, TCP_NOTSENT_LOWAT_BYTES);
     }
 
     // https://en.wikipedia.org/wiki/Differentiated_services
@@ -788,6 +840,54 @@ mod tests {
                 42,
                 17,
             ))
+        );
+    }
+
+    #[test]
+    fn resolve_buffer_size_separates_tcp_and_udp_and_clamps_custom() {
+        assert_eq!(
+            resolve_buffer_size(SocketBufferSize::Default, SocketTransport::Udp, true),
+            None
+        );
+        assert_eq!(
+            resolve_buffer_size(SocketBufferSize::Maximum, SocketTransport::Udp, true),
+            Some(UDP_MAX_SEND_BUFFER_SIZE)
+        );
+        assert_eq!(
+            resolve_buffer_size(SocketBufferSize::Maximum, SocketTransport::Udp, false),
+            Some(UDP_MAX_RECV_BUFFER_SIZE)
+        );
+        assert_eq!(
+            resolve_buffer_size(SocketBufferSize::Maximum, SocketTransport::Tcp, true),
+            None
+        );
+        assert_eq!(
+            resolve_buffer_size(SocketBufferSize::Maximum, SocketTransport::Tcp, false),
+            None
+        );
+        assert_eq!(
+            resolve_buffer_size(
+                SocketBufferSize::Custom(u32::MAX),
+                SocketTransport::Udp,
+                false
+            ),
+            Some(i32::MAX as usize)
+        );
+        assert_eq!(
+            resolve_buffer_size(
+                SocketBufferSize::Custom(u32::MAX),
+                SocketTransport::Tcp,
+                true
+            ),
+            Some(i32::MAX as usize)
+        );
+        assert_eq!(
+            resolve_buffer_size(
+                SocketBufferSize::Custom(262_144),
+                SocketTransport::Tcp,
+                true
+            ),
+            Some(262_144)
         );
     }
 }

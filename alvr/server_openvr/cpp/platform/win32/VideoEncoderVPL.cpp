@@ -55,14 +55,21 @@ void VideoEncoderVPL::Initialize() {
 void VideoEncoderVPL::Shutdown() {
     VPL_DEBUG("shutdown");
 
-    MFXVideoENCODE_Close(m_vplSession);
-    MFXClose(m_vplSession);
+    if (m_vplSession) {
+        MFXVideoENCODE_Close(m_vplSession);
+        MFXClose(m_vplSession);
+        m_vplSession = nullptr;
+    }
 
-    if (m_vplBitstream.Data)
+    if (m_vplBitstream.Data) {
         free(m_vplBitstream.Data);
+        m_vplBitstream.Data = nullptr;
+    }
 
-    if (m_vplLoader)
+    if (m_vplLoader) {
         MFXUnload(m_vplLoader);
+        m_vplLoader = nullptr;
+    }
 }
 
 void VideoEncoderVPL::Transmit(
@@ -76,67 +83,70 @@ void VideoEncoderVPL::Transmit(
         MFXVideoENCODE_Reset(m_vplSession, &m_vplEncodeParams);
     }
 
-    auto encSurface = VplImportTexture(pTexture);
+    struct SurfaceGuard {
+        mfxFrameSurface1* surface = nullptr;
+        ~SurfaceGuard() {
+            if (surface) {
+                surface->FrameInterface->Release(surface);
+            }
+        }
+    };
+
+    SurfaceGuard encSurface { VplImportTexture(pTexture) };
+    if (!encSurface.surface) {
+        return;
+    }
 
     mfxEncodeCtrl encodeCtrl = {};
     encodeCtrl.FrameType = insertIDR ? MFX_FRAMETYPE_IDR : 0;
 
     mfxStatus sts = MFX_ERR_NONE;
-    mfxSyncPoint syncp = {};
-    bool isEncGoing = true;
-    bool isDraining = false;
+    mfxSyncPoint syncp = nullptr;
+    constexpr int MAX_BUSY_RETRIES = 100;
+    int busyRetries = 0;
 
-    while (isEncGoing) {
-        isDraining = encSurface == nullptr;
+    do {
         sts = MFXVideoENCODE_EncodeFrameAsync(
-            m_vplSession, &encodeCtrl, encSurface, &m_vplBitstream, &syncp
+            m_vplSession, &encodeCtrl, encSurface.surface, &m_vplBitstream, &syncp
         );
-
-        if (encSurface) {
-            VPL_VERIFY(encSurface->FrameInterface->Release(encSurface));
-            encSurface = nullptr;
-        }
-
-        switch (sts) {
-        case MFX_ERR_NONE:
-            // MFX_ERR_NONE and syncp indicate output is available
-            if (syncp) {
-                // Encode output is not available on CPU until sync operation completes
-                do {
-                    sts = MFXVideoCORE_SyncOperation(m_vplSession, syncp, WAIT_100_MILLISECONDS);
-                    if (MFX_ERR_NONE == sts) {
-                        ParseFrameNals(
-                            m_codec,
-                            reinterpret_cast<uint8_t*>(
-                                m_vplBitstream.Data + m_vplBitstream.DataOffset
-                            ),
-                            m_vplBitstream.DataLength,
-                            targetTimestampNs,
-                            insertIDR
-                        );
-                        m_vplBitstream.DataLength = 0;
-                    }
-                } while (sts == MFX_WRN_IN_EXECUTION);
-            }
-            break;
-
-        case MFX_ERR_NOT_ENOUGH_BUFFER:
-            ERROR_THROW("not enough buffer");
-
-        case MFX_ERR_MORE_DATA:
-            if (isDraining == true)
-                isEncGoing = false;
-            break;
-
-        case MFX_ERR_DEVICE_LOST:
-            ERROR_THROW("device lost");
-
-        case MFX_WRN_DEVICE_BUSY:
+        if (sts == MFX_WRN_DEVICE_BUSY) {
             VPL_DEBUG("device busy");
-            break;
+            if (++busyRetries >= MAX_BUSY_RETRIES) {
+                VPL_WARN("device busy timeout, dropping frame");
+                return;
+            }
+            Sleep(1);
+        }
+    } while (sts == MFX_WRN_DEVICE_BUSY);
 
-        default:
-            ERROR_THROW("unknown encoding status %d", sts);
+    if (sts == MFX_ERR_MORE_DATA) {
+        return;
+    } else if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
+        ERROR_THROW("not enough buffer");
+    } else if (sts == MFX_ERR_DEVICE_LOST) {
+        ERROR_THROW("device lost");
+    } else if (sts < MFX_ERR_NONE) {
+        ERROR_THROW("unknown encoding status %d", sts);
+    }
+
+    if (syncp) {
+        // Encode output is not available on CPU until sync operation completes
+        do {
+            sts = MFXVideoCORE_SyncOperation(m_vplSession, syncp, WAIT_100_MILLISECONDS);
+        } while (sts == MFX_WRN_IN_EXECUTION);
+
+        if (sts == MFX_ERR_NONE) {
+            ParseFrameNals(
+                m_codec,
+                reinterpret_cast<uint8_t*>(m_vplBitstream.Data + m_vplBitstream.DataOffset),
+                m_vplBitstream.DataLength,
+                targetTimestampNs,
+                insertIDR
+            );
+            m_vplBitstream.DataOffset = 0;
+            m_vplBitstream.DataLength = 0;
+        } else {
+            VPL_WARN("SyncOperation returned status %d", sts);
         }
     }
 }
@@ -178,9 +188,11 @@ void VideoEncoderVPL::InitVpl() {
 }
 
 void VideoEncoderVPL::InitVplEncode() {
+    m_vplEncodeParams = {};
     m_vplEncodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
     m_vplEncodeParams.mfx.LowPower = MFX_CODINGOPTION_ON;
     m_vplEncodeParams.AsyncDepth = 1;
+    m_vplEncodeParams.mfx.GopRefDist = 1; // Disable B-frames for zero-reorder low latency
     m_vplEncodeParams.mfx.CodecId = m_vplCodec;
     m_vplEncodeParams.mfx.CodecProfile = m_vplCodecProfile;
     m_vplEncodeParams.mfx.TargetUsage = m_vplQualityPreset;
@@ -194,6 +206,53 @@ void VideoEncoderVPL::InitVplEncode() {
     m_vplEncodeParams.mfx.FrameInfo.CropH = m_renderHeight;
     m_vplEncodeParams.mfx.FrameInfo.Width = ALIGN16(m_renderWidth);
     m_vplEncodeParams.mfx.FrameInfo.Height = ALIGN16(m_renderHeight);
+
+    m_vplExtCodingOption = {};
+    m_vplExtCodingOption.Header.BufferId = MFX_EXTBUFF_CODING_OPTION;
+    m_vplExtCodingOption.Header.BufferSz = sizeof(m_vplExtCodingOption);
+    m_vplExtCodingOption.MaxDecFrameBuffering = 1;
+
+    m_vplExtCodingOption2 = {};
+    m_vplExtCodingOption2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
+    m_vplExtCodingOption2.Header.BufferSz = sizeof(m_vplExtCodingOption2);
+    m_vplExtCodingOption2.LookAheadDepth = 0;
+
+    m_vplExtCodingOption3 = {};
+    m_vplExtCodingOption3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
+    m_vplExtCodingOption3.Header.BufferSz = sizeof(m_vplExtCodingOption3);
+    m_vplExtCodingOption3.LowDelayBRC = MFX_CODINGOPTION_ON;
+
+    // Probe each extension buffer independently so drivers/codecs (e.g. AV1 or older iGPUs)
+    // that reject a specific ext buffer fall back cleanly instead of failing Init.
+    m_vplExtBuffers.clear();
+    auto probeExtBuffer = [&](mfxExtBuffer* extBuf, const char* name) {
+        mfxExtCodingOption savedOpt1 = m_vplExtCodingOption;
+        mfxExtCodingOption2 savedOpt2 = m_vplExtCodingOption2;
+        mfxExtCodingOption3 savedOpt3 = m_vplExtCodingOption3;
+
+        m_vplExtBuffers.push_back(extBuf);
+        mfxVideoParam probeParams = m_vplEncodeParams;
+        probeParams.ExtParam = m_vplExtBuffers.data();
+        probeParams.NumExtParam = static_cast<mfxU16>(m_vplExtBuffers.size());
+
+        mfxStatus probeSts = MFXVideoENCODE_Query(m_vplSession, &probeParams, &probeParams);
+        if (probeSts < MFX_ERR_NONE) {
+            VPL_WARN("ext buffer %s unsupported (%d), omitting", name, probeSts);
+            m_vplExtBuffers.pop_back();
+            m_vplExtCodingOption = savedOpt1;
+            m_vplExtCodingOption2 = savedOpt2;
+            m_vplExtCodingOption3 = savedOpt3;
+        }
+    };
+
+    probeExtBuffer(&m_vplExtCodingOption.Header, "CodingOption");
+    probeExtBuffer(&m_vplExtCodingOption2.Header, "CodingOption2");
+    probeExtBuffer(&m_vplExtCodingOption3.Header, "CodingOption3");
+
+    if (!m_vplExtBuffers.empty()) {
+        m_vplEncodeParams.ExtParam = m_vplExtBuffers.data();
+        m_vplEncodeParams.NumExtParam = static_cast<mfxU16>(m_vplExtBuffers.size());
+    }
 
     mfxStatus sts = MFXVideoENCODE_Query(m_vplSession, &m_vplEncodeParams, &m_vplEncodeParams);
     switch (sts) {
@@ -213,24 +272,92 @@ void VideoEncoderVPL::InitVplEncode() {
     VPL_VERIFY(MFXVideoENCODE_Init(m_vplSession, &m_vplEncodeParams));
 }
 
-mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {
-    m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
-
+mfxFrameSurface1* VideoEncoderVPL::TryImportSurface(
+    ID3D11Texture2D* texture, mfxU32 surfaceFlags, mfxStatus* outStatus
+) {
     mfxSurfaceD3D11Tex2D extSurfD3D11 = {};
     extSurfD3D11.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_D3D11_TEX2D;
-    extSurfD3D11.SurfaceInterface.Header.SurfaceFlags
-        = MFX_SURFACE_FLAG_IMPORT_SHARED | MFX_SURFACE_FLAG_IMPORT_COPY;
+    extSurfD3D11.SurfaceInterface.Header.SurfaceFlags = surfaceFlags;
     extSurfD3D11.SurfaceInterface.Header.StructSize = sizeof(mfxSurfaceD3D11Tex2D);
-    extSurfD3D11.texture2D = m_transferTex.p;
+    extSurfD3D11.texture2D = texture;
 
     mfxFrameSurface1* encSurface = nullptr;
-    VPL_VERIFY(m_vplMemoryInterface->ImportFrameSurface(
+    mfxStatus sts = m_vplMemoryInterface->ImportFrameSurface(
         m_vplMemoryInterface,
         MFX_SURFACE_COMPONENT_ENCODE,
         &extSurfD3D11.SurfaceInterface.Header,
         &encSurface
-    ));
+    );
+    if (outStatus) {
+        *outStatus = sts;
+    }
+    return (sts == MFX_ERR_NONE) ? encSurface : nullptr;
+}
 
+mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {
+    mfxStatus sts = MFX_ERR_NONE;
+    mfxFrameSurface1* encSurface = nullptr;
+
+    if (m_importMode == ImportMode::Probe) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        texture->GetDesc(&desc);
+        bool formatMatches = (desc.Format == m_dxColorFormat);
+
+        if (formatMatches) {
+            encSurface = TryImportSurface(texture, MFX_SURFACE_FLAG_IMPORT_SHARED, &sts);
+            if (encSurface) {
+                m_importMode = ImportMode::DirectShared;
+                VPL_DEBUG("using zero-copy direct shared D3D11 surface import");
+                return encSurface;
+            }
+        }
+
+        m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
+        encSurface = TryImportSurface(m_transferTex.p, MFX_SURFACE_FLAG_IMPORT_SHARED, &sts);
+        if (encSurface) {
+            m_importMode = ImportMode::TransferShared;
+            VPL_DEBUG("using single-copy transfer shared D3D11 surface import");
+            return encSurface;
+        }
+
+        if (formatMatches) {
+            encSurface = TryImportSurface(texture, MFX_SURFACE_FLAG_IMPORT_COPY, &sts);
+            if (encSurface) {
+                m_importMode = ImportMode::DirectCopy;
+                VPL_DEBUG("using single-copy direct D3D11 surface import");
+                return encSurface;
+            }
+        }
+
+        encSurface = TryImportSurface(m_transferTex.p, MFX_SURFACE_FLAG_IMPORT_COPY, &sts);
+        if (encSurface) {
+            m_importMode = ImportMode::TransferCopy;
+            VPL_DEBUG("using fallback transfer copy D3D11 surface import");
+            return encSurface;
+        }
+
+        ERROR_THROW("ImportFrameSurface failed with %d", sts);
+    }
+
+    switch (m_importMode) {
+    case ImportMode::DirectShared:
+        encSurface = TryImportSurface(texture, MFX_SURFACE_FLAG_IMPORT_SHARED, &sts);
+        break;
+    case ImportMode::TransferShared:
+        m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
+        encSurface = TryImportSurface(m_transferTex.p, MFX_SURFACE_FLAG_IMPORT_SHARED, &sts);
+        break;
+    case ImportMode::DirectCopy:
+        encSurface = TryImportSurface(texture, MFX_SURFACE_FLAG_IMPORT_COPY, &sts);
+        break;
+    case ImportMode::TransferCopy:
+    default:
+        m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
+        encSurface = TryImportSurface(m_transferTex.p, MFX_SURFACE_FLAG_IMPORT_COPY, &sts);
+        break;
+    }
+
+    VPL_VERIFY(sts);
     return encSurface;
 }
 
@@ -366,8 +493,8 @@ void VideoEncoderVPL::CheckVPLConfig() {
         MFXSetConfigFilterProperty(cfg[2], (mfxU8*)"mfxImplDescription.AccelerationMode", cfgVal[2])
     );
 
-    // Implementation used must be D3D11 surface sharing mode
-    // Applying the 3 associated parameters (logical AND operation) using a single mfxConfig
+    // Implementation used must be D3D11 surface sharing mode (either shared or copy import;
+    // VplImportTexture prefers zero-copy IMPORT_SHARED and falls back to IMPORT_COPY).
     cfg[3] = MFXCreateConfig(m_vplLoader);
     VERIFY(NULL != cfg[3], "MFXCreateConfig failed")
     cfgVal[3].Type = MFX_VARIANT_TYPE_U32;
@@ -379,11 +506,6 @@ void VideoEncoderVPL::CheckVPLConfig() {
     cfgVal[3].Data.U32 = MFX_SURFACE_COMPONENT_ENCODE;
     VPL_VERIFY(MFXSetConfigFilterProperty(
         cfg[3], (mfxU8*)"mfxSurfaceTypesSupported.surftype.surfcomp.SurfaceComponent", cfgVal[3]
-    ));
-
-    cfgVal[3].Data.U32 = MFX_SURFACE_FLAG_IMPORT_COPY;
-    VPL_VERIFY(MFXSetConfigFilterProperty(
-        cfg[3], (mfxU8*)"mfxSurfaceTypesSupported.surftype.surfcomp.SurfaceFlags", cfgVal[3]
     ));
 
     // Implementation must provide correct codec

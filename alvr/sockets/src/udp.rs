@@ -4,6 +4,7 @@ use super::{
 };
 use crate::canonicalize_socket_addr;
 use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result};
+use alvr_session::SocketTransport;
 use socket2::{Domain, MaybeUninitSlice, Protocol, SockAddr, SockRef, Socket, Type};
 use std::ffi::c_int;
 use std::{
@@ -306,7 +307,7 @@ pub fn split_multiplexed(
     config: &SocketConnectionConfig,
 ) -> Result<(MultiplexedUdpWriter, MultiplexedUdpReader)> {
     let socket = Arc::new(Socket::from(socket));
-    crate::configure_socket(&socket, config)?;
+    crate::configure_socket(&socket, config, SocketTransport::Udp)?;
 
     let writer = MultiplexedUdpWriter {
         inner: Arc::clone(&socket),

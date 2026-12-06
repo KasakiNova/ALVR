@@ -24,8 +24,11 @@ use std::{
     ptr,
     sync::{Arc, Weak},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const MAX_BUFFERING_FRAMES: usize = 10;
+const INPUT_BUFFER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(4);
 
 struct FakeThreadSafe<T>(T);
 unsafe impl<T> Send for FakeThreadSafe<T> {}
@@ -48,14 +51,14 @@ pub struct VideoDecoderSink {
 unsafe impl Send for VideoDecoderSink {}
 
 impl VideoDecoderSink {
-    // Block until the buffer has been written or timeout is reached. Returns false if timeout.
+    // Block until an input buffer is available or timeout is reached. Returns false if timeout.
     pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8]) -> Result<bool> {
-        let Some(decoder) = &*self.inner.lock() else {
+        let Some(decoder) = self.inner.lock().as_ref().map(Arc::clone) else {
             // This might happen only during destruction
             return Ok(false);
         };
 
-        match decoder.dequeue_input_buffer(Duration::ZERO) {
+        match decoder.dequeue_input_buffer(INPUT_BUFFER_DEQUEUE_TIMEOUT) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -81,7 +84,6 @@ impl VideoDecoderSink {
 struct QueuedImage {
     timestamp: Duration,
     image: Image,
-    in_use: bool,
 }
 unsafe impl Send for QueuedImage {}
 
@@ -90,6 +92,10 @@ pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    image_available_notifier: Arc<Condvar>,
+    // Held separately from `image_queue` so `ImageReader` callback overflow/error eviction can
+    // never drop the AImage/AHardwareBuffer currently being rendered on the render thread.
+    current_image: Option<QueuedImage>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
 }
@@ -98,36 +104,47 @@ unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
     // The application MUST finish using the returned buffer before calling this function again
-    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
+    pub fn dequeue_frame(&mut self, deadline: Option<Instant>) -> Option<(Duration, *mut c_void)> {
+        // Previous image is released and ready to be reused by the decoder
+        self.current_image = None;
+
         let mut image_queue_lock = self.image_queue.lock();
 
-        if let Some(queued_image) = image_queue_lock.front()
-            && queued_image.in_use
+        if image_queue_lock.is_empty()
+            && let Some(deadline) = deadline
         {
-            // image is released and ready to be reused by the decoder
-            image_queue_lock.pop_front();
+            while image_queue_lock.is_empty() && self.running.value() {
+                if self
+                    .image_available_notifier
+                    .wait_until(&mut image_queue_lock, deadline)
+                    .timed_out()
+                {
+                    break;
+                }
+            }
         }
 
-        // use running average to give more weight to recent samples
+        // Update running average once per display frame to give more weight to recent samples
         self.buffering_running_average = self.buffering_running_average
             * self.config.buffering_history_weight
             + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames as f32 {
+        if self.buffering_running_average > self.config.max_buffering_frames
+            && image_queue_lock.len() > 1
+        {
             image_queue_lock.pop_front();
         }
 
-        if let Some(queued_image) = image_queue_lock.front_mut() {
-            queued_image.in_use = true;
+        if let Some(queued_image) = image_queue_lock.pop_front() {
+            let timestamp = queued_image.timestamp;
+            let hardware_buffer = queued_image
+                .image
+                .hardware_buffer()
+                .unwrap()
+                .as_ptr()
+                .cast();
+            self.current_image = Some(queued_image);
 
-            Some((
-                queued_image.timestamp,
-                queued_image
-                    .image
-                    .hardware_buffer()
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-            ))
+            Some((timestamp, hardware_buffer))
         } else {
             // TODO: add back when implementing proper phase sync
             //warn!("Video frame queue underflow!");
@@ -138,7 +155,9 @@ impl VideoDecoderSource {
 
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
+        self.current_image = None;
         self.running.set(false);
+        self.image_available_notifier.notify_all();
 
         // Destruction of decoder, buffered images and ImageReader
         self.dequeue_thread.take().map(|t| t.join());
@@ -198,17 +217,21 @@ fn decoder_lifecycle(
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
     decoder_ready_notifier: Arc<Condvar>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    image_available_notifier: Arc<Condvar>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
-    // 2x: keep the target buffering in the middle of the max amount of queuable frames
-    let available_buffering_frames = (2. * config.max_buffering_frames).ceil() as usize;
+    // 2x: keep the target buffering in the middle of the max amount of queuable frames, while
+    // leaving headroom for `current_image` and the next acquire within `MAX_BUFFERING_FRAMES`.
+    let available_buffering_frames =
+        ((2. * config.max_buffering_frames).ceil() as usize).clamp(1, MAX_BUFFERING_FRAMES - 2);
 
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::clone(&image_queue);
+        let image_available_notifier = Arc::clone(&image_available_notifier);
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
 
-            if image_queue_lock.len() > available_buffering_frames {
+            if image_queue_lock.len() >= available_buffering_frames {
                 warn!("Video frame queue overflow!");
                 image_queue_lock.pop_front();
             }
@@ -221,11 +244,8 @@ fn decoder_lifecycle(
                         callback(Ok(timestamp));
                     }
 
-                    image_queue_lock.push_back(QueuedImage {
-                        timestamp,
-                        image,
-                        in_use: false,
-                    });
+                    image_queue_lock.push_back(QueuedImage { timestamp, image });
+                    image_available_notifier.notify_one();
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
@@ -358,6 +378,7 @@ pub fn video_decoder_split(
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
     let decoder_ready_notifier = Arc::new(Condvar::new());
     let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
+    let image_available_notifier = Arc::new(Condvar::new());
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
@@ -365,8 +386,8 @@ pub fn video_decoder_split(
         let decoder_sink = Arc::clone(&decoder_sink);
         let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
+        let image_available_notifier = Arc::clone(&image_available_notifier);
         move || {
-            const MAX_BUFFERING_FRAMES: usize = 10;
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
                 1,
@@ -377,6 +398,15 @@ pub fn video_decoder_split(
                 Ok(reader) => reader,
                 Err(e) => {
                     frame_result_callback(Err(anyhow!("{e}")));
+                    running.set(false);
+                    {
+                        let _decoder_lock = decoder_sink.lock();
+                        decoder_ready_notifier.notify_one();
+                    }
+                    {
+                        let _queue_lock = image_queue.lock();
+                        image_available_notifier.notify_all();
+                    }
                     return;
                 }
             };
@@ -387,16 +417,26 @@ pub fn video_decoder_split(
                 config,
                 csd_0,
                 Arc::downgrade(&frame_result_callback),
-                running,
-                decoder_sink,
-                decoder_ready_notifier,
+                Arc::clone(&running),
+                Arc::clone(&decoder_sink),
+                Arc::clone(&decoder_ready_notifier),
                 Arc::clone(&image_queue),
+                Arc::clone(&image_available_notifier),
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
             }
 
-            image_queue.lock().clear();
+            running.set(false);
+            {
+                let _decoder_lock = decoder_sink.lock();
+                decoder_ready_notifier.notify_one();
+            }
+            {
+                let mut queue_lock = image_queue.lock();
+                queue_lock.clear();
+                image_available_notifier.notify_all();
+            }
         }
     });
 
@@ -405,8 +445,7 @@ pub fn video_decoder_split(
     {
         let mut decoder_lock = decoder_sink.lock();
 
-        if decoder_lock.is_none() {
-            // No spurious wakeups
+        if decoder_lock.is_none() && running.value() {
             decoder_ready_notifier.wait(&mut decoder_lock);
         }
     }
@@ -418,6 +457,8 @@ pub fn video_decoder_split(
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        image_available_notifier,
+        current_image: None,
         config,
         buffering_running_average: 0.0,
     };

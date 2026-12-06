@@ -470,7 +470,7 @@ pub struct FoveatedEncodingConfig {
 
     #[schema(strings(
         display_name = "Center shift",
-        help = "Horizontal and vertical shift, in X/Y order. Used as a static fallback; overridden when headset eye-tracking centers are available."
+        help = "Horizontal and vertical shift, in X/Y order. Used for fixed foveated encoding and when eye tracking is unavailable. Eye-tracking centers replace this shift rather than adding to it."
     ))]
     #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.01)))]
     #[schema(flag = "steamvr-restart")]
@@ -920,16 +920,26 @@ pub struct FaceTrackingSinkConfig {
     pub social_presence: Switch<FaceTrackingSocialPresenceSinkConfig>,
     #[schema(strings(
         display_name = "Eye-tracked foveated encoding",
-        help = "Move the foveation center using eye tracking. Requires Video > Foveated encoding."
+        help = "Use the selected eye tracking input to move the foveation center. Requires Video > Foveated encoding to be enabled. Turn this off to keep fixed foveated encoding."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub eye_tracked_foveated_encoding: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+pub struct OscPort {
+    pub port: u16,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 #[schema(collapsible)]
 pub struct FaceTrackingConfig {
     pub sources: FaceTrackingSourcesConfig,
+    #[schema(strings(
+        display_name = "Eye tracking OSC override",
+        help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding and social output. Turn this off to use headset eye tracking."
+    ))]
+    pub eye_tracking_osc_override: Switch<OscPort>,
     pub sink: FaceTrackingSinkConfig,
 }
 
@@ -1594,23 +1604,6 @@ pub struct CaptureConfig {
     pub startup_video_recording: bool,
 
     pub rolling_video_files: Switch<RollingVideoFilesConfig>,
-
-    #[schema(flag = "steamvr-restart")]
-    pub capture_frame_dir: String,
-}
-
-#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-pub struct Patches {
-    #[schema(strings(
-        help = "Async Compute is currently broken in SteamVR, keep disabled. ONLY FOR TESTING."
-    ))]
-    #[schema(flag = "steamvr-restart")]
-    pub linux_async_compute: bool,
-    #[schema(strings(
-        help = "Async reprojection only works if you can always hit at least half of your refresh rate.",
-    ))]
-    #[schema(flag = "steamvr-restart")]
-    pub linux_async_reprojection: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1640,8 +1633,6 @@ pub struct ExtraConfig {
     pub steamvr_launcher: SteamvrLauncher,
     pub capture: CaptureConfig,
     pub logging: LoggingConfig,
-    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
-    pub patches: Patches,
 
     #[schema(
         strings(help = "Linear and angular velocity multiplier for debug purposes.
@@ -2026,6 +2017,10 @@ pub fn session_settings_default() -> SettingsDefault {
                     sources: FaceTrackingSourcesConfigDefault {
                         variant: FaceTrackingSourcesConfigDefaultVariant::PreferFullFaceTracking,
                     },
+                    eye_tracking_osc_override: SwitchDefault {
+                        enabled: false,
+                        content: OscPortDefault { port: 9945 },
+                    },
                     sink: FaceTrackingSinkConfigDefault {
                         social_presence: SwitchDefault {
                             enabled: true,
@@ -2263,7 +2258,7 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             server_buffer_config: socket_buffer_config.clone(),
             client_buffer_config: socket_buffer_config,
-            max_queued_server_video_frames: 1024,
+            max_queued_server_video_frames: 3,
             avoid_video_glitching: false,
             minimum_idr_interval_ms: 100,
             enable_on_connect_script: false,
@@ -2326,15 +2321,6 @@ pub fn session_settings_default() -> SettingsDefault {
                     enabled: false,
                     content: RollingVideoFilesConfigDefault { duration_s: 5 },
                 },
-                capture_frame_dir: if !cfg!(target_os = "linux") {
-                    "/tmp".into()
-                } else {
-                    "".into()
-                },
-            },
-            patches: PatchesDefault {
-                linux_async_compute: false,
-                linux_async_reprojection: false,
             },
             velocities_multiplier: 1.0,
             open_setup_wizard: alvr_common::is_stable() || alvr_common::is_nightly(),

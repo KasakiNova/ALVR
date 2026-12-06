@@ -28,7 +28,7 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -246,11 +246,22 @@ fn connection_pipeline(
         settings.connection.statistics_history_size,
     ));
 
+    let local_addr = handshake_connection.local_addr().ok();
     let android_net_handle = alvr_system_info::usb_ncm_network_info().and_then(|ncm| {
-        let is_usb_peer = match server_addr {
-            SocketAddr::V6(v6) => v6.scope_id() != 0 && v6.scope_id() == ncm.scope_id,
-            SocketAddr::V4(v4) => {
-                v4.ip().is_link_local() && ncm.addrs.iter().any(|addr| addr.is_ipv4())
+        let is_usb_peer = if let Some(local_addr) = local_addr {
+            let local_ip = match local_addr.ip() {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+            };
+            ncm.addrs.contains(&local_ip)
+                || matches!(local_addr, SocketAddr::V6(v6) if v6.scope_id() != 0 && v6.scope_id() == ncm.scope_id)
+                || matches!(server_addr, SocketAddr::V6(v6) if v6.scope_id() != 0 && v6.scope_id() == ncm.scope_id)
+        } else {
+            match server_addr {
+                SocketAddr::V6(v6) => v6.scope_id() != 0 && v6.scope_id() == ncm.scope_id,
+                SocketAddr::V4(v4) => {
+                    v4.ip().is_link_local() && ncm.addrs.iter().any(|addr| addr.is_ipv4())
+                }
             }
         };
         is_usb_peer.then_some(ncm.net_handle)

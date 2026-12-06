@@ -70,7 +70,6 @@ pub enum AlvrEvent {
     TrackingUpdated { sample_timestamp_ns: u64 },
     ButtonsUpdated,
     RequestIDR,
-    CaptureFrame,
     RestartPending,
     ShutdownPending,
     ProximityState(bool),
@@ -199,7 +198,7 @@ pub unsafe extern "C" fn alvr_log_periodically(tag_ptr: *const c_char, message_p
 
 #[unsafe(no_mangle)]
 pub extern "C" fn alvr_get_settings_json(buffer: *mut c_char) -> u64 {
-    string_to_c_str(buffer, &serde_json::to_string(&crate::settings()).unwrap())
+    string_to_c_str(buffer, &serde_json::to_string(&*crate::settings()).unwrap())
 }
 
 #[unsafe(no_mangle)]
@@ -312,7 +311,6 @@ pub unsafe extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent, timeout_ns: 
                 unsafe { *out_event = AlvrEvent::ButtonsUpdated };
             }
             ServerCoreEvent::RequestIDR => unsafe { *out_event = AlvrEvent::RequestIDR },
-            ServerCoreEvent::CaptureFrame => unsafe { *out_event = AlvrEvent::CaptureFrame },
             ServerCoreEvent::RestartPending => unsafe {
                 *out_event = AlvrEvent::RestartPending;
             },

@@ -112,6 +112,10 @@ impl HandshakeConnection {
         Ok((Self { inner: socket }, peer_addr))
     }
 
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(crate::canonicalize_socket_addr(self.inner.local_addr()?))
+    }
+
     pub fn send<S: Serialize>(&mut self, packet: &S) -> Result<()> {
         framed_send(&mut self.inner, &mut vec![], packet)
     }

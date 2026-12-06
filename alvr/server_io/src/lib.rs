@@ -10,6 +10,7 @@ use alvr_common::{
     ConnectionState,
     anyhow::{Result, bail},
     error, info,
+    parking_lot::{Condvar, Mutex},
 };
 use alvr_events::EventType;
 use alvr_packets::{ClientConnectionsAction, PathSegment, PathValuePair};
@@ -19,21 +20,137 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fmt::{self, Debug},
     fs,
+    io::Write,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
 };
 
-fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
-    fs::write(path, json::to_string_pretty(session)?)?;
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn save_session_atomic(session: &SessionConfig, path: &Path) -> Result<()> {
+    let serialized = json::to_string_pretty(session)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session.json");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all().ok();
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(path, serialized.as_bytes()).map_err(|_| rename_err)?;
+    }
 
     Ok(())
+}
+
+struct SessionSaverState {
+    pending: Option<SessionConfig>,
+    writing: bool,
+    closed: bool,
+}
+
+struct SessionSaver {
+    path: PathBuf,
+    state: Arc<(Mutex<SessionSaverState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SessionSaver {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            state: Arc::new((
+                Mutex::new(SessionSaverState {
+                    pending: None,
+                    writing: false,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(&self, session: SessionConfig) {
+        {
+            let mut guard = self.state.0.lock();
+            guard.pending = Some(session);
+            self.state.1.notify_one();
+        }
+
+        let mut worker_guard = self.worker.lock();
+        if worker_guard.is_none() {
+            let path = self.path.clone();
+            let state = Arc::clone(&self.state);
+            *worker_guard = Some(thread::spawn(move || {
+                loop {
+                    let next_session = {
+                        let mut guard = state.0.lock();
+                        while guard.pending.is_none() && !guard.closed {
+                            state.1.wait(&mut guard);
+                        }
+                        if let Some(session) = guard.pending.take() {
+                            guard.writing = true;
+                            Some(session)
+                        } else {
+                            break;
+                        }
+                    };
+
+                    if let Some(session) = next_session {
+                        if let Err(e) = save_session_atomic(&session, &path) {
+                            error!("Failed to save session.json: {e}");
+                        }
+                        let mut guard = state.0.lock();
+                        guard.writing = false;
+                        if guard.pending.is_none() {
+                            state.1.notify_all();
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    fn flush(&self) {
+        let mut guard = self.state.0.lock();
+        while guard.pending.is_some() || guard.writing {
+            self.state.1.wait(&mut guard);
+        }
+    }
+}
+
+impl Drop for SessionSaver {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.0.lock();
+            guard.closed = true;
+            self.state.1.notify_all();
+        }
+
+        if let Some(handle) = self.worker.lock().take() {
+            handle.join().ok();
+        }
+    }
 }
 
 // SessionConfig wrapper that saves session.json on destruction.
 pub struct SessionLock<'a> {
     session_desc: &'a mut SessionConfig,
-    session_path: Option<&'a Path>,
-    settings: &'a mut Settings,
+    saver: Option<&'a SessionSaver>,
+    settings: &'a mut Arc<Settings>,
 }
 
 impl Deref for SessionLock<'_> {
@@ -51,11 +168,11 @@ impl DerefMut for SessionLock<'_> {
 
 impl Drop for SessionLock<'_> {
     fn drop(&mut self) {
-        if let Some(session_path) = self.session_path {
-            save_session(self.session_desc, session_path).ok();
+        if let Some(saver) = self.saver {
+            saver.enqueue(self.session_desc.clone());
         }
 
-        *self.settings = self.session_desc.to_settings();
+        *self.settings = Arc::new(self.session_desc.to_settings());
         alvr_events::send_event(EventType::Session(Box::new(self.session_desc.clone())));
     }
 }
@@ -67,8 +184,9 @@ impl Drop for SessionLock<'_> {
 // write need to happen on separate threads, a critical region should be implemented.
 pub struct ServerSessionManager {
     session_config: SessionConfig,
-    settings: Settings,
+    settings: Arc<Settings>,
     session_path: Option<PathBuf>,
+    saver: Option<SessionSaver>,
 }
 
 impl ServerSessionManager {
@@ -81,10 +199,13 @@ impl ServerSessionManager {
             SessionConfig::default()
         };
 
+        let saver = session_path.clone().map(SessionSaver::new);
+
         Self {
-            session_config: session_config.clone(),
-            settings: session_config.to_settings(),
+            settings: Arc::new(session_config.to_settings()),
+            session_config,
             session_path,
+            saver,
         }
     }
 
@@ -129,7 +250,7 @@ impl ServerSessionManager {
                 ),
             }
             // not essential, but useful to avoid duplicated errors
-            save_session(&session_desc, session_path).ok();
+            save_session_atomic(&session_desc, session_path).ok();
 
             session_desc
         })
@@ -143,13 +264,23 @@ impl ServerSessionManager {
     pub fn session_mut(&mut self) -> SessionLock<'_> {
         SessionLock {
             session_desc: &mut self.session_config,
-            session_path: self.session_path.as_deref(),
+            saver: self.saver.as_ref(),
             settings: &mut self.settings,
         }
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn settings_arc(&self) -> Arc<Settings> {
+        Arc::clone(&self.settings)
+    }
+
+    pub fn flush_session(&self) {
+        if let Some(saver) = &self.saver {
+            saver.flush();
+        }
     }
 
     // Note: "value" can be any session subtree, in json format.
@@ -176,10 +307,10 @@ impl ServerSessionManager {
 
         // session_json has been updated
         self.session_config = serde_json::from_value(session_json)?;
-        self.settings = self.session_config.to_settings();
+        self.settings = Arc::new(self.session_config.to_settings());
 
-        if let Some(session_path) = &self.session_path {
-            save_session(&self.session_config, session_path)?;
+        if let Some(saver) = &self.saver {
+            saver.enqueue(self.session_config.clone());
         }
 
         alvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
@@ -266,8 +397,8 @@ impl ServerSessionManager {
         if updated {
             self.session_config.client_connections = client_connections;
 
-            if let Some(session_path) = &self.session_path {
-                save_session(&self.session_config, session_path).ok();
+            if let Some(saver) = &self.saver {
+                saver.enqueue(self.session_config.clone());
             }
             alvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
         }

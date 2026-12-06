@@ -1,14 +1,69 @@
 use crate::SESSION_MANAGER;
-use alvr_common::{LogEntry, LogSeverity, log::LevelFilter};
+use alvr_common::{LogEntry, LogSeverity, log::LevelFilter, parking_lot::Mutex};
 use alvr_events::{Event, EventType};
 use chrono::Local;
 use fern::Dispatch;
-use std::{fs, path::PathBuf, sync::LazyLock};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+    sync::{LazyLock, OnceLock},
+};
 use tokio::sync::broadcast;
 
 static CHANNEL_CAPACITY: usize = 256;
 pub static EVENTS_SENDER: LazyLock<broadcast::Sender<Event>> =
     LazyLock::new(|| broadcast::channel(CHANNEL_CAPACITY).0);
+static SESSION_LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+
+fn has_event_subscribers() -> bool {
+    EVENTS_SENDER.receiver_count() > 0
+}
+
+fn dispatch_event(event_type: EventType) {
+    let is_stats_event = matches!(
+        event_type,
+        EventType::GraphStatistics(_) | EventType::StatisticsSummary(_)
+    );
+    let has_subscribers = has_event_subscribers();
+
+    if is_stats_event {
+        if !has_subscribers {
+            return;
+        }
+        let event = Event {
+            timestamp: Local::now().format("%H:%M:%S.%3f").to_string(),
+            event_type,
+        };
+        EVENTS_SENDER.send(event).ok();
+        return;
+    }
+
+    let log_file = SESSION_LOG_FILE.get();
+    if !has_subscribers && log_file.is_none() {
+        return;
+    }
+
+    let event = Event {
+        timestamp: Local::now().format("%H:%M:%S.%3f").to_string(),
+        event_type,
+    };
+
+    if let Some(file) = log_file {
+        writeln!(
+            file.lock(),
+            "{} [{}] {}",
+            event.timestamp,
+            event.event_type_string(),
+            event.message(),
+        )
+        .ok();
+    }
+
+    if has_subscribers {
+        EVENTS_SENDER.send(event).ok();
+    }
+}
 
 pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<PathBuf>) {
     let debug_groups_config = SESSION_MANAGER
@@ -30,10 +85,7 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
             }
         })
         .format(move |out, message, record| {
-            let maybe_event = format!("{message}");
-            let event_type = if maybe_event.starts_with('{') && maybe_event.ends_with('}') {
-                serde_json::from_str(&maybe_event).unwrap()
-            } else if record.level() == LevelFilter::Debug
+            let event_type = if record.level() == LevelFilter::Debug
                 && alvr_common::is_enabled_debug_group(record.target(), &debug_groups_config)
             {
                 EventType::DebugGroup {
@@ -57,7 +109,9 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
                 event.message(),
             ));
 
-            EVENTS_SENDER.send(event).ok();
+            if has_event_subscribers() {
+                EVENTS_SENDER.send(event).ok();
+            }
         });
 
     if cfg!(debug_assertions) {
@@ -67,14 +121,16 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
     }
 
     log_dispatch = if let Some(path) = session_log_path {
-        log_dispatch.chain(
-            fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(path)
-                .unwrap(),
-        )
+        let session_file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        if let Ok(cloned) = session_file.try_clone() {
+            let _ = SESSION_LOG_FILE.set(Mutex::new(cloned));
+        }
+        log_dispatch.chain(session_file)
     } else if cfg!(target_os = "linux") {
         // this sink is required to make sure all log gets processed and forwarded to the websocket
         log_dispatch.chain(
@@ -101,8 +157,14 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
                 .unwrap(),
         )
     } else {
-        log_dispatch.chain(std::io::stderr())
+        log_dispatch.chain(
+            Dispatch::new()
+                .level(LevelFilter::Error)
+                .chain(std::io::stderr()),
+        )
     };
+
+    alvr_events::set_event_callback(dispatch_event, has_event_subscribers);
 
     log_dispatch.apply().unwrap();
 

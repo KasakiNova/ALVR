@@ -37,8 +37,18 @@ private:
     void InitTransferTex();
     void InitVpl();
     void InitVplEncode();
+    mfxFrameSurface1*
+    TryImportSurface(ID3D11Texture2D* texture, mfxU32 surfaceFlags, mfxStatus* outStatus);
     mfxFrameSurface1* VplImportTexture(ID3D11Texture2D* texture);
     void LogImplementationInfo();
+
+    enum class ImportMode {
+        Probe,
+        DirectShared,
+        TransferShared,
+        DirectCopy,
+        TransferCopy,
+    };
 
     std::shared_ptr<CD3DRender> m_pD3DRender;
     int m_codec;
@@ -55,10 +65,15 @@ private:
     mfxU32 m_vplRateControlMode;
     DXGI_FORMAT m_dxColorFormat;
     mfxVideoParam m_vplEncodeParams = {};
+    mfxExtCodingOption m_vplExtCodingOption = {};
+    mfxExtCodingOption2 m_vplExtCodingOption2 = {};
+    mfxExtCodingOption3 m_vplExtCodingOption3 = {};
+    std::vector<mfxExtBuffer*> m_vplExtBuffers;
 
     mfxLoader m_vplLoader = nullptr;
     mfxSession m_vplSession = nullptr;
     mfxBitstream m_vplBitstream = {};
     mfxMemoryInterface* m_vplMemoryInterface = nullptr;
     CComPtr<ID3D11Texture2D> m_transferTex;
+    ImportMode m_importMode = ImportMode::Probe;
 };

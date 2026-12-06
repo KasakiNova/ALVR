@@ -1,5 +1,5 @@
 use alvr_common::{HEAD_ID, SlidingWindowAverage};
-use alvr_events::{BitrateDirectives, EventType, GraphStatistics, StatisticsSummary};
+use alvr_events::{BitrateDirectives, GraphStatistics, StatisticsSummary};
 use alvr_packets::ClientStatistics;
 use std::{
     collections::{HashMap, VecDeque},
@@ -8,6 +8,13 @@ use std::{
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
+
+pub struct ReportedStatistics {
+    pub network_latency: Duration,
+    pub game_time_latency: Duration,
+    pub summary: Option<StatisticsSummary>,
+    pub graph: Option<GraphStatistics>,
+}
 
 pub struct HistoryFrame {
     target_timestamp: Duration,
@@ -172,9 +179,9 @@ impl StatisticsManager {
         self.last_throughput_directives = stats;
     }
 
-    // Called every frame. Some statistics are reported once every frame
-    // Returns (network latency, game time latency)
-    pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
+    // Called every frame. Returns latencies plus any dashboard statistics events to emit
+    // after releasing the statistics_manager lock.
+    pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> ReportedStatistics {
         self.motion_to_photon_latency_average
             .submit_sample(client_stats.total_pipeline_latency);
 
@@ -213,77 +220,89 @@ impl StatisticsManager {
                     + client_stats.vsync_queue,
             );
 
+            let has_subscribers = alvr_events::has_subscribers();
             let client_fps =
                 1.0 / Duration::max(client_stats.frame_interval, EPS_INTERVAL).as_secs_f32();
             let server_fps =
                 1.0 / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
 
+            let mut summary = None;
             if self.last_full_report_instant + FULL_REPORT_INTERVAL < Instant::now() {
                 self.last_full_report_instant += FULL_REPORT_INTERVAL;
 
-                let interval_secs = FULL_REPORT_INTERVAL.as_secs_f32();
+                if has_subscribers {
+                    let interval_secs = FULL_REPORT_INTERVAL.as_secs_f32();
+                    let head_battery = self
+                        .battery_gauges
+                        .get(&HEAD_ID)
+                        .cloned()
+                        .unwrap_or_default();
 
-                alvr_events::send_event(EventType::StatisticsSummary(StatisticsSummary {
-                    video_packets_total: self.video_packets_total,
-                    video_packets_per_sec: (self.video_packets_partial_sum as f32 / interval_secs)
-                        as _,
-                    video_mbytes_total: (self.video_bytes_total as f32 / 1e6) as usize,
-                    video_mbits_per_sec: self.video_bytes_partial_sum as f32 * 8.
-                        / 1e6
-                        / interval_secs,
-                    total_latency_ms: client_stats.total_pipeline_latency.as_secs_f32() * 1000.,
-                    network_latency_ms: network_latency.as_secs_f32() * 1000.,
-                    encode_latency_ms: encoder_latency.as_secs_f32() * 1000.,
-                    decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
-                    client_fps: client_fps as _,
-                    server_fps: server_fps as _,
-                    battery_hmd: (self
-                        .battery_gauges
-                        .get(&HEAD_ID)
-                        .cloned()
-                        .unwrap_or_default()
-                        .gauge_value
-                        * 100.) as u32,
-                    hmd_plugged: self
-                        .battery_gauges
-                        .get(&HEAD_ID)
-                        .cloned()
-                        .unwrap_or_default()
-                        .is_plugged,
-                }));
+                    summary = Some(StatisticsSummary {
+                        video_packets_total: self.video_packets_total,
+                        video_packets_per_sec: (self.video_packets_partial_sum as f32
+                            / interval_secs) as _,
+                        video_mbytes_total: (self.video_bytes_total as f32 / 1e6) as usize,
+                        video_mbits_per_sec: self.video_bytes_partial_sum as f32 * 8.
+                            / 1e6
+                            / interval_secs,
+                        total_latency_ms: client_stats.total_pipeline_latency.as_secs_f32() * 1000.,
+                        network_latency_ms: network_latency.as_secs_f32() * 1000.,
+                        encode_latency_ms: encoder_latency.as_secs_f32() * 1000.,
+                        decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
+                        client_fps: client_fps as _,
+                        server_fps: server_fps as _,
+                        battery_hmd: (head_battery.gauge_value * 100.) as u32,
+                        hmd_plugged: head_battery.is_plugged,
+                    });
+                }
 
                 self.video_packets_partial_sum = 0;
                 self.video_bytes_partial_sum = 0;
             }
 
-            let packet_bits = frame.video_packet_bytes as f32 * 8.0;
-            let throughput_bps =
-                packet_bits / Duration::max(network_latency, EPS_INTERVAL).as_secs_f32();
-            let bitrate_bps = packet_bits
-                / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
+            let graph = if has_subscribers {
+                let packet_bits = frame.video_packet_bytes as f32 * 8.0;
+                let throughput_bps =
+                    packet_bits / Duration::max(network_latency, EPS_INTERVAL).as_secs_f32();
+                let bitrate_bps = packet_bits
+                    / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
 
-            // todo: use target timestamp in nanoseconds. the dashboard needs to use the first
-            // timestamp as the graph time origin.
-            alvr_events::send_event(EventType::GraphStatistics(GraphStatistics {
-                total_pipeline_latency_s: client_stats.total_pipeline_latency.as_secs_f32(),
-                game_time_s: game_time_latency.as_secs_f32(),
-                server_compositor_s: server_compositor_latency.as_secs_f32(),
-                encoder_s: encoder_latency.as_secs_f32(),
-                network_s: network_latency.as_secs_f32(),
-                decoder_s: client_stats.video_decode.as_secs_f32(),
-                decoder_queue_s: client_stats.video_decoder_queue.as_secs_f32(),
-                client_compositor_s: client_stats.rendering.as_secs_f32(),
-                vsync_queue_s: client_stats.vsync_queue.as_secs_f32(),
-                client_fps,
-                server_fps,
-                bitrate_directives: self.last_throughput_directives.clone(),
-                throughput_bps,
-                bitrate_bps,
-            }));
+                // todo: use target timestamp in nanoseconds. the dashboard needs to use the first
+                // timestamp as the graph time origin.
+                Some(GraphStatistics {
+                    total_pipeline_latency_s: client_stats.total_pipeline_latency.as_secs_f32(),
+                    game_time_s: game_time_latency.as_secs_f32(),
+                    server_compositor_s: server_compositor_latency.as_secs_f32(),
+                    encoder_s: encoder_latency.as_secs_f32(),
+                    network_s: network_latency.as_secs_f32(),
+                    decoder_s: client_stats.video_decode.as_secs_f32(),
+                    decoder_queue_s: client_stats.video_decoder_queue.as_secs_f32(),
+                    client_compositor_s: client_stats.rendering.as_secs_f32(),
+                    vsync_queue_s: client_stats.vsync_queue.as_secs_f32(),
+                    client_fps,
+                    server_fps,
+                    bitrate_directives: self.last_throughput_directives.clone(),
+                    throughput_bps,
+                    bitrate_bps,
+                })
+            } else {
+                None
+            };
 
-            (network_latency, game_time_latency)
+            ReportedStatistics {
+                network_latency,
+                game_time_latency,
+                summary,
+                graph,
+            }
         } else {
-            (Duration::ZERO, Duration::ZERO)
+            ReportedStatistics {
+                network_latency: Duration::ZERO,
+                game_time_latency: Duration::ZERO,
+                summary: None,
+                graph: None,
+            }
         }
     }
 

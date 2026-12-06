@@ -37,12 +37,14 @@ void AMFPipe::doPassthrough(bool hasQueryTimeout, uint32_t timerResolution) {
         uint16_t timeout = 1000; // 1s timeout
         AMF_RESULT res = m_amfComponentSrc->QueryOutput(&data);
 
-        timeBeginPeriod(timerResolution);
-        while (!data && --timeout != 0) {
-            amf_sleep(1);
-            res = m_amfComponentSrc->QueryOutput(&data);
+        if (!data) {
+            timeBeginPeriod(timerResolution);
+            while (!data && --timeout != 0) {
+                amf_sleep(1);
+                res = m_amfComponentSrc->QueryOutput(&data);
+            }
+            timeEndPeriod(timerResolution);
         }
-        timeEndPeriod(timerResolution);
 
         if (data) {
             m_receiver(data);
@@ -106,7 +108,8 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_bitrateInMBits(30)
     , m_surfaceFormat(amf::AMF_SURFACE_RGBA)
     , m_use10bit(Settings_Instance()->m_use10bitEncoder)
-    , m_hasQueryTimeout(false) {
+    , m_hasQueryTimeout(false)
+    , m_hasPreAnalysis(false) {
     if (Settings_Instance()->m_enableHdr) {
         // Bypass preprocessor and converters for HDR, since it will already be YUV
         m_surfaceFormat = m_use10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
@@ -307,9 +310,11 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 0);
 
         if (m_hasQueryTimeout) {
-            amfEncoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 1000); // 1s timeout
+            if (amfEncoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 1000) != AMF_OK) {
+                m_hasQueryTimeout = false;
+            }
         }
-    }
+    } break;
     case ALVR_CODEC_HEVC: {
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY
@@ -477,9 +482,11 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, 0);
 
         if (m_hasQueryTimeout) {
-            amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 1000); // 1s timeout
+            if (amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 1000) != AMF_OK) {
+                m_hasQueryTimeout = false;
+            }
         }
-    }
+    } break;
     case ALVR_CODEC_AV1: {
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_AV1_USAGE, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY
@@ -600,13 +607,10 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
 
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, 0);
 
-        // AV1 assumed always has support for query timeout.
-        m_hasQueryTimeout = true;
-
-        if (m_hasQueryTimeout) {
-            amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, 1000); // 1s timeout
-        }
-    }
+        // AV1 does not expose a separate query-timeout cap; check SetProperty result directly.
+        m_hasQueryTimeout
+            = amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, 1000) == AMF_OK;
+    } break;
     }
 
     Debug("Configured %s.\n", pCodec);
@@ -798,14 +802,20 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         fpOut.write(p, length);
     }
 
-    uint64_t type;
-    bool isIdr;
+    amf_int64 type = -1;
+    bool isIdr = false;
     if (m_codec == ALVR_CODEC_H264) {
-        data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type);
-        isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
-    } else {
-        data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type);
-        isIdr = type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR;
+        if (data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
+        }
+    } else if (m_codec == ALVR_CODEC_HEVC) {
+        if (data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR;
+        }
+    } else if (m_codec == ALVR_CODEC_AV1) {
+        if (data->GetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY;
+        }
     }
 
     ParseFrameNals(m_codec, reinterpret_cast<uint8_t*>(p), length, targetTimestampNs, isIdr);

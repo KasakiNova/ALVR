@@ -10,8 +10,8 @@ use crate::{
 use alvr_adb::{WiredConnection, WiredConnectionStatus};
 use alvr_common::{
     AlvrFoveatedEncodingParams, AnyhowToCon, BUTTON_INFO, CONTROLLER_PROFILE_INFO, ConResult,
-    ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, con_bail,
-    dbg_connection, debug, error,
+    ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, RelaxedAtomic,
+    con_bail, dbg_connection, debug, error,
     glam::{UVec2, Vec2},
     info,
     parking_lot::{Condvar, Mutex, RwLock},
@@ -59,12 +59,12 @@ fn align32(value: f32) -> u32 {
     ((value / 32.).floor() * 32.) as u32
 }
 
-fn is_streaming(client_hostname: &str) -> bool {
-    SESSION_MANAGER
-        .read()
-        .client_list()
-        .get(client_hostname)
-        .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+struct StreamingGuard(Arc<RelaxedAtomic>);
+
+impl Drop for StreamingGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
@@ -199,8 +199,6 @@ pub fn compute_restart_settings_hash(
     settings.video.adapter_index.hash(&mut h);
     settings.headset.tracking_ref_only.hash(&mut h);
     settings.headset.enable_vive_tracker_proxy.hash(&mut h);
-    settings.extra.patches.linux_async_compute.hash(&mut h);
-    settings.extra.patches.linux_async_reprojection.hash(&mut h);
     // Encoder / codec
     (settings.video.preferred_codec as u8).hash(&mut h);
     (enc.h264_profile as u32).hash(&mut h);
@@ -268,7 +266,6 @@ pub fn compute_restart_settings_hash(
     body_tracking_has_legs.hash(&mut h);
     // Misc
     settings.connection.minimum_idr_interval_ms.hash(&mut h);
-    settings.extra.capture.capture_frame_dir.hash(&mut h);
     settings.video.bitrate.image_corruption_fix.hash(&mut h);
     // Debug groups
     dbg.server_impl.hash(&mut h);
@@ -952,6 +949,8 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Handshake successful, spawning threads");
 
     let disconnect_notif = Arc::new(Condvar::new());
+    let streaming = Arc::new(RelaxedAtomic::new(true));
+    let _streaming_guard = StreamingGuard(Arc::clone(&streaming));
 
     *ctx.statistics_manager.write() = Some(StatisticsManager::new(
         initial_settings.connection.statistics_history_size,
@@ -976,11 +975,11 @@ fn connection_pipeline(
     *ctx.video_channel_sender.lock() = Some(video_channel_sender);
     let video_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
 
         let mut video_sender = socket.request_stream(VIDEO, preferred_transports.video);
         move || {
-            while is_streaming(&client_hostname) {
+            while streaming.value() {
                 let VideoPacket {
                     mut header,
                     payload,
@@ -1016,9 +1015,9 @@ fn connection_pipeline(
         #[cfg(windows)]
         let ctx = Arc::clone(&ctx);
 
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
-            while is_streaming(&client_hostname) {
+            while streaming.value() {
                 {
                     let device = match alvr_audio::new_output(config.device.as_ref()) {
                         Ok(data) => data,
@@ -1047,8 +1046,8 @@ fn connection_pipeline(
 
                     if let Err(e) = alvr_audio::record_audio_blocking(
                         Arc::new({
-                            let client_hostname = client_hostname.clone();
-                            move || is_streaming(&client_hostname)
+                            let streaming = Arc::clone(&streaming);
+                            move || streaming.value()
                         }),
                         game_audio_sender.clone(),
                         &device,
@@ -1102,14 +1101,11 @@ fn connection_pipeline(
                 .ok();
         }
 
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
 
         thread::spawn(move || {
             alvr_common::show_err(alvr_audio::play_audio_loop(
-                {
-                    let client_hostname = client_hostname.clone();
-                    move || is_streaming(&client_hostname)
-                },
+                move || streaming.value(),
                 &sink,
                 1,
                 streaming_caps.microphone_sample_rate,
@@ -1148,13 +1144,10 @@ fn connection_pipeline(
             });
 
         if mic.is_some() || audio_info.is_some() {
-            let client_hostname = client_hostname.clone();
+            let streaming = Arc::clone(&streaming);
             thread::spawn(move || {
                 linux::audio_loop(
-                    {
-                        let client_hostname = client_hostname.clone();
-                        move || is_streaming(&client_hostname)
-                    },
+                    move || streaming.value(),
                     game_audio_sender,
                     audio_info,
                     &mut microphone_receiver,
@@ -1171,13 +1164,13 @@ fn connection_pipeline(
     let tracking_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let initial_settings = initial_settings.clone();
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
 
         let tracking_receiver =
             socket.subscribe_to_stream(TRACKING, preferred_transports.tracking, MAX_UNREAD_PACKETS);
         move || {
             tracking::tracking_loop(&ctx, initial_settings, tracking_receiver, || {
-                is_streaming(&client_hostname)
+                streaming.value()
             });
         }
     });
@@ -1191,7 +1184,7 @@ fn connection_pipeline(
 
     let statistics_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
 
         let mut statics_receiver = socket.subscribe_to_stream::<ClientStatistics>(
             STATISTICS,
@@ -1199,7 +1192,7 @@ fn connection_pipeline(
             MAX_UNREAD_PACKETS,
         );
         move || {
-            while is_streaming(&client_hostname) {
+            while streaming.value() {
                 let data = match statics_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(stats) => stats,
                     Err(ConnectionError::TryAgain(_)) => continue,
@@ -1209,20 +1202,33 @@ fn connection_pipeline(
                     return;
                 };
 
-                if let Some(stats) = &mut *ctx.statistics_manager.write() {
-                    let timestamp = client_stats.target_timestamp;
-                    let decoder_latency = client_stats.video_decode;
-                    let (network_latency, game_latency) = stats.report_statistics(client_stats);
+                let timestamp = client_stats.target_timestamp;
+                let decoder_latency = client_stats.video_decode;
+                let reported = ctx
+                    .statistics_manager
+                    .write()
+                    .as_mut()
+                    .map(|stats| stats.report_statistics(client_stats));
+
+                if let Some(reported) = reported {
+                    if let Some(summary) = reported.summary {
+                        alvr_events::send_event(EventType::StatisticsSummary(summary));
+                    }
+                    if let Some(graph) = reported.graph {
+                        alvr_events::send_event(EventType::GraphStatistics(graph));
+                    }
 
                     ctx.events_sender
-                        .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
+                        .send(ServerCoreEvent::GameRenderLatencyFeedback(
+                            reported.game_time_latency,
+                        ))
                         .ok();
 
-                    let session_manager_lock = SESSION_MANAGER.read();
+                    let settings = crate::settings();
                     ctx.bitrate_manager.lock().report_frame_latencies(
-                        &session_manager_lock.settings().video.bitrate.mode,
+                        &settings.video.bitrate.mode,
                         timestamp,
-                        network_latency,
+                        reported.network_latency,
                         decoder_latency,
                     );
                 }
@@ -1238,16 +1244,11 @@ fn connection_pipeline(
 
     let real_time_update_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
             let mut previous_config = None;
-            while is_streaming(&client_hostname) {
-                let config = {
-                    let session_manager_lock = SESSION_MANAGER.read();
-                    let settings = session_manager_lock.settings();
-
-                    RealTimeConfig::from_settings(settings)
-                };
+            while streaming.value() {
+                let config = RealTimeConfig::from_settings(&crate::settings());
 
                 let same_config = previous_config.as_ref().is_some_and(|prev| config == *prev);
                 if !same_config {
@@ -1267,9 +1268,9 @@ fn connection_pipeline(
     let keepalive_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
         let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
-            while is_streaming(&client_hostname) {
+            while streaming.value() {
                 if let Err(e) = control_sender
                     .lock()
                     .send_header(&ServerControlPacket::KeepAlive)
@@ -1315,13 +1316,14 @@ fn connection_pipeline(
 
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let control_sender = Arc::clone(&control_sender);
+        let streaming = Arc::clone(&streaming);
         let client_hostname = client_hostname.clone();
 
         let mut control_receiver =
             socket.subscribe_to_stream(CONTROL, SocketTransport::Tcp, MAX_UNREAD_PACKETS);
         move || {
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
-            while is_streaming(&client_hostname) {
+            while streaming.value() {
                 let packet = match control_receiver.recv_header(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => packet,
                     Err(ConnectionError::TryAgain(_)) => {
@@ -1469,9 +1471,9 @@ fn connection_pipeline(
     let (mut tcp_poller, maybe_udp_poller) = socket.into_pollers();
     let tcp_receive_thread = thread::spawn({
         let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
-            while is_streaming(&client_hostname) {
+            while streaming.value() {
                 match tcp_poller.poll() {
                     Ok(()) => (),
                     Err(ConnectionError::TryAgain(_)) => continue,
@@ -1488,9 +1490,9 @@ fn connection_pipeline(
     });
     let maybe_udp_receive_thread = maybe_udp_poller.map(|mut udp_poller| {
         thread::spawn({
-            let client_hostname = client_hostname.clone();
+            let streaming = Arc::clone(&streaming);
             move || {
-                while is_streaming(&client_hostname) {
+                while streaming.value() {
                     match udp_poller.poll() {
                         Ok(()) | Err(ConnectionError::TryAgain(_)) => (),
                         Err(e) => warn!("UDP receive error: {e}"),
@@ -1502,18 +1504,21 @@ fn connection_pipeline(
 
     let lifecycle_check_thread = thread::spawn({
         let disconnect_notif = Arc::clone(&disconnect_notif);
+        let streaming = Arc::clone(&streaming);
         let client_hostname = client_hostname.clone();
         move || {
-            while SESSION_MANAGER
-                .read()
-                .client_list()
-                .get(&client_hostname)
-                .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+            while streaming.value()
+                && SESSION_MANAGER
+                    .read()
+                    .client_list()
+                    .get(&client_hostname)
+                    .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
                 && *lifecycle_state.read() == LifecycleState::Resumed
             {
                 thread::sleep(STREAMING_RECV_TIMEOUT);
             }
 
+            streaming.set(false);
             disconnect_notif.notify_one()
         }
     });
@@ -1562,10 +1567,11 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Begin connection shutdown");
 
     // This requests shutdown from threads
+    streaming.set(false);
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
 
-    *ctx.video_recording_file.lock() = None;
+    crate::stop_recording(&ctx);
 
     session_manager_lock.update_client_connections(
         client_hostname,

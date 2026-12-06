@@ -333,18 +333,14 @@ impl StreamContext {
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder<'_>, Duration) {
-        let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let frame_poll_deadline = Instant::now()
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let mut frame_result = None;
-        if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
-            }
-        }
+        let frame_result = self
+            .decoder
+            .as_mut()
+            .and_then(|(_, source)| source.wait_for_frame(frame_poll_deadline));
 
         let (timestamp, frame_metadata, buffer_ptr) =
             if let Some((timestamp, buffer_ptr)) = frame_result {
@@ -378,21 +374,6 @@ impl StreamContext {
             .wait_image(xr::Duration::INFINITE)
             .unwrap();
 
-        let (flags, maybe_views) = self
-            .xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                xr_vsync_time,
-                &self.stage_reference_space,
-            )
-            .unwrap();
-
-        let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-            maybe_views
-        } else {
-            vec![crate::default_view(), crate::default_view()]
-        };
-
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
         let input_view_params = view_params;
@@ -408,6 +389,22 @@ impl StreamContext {
         // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
         // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
         if self.use_custom_reprojection {
+            let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
+            let (flags, maybe_views) = self
+                .xr_session
+                .locate_views(
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                    xr_vsync_time,
+                    &self.stage_reference_space,
+                )
+                .unwrap();
+
+            let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                maybe_views
+            } else {
+                vec![crate::default_view(), crate::default_view()]
+            };
+
             output_view_params = [
                 ViewParams {
                     pose: crate::from_xr_pose(current_headset_views[0].pose),
@@ -527,12 +524,16 @@ fn stream_input_loop(
     refresh_rate: f32,
     running: Arc<RelaxedAtomic>,
 ) {
+    crate::set_android_thread_type(&xr_session, xr::AndroidThreadTypeKHR::APPLICATION_MAIN);
+
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
     let mut last_view_params = [ViewParams::DUMMY; 2];
 
+    const IPD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
     let mut deadline = Instant::now();
     let mut battery_deadline = Instant::now();
+    let mut ipd_check_deadline = Instant::now();
     let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
     while running.value() {
         let int_ctx_lock = interaction_ctx.read();
@@ -552,6 +553,7 @@ fn stream_input_loop(
 
         let target_time = now + core_ctx.get_total_prediction_offset();
 
+        let check_views = Instant::now() >= ipd_check_deadline;
         let Some((head_motion, local_views)) = interaction::get_head_data(
             &xr_session,
             core_ctx.platform(),
@@ -560,9 +562,14 @@ fn stream_input_loop(
             now,
             target_time,
             &last_view_params,
+            check_views,
         ) else {
             continue;
         };
+
+        if check_views {
+            ipd_check_deadline = Instant::now() + IPD_CHECK_INTERVAL;
+        }
 
         if let Some(views) = local_views {
             core_ctx.send_view_params(views);
@@ -579,6 +586,7 @@ fn stream_input_loop(
             stage_reference_space,
             now,
             target_time,
+            now,
             &int_ctx.hands_interaction[0],
             &mut last_controller_poses[0],
             &mut last_palm_poses[0],
@@ -589,6 +597,7 @@ fn stream_input_loop(
             stage_reference_space,
             now,
             target_time,
+            now,
             &int_ctx.hands_interaction[1],
             &mut last_controller_poses[1],
             &mut last_palm_poses[1],
@@ -644,6 +653,8 @@ fn stream_input_loop(
             None
         };
 
+        let button_entries = interaction::update_buttons(&xr_session, &int_ctx.button_actions);
+
         drop(int_ctx_lock);
 
         if let Some([left_battery, right_battery]) = controller_batteries {
@@ -671,13 +682,12 @@ fn stream_input_loop(
             body,
         });
 
-        let button_entries =
-            interaction::update_buttons(&xr_session, &interaction_ctx.read().button_actions);
         if !button_entries.is_empty() {
             core_ctx.send_buttons(button_entries);
         }
 
-        deadline += frame_interval / 3;
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let now_instant = Instant::now();
+        deadline = (deadline + frame_interval / 3).max(now_instant);
+        thread::sleep(deadline.saturating_duration_since(now_instant));
     }
 }
