@@ -349,6 +349,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         let ffi_head_motion = if let Some(motion) =
                             context.get_device_motion(*HEAD_ID, poll_timestamp)
                         {
+                            // HMD poses are pre-predicted here to motion-to-photon latency and
+                            // matched against HEAD_POSE_QUEUE / PoseHistory, so Hmd::OnPoseUpdated
+                            // intentionally submits zero velocity to disable SteamVR prediction.
                             let motion = motion.predict(poll_timestamp, target_timestamp);
 
                             let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
@@ -521,7 +524,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     RequestSliceIDR(slice_mask)
                 },
                 ServerCoreEvent::GameRenderLatencyFeedback(game_latency) => {
-                    if cfg!(target_os = "linux") && game_latency.as_secs_f32() > 0.25 {
+                    if !cfg!(target_os = "macos") && game_latency.as_secs_f32() > 0.25 {
                         let now = Instant::now();
                         if now.saturating_duration_since(last_resync).as_secs_f32() > 0.1 {
                             last_resync = now;

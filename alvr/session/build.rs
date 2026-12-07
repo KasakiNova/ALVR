@@ -2,12 +2,18 @@ use regex::Regex;
 use std::{env, fmt::Write, fs, path::PathBuf};
 
 fn main() {
-    let openvr_driver_header_string =
-        fs::read_to_string(alvr_filesystem::workspace_dir().join("openvr/headers/openvr_driver.h"))
-            .expect("Missing openvr header files, did you clone the submodule?\n");
+    let openvr_driver_header_path =
+        alvr_filesystem::workspace_dir().join("openvr/headers/openvr_driver.h");
+    println!(
+        "cargo:rerun-if-changed={}",
+        openvr_driver_header_path.display()
+    );
+
+    let openvr_driver_header_string = fs::read_to_string(&openvr_driver_header_path)
+        .expect("Missing openvr header files, did you clone the submodule?\n");
 
     let property_finder = Regex::new(
-        r"\tProp_([A-Za-z\d_]+)_(Bool|Int32|Uint64|Float|String|Vector3)[\t ]+= ([0-9]+)",
+        r"(?m)^[\t ]+Prop_([A-Za-z\d_]+)_(Bool|Int32|Uint64|Float|Double|String|Vector3)[\t ]+= ([0-9]+)",
     )
     .unwrap();
 
@@ -17,7 +23,7 @@ fn main() {
         code: String,
     }
 
-    let prop_info = property_finder
+    let mut prop_info = property_finder
         .captures_iter(&openvr_driver_header_string)
         .map(|cap| {
             let code = cap[3].into();
@@ -30,6 +36,21 @@ fn main() {
             }
         })
         .collect::<Vec<_>>();
+
+    // OpenVR omits the `_Bool` suffix on Prop_Hmd_AllowsClientToControlTextureIndex.
+    let allows_client_texture_index_finder =
+        Regex::new(r"(?m)^[\t ]+Prop_Hmd_AllowsClientToControlTextureIndex[\t ]+= ([0-9]+)")
+            .unwrap();
+    if let Some(cap) = allows_client_texture_index_finder.captures(&openvr_driver_header_string) {
+        let name = "HmdAllowsClientToControlTextureIndexBool".to_owned();
+        if !prop_info.iter().any(|info| info.name == name) {
+            prop_info.push(PropInfo {
+                name,
+                ty: "Bool".to_owned(),
+                code: cap[1].into(),
+            });
+        }
+    }
 
     let mut mappings_fn_string: String = String::from(
         r"

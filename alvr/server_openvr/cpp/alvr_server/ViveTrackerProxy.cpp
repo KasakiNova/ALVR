@@ -30,6 +30,9 @@ vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId)
         propertyContainer, vr::Prop_TrackingSystemName_String, "HeadTrackerCustom"
     ); //"lighthouse");
     vr_properties->SetStringProperty(
+        propertyContainer, vr::Prop_ActualTrackingSystemName_String, "alvr_server"
+    );
+    vr_properties->SetStringProperty(
         propertyContainer, vr::Prop_ModelNumber_String, "Vive Tracker Pro MV"
     );
     vr_properties->SetStringProperty(

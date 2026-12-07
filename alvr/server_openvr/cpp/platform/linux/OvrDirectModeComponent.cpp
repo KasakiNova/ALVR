@@ -332,11 +332,35 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
     }
 }
 
+static bool isDepthStencilFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_S8_UINT:
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void OvrDirectModeComponent::CreateSwapTextureSet(
     uint32_t unPid,
     const SwapTextureSetDesc_t* pSwapTextureSetDesc,
     SwapTextureSet_t* pOutSwapTextureSet
 ) {
+    if (pSwapTextureSetDesc == nullptr || pOutSwapTextureSet == nullptr) {
+        return;
+    }
+
+    pOutSwapTextureSet->unTextureFlags = 0;
+    for (int i = 0; i < 3; i++) {
+        pOutSwapTextureSet->rSharedTextureHandles[i] = 0;
+    }
+
     Info(
         "CreateSwapTextureSet pid=%d Format=%d %dx%d SampleCount=%d\n",
         unPid,
@@ -346,34 +370,61 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pSwapTextureSetDesc->nSampleCount
     );
 
+    auto* ipcResourceManager = vr::VRIPCResourceManager();
+    if (ipcResourceManager == nullptr) {
+        Error("VRIPCResourceManager is null\n");
+        return;
+    }
+
     ProcessResource* processResource = new ProcessResource();
     processResource->textDesc = *pSwapTextureSetDesc;
     processResource->pid = unPid;
-    m_swapchainIndices[processResource] = 0;
 
     {
         auto pid = getpid();
         Info("VrServer PID %d\n", pid);
     }
 
+    const bool isDepthStencil
+        = isDepthStencilFormat(static_cast<VkFormat>(pSwapTextureSetDesc->nFormat));
+
     uint32_t usageFlags = static_cast<uint32_t>(
         vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled
         | vk::ImageUsageFlagBits::eInputAttachment
     );
 
-    uint32_t creationFlags = static_cast<uint32_t>(vk::ImageCreateFlagBits::eMutableFormat);
+    uint32_t creationFlags = isDepthStencil
+        ? 0
+        : static_cast<uint32_t>(vk::ImageCreateFlagBits::eMutableFormat);
+
+    auto cleanupPartial = [&]() {
+        for (int j = 0; j < 3; j++) {
+            if (processResource->sharedHandles[j]) {
+                ipcResourceManager->UnrefResource(processResource->sharedHandles[j]);
+                processResource->sharedHandles[j] = 0;
+            }
+            if (processResource->fds[j] >= 0) {
+                close(processResource->fds[j]);
+                processResource->fds[j] = -1;
+            }
+            pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
+        }
+        delete processResource;
+    };
 
     for (int i = 0; i < 3; i++) {
         vr::SharedTextureHandle_t myHandle = 0;
-        bool success = vr::VRIPCResourceManager()->NewSharedVulkanImage(
+        bool success = ipcResourceManager->NewSharedVulkanImage(
             pSwapTextureSetDesc->nFormat,
             pSwapTextureSetDesc->nWidth,
             pSwapTextureSetDesc->nHeight,
-            true,
+            !isDepthStencil,
             false,
+            isDepthStencil,
             // No compute access: sRGB formats cannot be storage images, and
             // with it SteamVR's own scene arrives as linear values.
             false,
+            !isDepthStencil,
             1,
             1,
             creationFlags,
@@ -381,32 +432,43 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
             &myHandle
         );
 
-        uint64_t ipcHandle = 0;
-        vr::VRIPCResourceManager()->RefResource(myHandle, &ipcHandle);
-
         if (!success) {
             Error("VRCIPCResourceManager: Failed to create shared texture\n");
-            CleanupProcessResource(processResource);
+            cleanupPartial();
             return;
         }
 
-        int fd = 0;
-        auto ret = vr::VRIPCResourceManager()->ReceiveSharedFd(ipcHandle, &fd);
-        if (ret == false) {
+        uint64_t ipcHandle = 0;
+        if (!ipcResourceManager->RefResource(myHandle, &ipcHandle)) {
+            Error("VRCIPCResourceManager: Failed to ref shared texture\n");
+            ipcResourceManager->UnrefResource(myHandle);
+            cleanupPartial();
+            return;
+        }
+
+        int fd = -1;
+        auto ret = ipcResourceManager->ReceiveSharedFd(ipcHandle, &fd);
+        if (!ret || fd < 0) {
             Error("Failed to get fd for texture\n");
-            vr::VRIPCResourceManager()->UnrefResource(myHandle);
-            CleanupProcessResource(processResource);
+            ipcResourceManager->UnrefResource(myHandle);
+            cleanupPartial();
             return;
         }
 
         processResource->fds[i] = fd;
         processResource->sharedHandles[i] = myHandle;
-
-        m_handleMap.insert(
-            std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
-        );
         pOutSwapTextureSet->rSharedTextureHandles[i] = myHandle;
         Info("Created Texture %d %p\n", i, processResource->sharedHandles[i]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        m_swapchainIndices[processResource] = 0;
+        for (int i = 0; i < 3; i++) {
+            m_handleMap.insert(
+                std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
+            );
+        }
     }
 }
 
@@ -444,9 +506,12 @@ void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
 }
 
 void OvrDirectModeComponent::CleanupProcessResource(ProcessResource* processResource) {
+    auto* ipcResourceManager = vr::VRIPCResourceManager();
     for (int i = 0; i < 3; i++) {
         if (processResource->sharedHandles[i]) {
-            vr::VRIPCResourceManager()->UnrefResource(processResource->sharedHandles[i]);
+            if (ipcResourceManager != nullptr) {
+                ipcResourceManager->UnrefResource(processResource->sharedHandles[i]);
+            }
             m_handleMap.erase(processResource->sharedHandles[i]);
             processResource->sharedHandles[i] = 0;
         }
@@ -523,7 +588,26 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
-    m_submitLayer = 0;
+    (void)syncTexture;
+
+    int layerCount = 0;
+    SubmitLayerPerEye_t submittedLayers[MAX_LAYERS][2] {};
+    uint64_t targetTimestampNs = 0;
+    vr::HmdQuaternion_t framePoseRotation {};
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        layerCount = m_submitLayer;
+        m_submitLayer = 0;
+        if (layerCount > MAX_LAYERS) {
+            layerCount = MAX_LAYERS;
+        }
+        for (int i = 0; i < layerCount; ++i) {
+            submittedLayers[i][0] = m_submitLayers[i][0];
+            submittedLayers[i][1] = m_submitLayers[i][1];
+        }
+        targetTimestampNs = m_targetTimestampNs;
+        framePoseRotation = m_framePoseRotation;
+    }
 
     switch (m_encoderState.load()) {
     case EncoderState::RebuildRequested: {
@@ -554,42 +638,97 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         break;
     }
 
+    if (layerCount == 0) {
+        return;
+    }
+
+    // The Linux Vulkan Renderer imports a single 6-image swapchain set (left/right x 3)
+    // and runs compute-only shaders without alpha-blended multi-layer compositing.
+    // Present only the primary valid layer so additional overlay layers never corrupt
+    // layer0Texts or trigger per-frame encoder rebuilds; SteamVR's compositor relies on
+    // Prop_Hmd_AllowsClientToControlTextureIndex and Prop_ForceSystemLayerUseAppPoses_Bool
+    // to keep swapchain indexing and system-layer poses consistent.
+    if (layerCount > 1 && !m_multiLayerWarned) {
+        Warn(
+            "Linux Direct-Mode received %d layers; compositing additional layers is not yet "
+            "supported, presenting primary layer only.\n",
+            layerCount
+        );
+        m_multiLayerWarned = true;
+    }
+
+    int primaryLayer = -1;
+    for (int i = 0; i < layerCount; ++i) {
+        if (submittedLayers[i][0].hTexture != 0 && submittedLayers[i][1].hTexture != 0) {
+            primaryLayer = i;
+            break;
+        }
+    }
+    if (primaryLayer < 0) {
+        return;
+    }
+
+    if (primaryLayer != 0) {
+        // Layer 0 had null handles; match the pose of the actual primary layer we present.
+        auto pose = m_poseHistory->GetBestPoseMatch(submittedLayers[primaryLayer][0].mHmdPose);
+        if (pose) {
+            targetTimestampNs = pose->targetTimestampNs;
+            framePoseRotation.x = pose->motion.pose.orientation.x;
+            framePoseRotation.y = pose->motion.pose.orientation.y;
+            framePoseRotation.z = pose->motion.pose.orientation.z;
+            framePoseRotation.w = pose->motion.pose.orientation.w;
+        } else {
+            targetTimestampNs = 0;
+            framePoseRotation = HmdQuaternion_Init(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    const vr::SharedTextureHandle_t leftHandle = submittedLayers[primaryLayer][0].hTexture;
+    const vr::SharedTextureHandle_t rightHandle = submittedLayers[primaryLayer][1].hTexture;
+
     std::optional<u32> leftIdx;
     std::optional<u32> rightIdx;
 
     for (u32 i = 0; i < layer0Texts.size(); ++i) {
-        if (layer0Texts[i] == m_submitLayers[0][0].hTexture)
+        if (layer0Texts[i] != 0 && layer0Texts[i] == leftHandle)
             leftIdx = i;
 
-        if (layer0Texts[i] == m_submitLayers[0][1].hTexture)
+        if (layer0Texts[i] != 0 && layer0Texts[i] == rightHandle)
             rightIdx = i;
     }
 
     if (!leftIdx.has_value() || !rightIdx.has_value()) {
-        auto leftIt = m_handleMap.find(m_submitLayers[0][0].hTexture);
-        auto rightIt = m_handleMap.find(m_submitLayers[0][1].hTexture);
+        std::array<int, 6> fds {};
+        fds.fill(-1);
+        SwapTextureSetDesc_t desc {};
+        {
+            std::lock_guard<std::mutex> lock(m_presentMutex);
+            auto leftIt = m_handleMap.find(leftHandle);
+            auto rightIt = m_handleMap.find(rightHandle);
 
-        if (leftIt == m_handleMap.end() || rightIt == m_handleMap.end()) {
-            Error(
-                "Textures not found in handle map %llu, %llu\n",
-                m_submitLayers[0][0].hTexture,
-                m_submitLayers[0][1].hTexture
-            );
-            return;
-        }
+            if (leftIt == m_handleMap.end() || rightIt == m_handleMap.end()) {
+                Error(
+                    "Textures not found in handle map %llu, %llu\n",
+                    (unsigned long long)leftHandle,
+                    (unsigned long long)rightHandle
+                );
+                return;
+            }
 
-        std::array<int, 6> fds;
+            // Vulkan takes ownership of an fd when it imports it, so the copies kept
+            // in the handle map are only good for a single import. Hand it a dup
+            // every time or the next rebuild fails with InvalidExternalHandle.
+            for (u32 i = 0; i < 3; ++i) {
+                layer0Texts[i] = leftIt->second.first->sharedHandles[i];
+                fds[i] = dup(leftIt->second.first->fds[i]);
+            }
+            for (u32 i = 0; i < 3; ++i) {
+                layer0Texts[i + 3] = rightIt->second.first->sharedHandles[i];
+                fds[i + 3] = dup(rightIt->second.first->fds[i]);
+            }
 
-        // Vulkan takes ownership of an fd when it imports it, so the copies kept
-        // in the handle map are only good for a single import. Hand it a dup
-        // every time or the next rebuild fails with InvalidExternalHandle.
-        for (u32 i = 0; i < 3; ++i) {
-            layer0Texts[i] = leftIt->second.first->sharedHandles[i];
-            fds[i] = dup(leftIt->second.first->fds[i]);
-        }
-        for (u32 i = 0; i < 3; ++i) {
-            layer0Texts[i + 3] = rightIt->second.first->sharedHandles[i];
-            fds[i + 3] = dup(rightIt->second.first->fds[i]);
+            // Hopefully it's the same for both eyes in a layer
+            desc = leftIt->second.first->textDesc;
         }
 
         for (u32 i = 0; i < fds.size(); ++i) {
@@ -614,9 +753,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         }
 
         auto const& settings = Settings_Instance();
-
-        // Hopefully it's the same for both eyes in a layer
-        auto& desc = leftIt->second.first->textDesc;
 
         alvr::render::RendererCreateInfo rendererCI {
             .format = (vk::Format)(VkFormat)desc.nFormat,
@@ -654,13 +790,11 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         return;
     }
 
-    // TODO: Merge layers or something
-
     FrameJob job {};
     job.leftIdx = leftIdx.value();
     job.rightIdx = rightIdx.value();
-    job.targetTimestampNs = m_targetTimestampNs;
-    job.renderOrientation = m_framePoseRotation;
+    job.targetTimestampNs = targetTimestampNs;
+    job.renderOrientation = framePoseRotation;
     job.generation = m_encGeneration;
     job.enqueueTime = std::chrono::steady_clock::now();
 

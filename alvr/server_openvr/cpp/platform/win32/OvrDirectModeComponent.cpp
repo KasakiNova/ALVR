@@ -1,14 +1,50 @@
 #include "OvrDirectModeComponent.h"
 
+#include <algorithm>
+#include <vector>
+
 OvrDirectModeComponent::OvrDirectModeComponent(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
 )
     : m_pD3DRender(pD3DRender)
     , m_poseHistory(poseHistory)
-    , m_submitLayer(0) { }
+    , m_submitLayer(0)
+    , m_prevFramePoseRotation(HmdQuaternion_Init(1, 0, 0, 0))
+    , m_framePoseRotation(HmdQuaternion_Init(1, 0, 0, 0))
+    , m_targetTimestampNs(0)
+    , m_prevTargetTimestampNs(0) {
+    StartVsyncAnnouncer();
+}
+
+OvrDirectModeComponent::~OvrDirectModeComponent() {
+    StopVsyncAnnouncer();
+
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    std::vector<ProcessResource*> resourcesToDestroy;
+    for (auto it = m_handleMap.begin(); it != m_handleMap.end(); ++it) {
+        if (it->second.second == 0) {
+            resourcesToDestroy.push_back(it->second.first);
+        }
+    }
+    for (auto* p : resourcesToDestroy) {
+        CleanupProcessResource(p);
+    }
+}
 
 void OvrDirectModeComponent::SetEncoder(std::shared_ptr<CEncoder> pEncoder) {
+    std::lock_guard<std::mutex> lock(m_presentMutex);
     m_pEncoder = pEncoder;
+}
+
+void OvrDirectModeComponent::CleanupProcessResource(ProcessResource* processResource) {
+    for (int i = 0; i < 3; i++) {
+        if (processResource->sharedHandles[i]) {
+            m_handleMap.erase(processResource->sharedHandles[i]);
+            processResource->sharedHandles[i] = nullptr;
+        }
+    }
+    m_swapchainIndices.erase(processResource);
+    delete processResource;
 }
 
 /** Specific to Oculus compositor support, textures supplied must be created using this method. */
@@ -17,6 +53,10 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     const SwapTextureSetDesc_t* pSwapTextureSetDesc,
     SwapTextureSet_t* pOutSwapTextureSet
 ) {
+    if (!pSwapTextureSetDesc || !pOutSwapTextureSet) {
+        return;
+    }
+
     Debug(
         "OvrDirectModeComponent::CreateSwapTextureSet pid=%d Format=%d %dx%d SampleCount=%d",
         unPid,
@@ -25,6 +65,13 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pSwapTextureSetDesc->nHeight,
         pSwapTextureSetDesc->nSampleCount
     );
+
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
+    pOutSwapTextureSet->unTextureFlags = 0;
+    for (int i = 0; i < 3; i++) {
+        pOutSwapTextureSet->rSharedTextureHandles[i] = 0;
+    }
 
     // HRESULT hr = D3D11CreateDevice(pAdapter, D3D_DRIVER_TYPE_HARDWARE, NULL, creationFlags, NULL,
     // 0, D3D11_SDK_VERSION, &pDevice, &eFeatureLevel, &pContext);
@@ -64,30 +111,37 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet CreateTexture2D %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            CleanupProcessResource(processResource);
+            for (int j = 0; j < 3; j++) {
+                pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
+            }
+            return;
         }
 
-        IDXGIResource* pResource;
+        IDXGIResource* pResource = nullptr;
         hr = processResource->textures[i]->QueryInterface(
             __uuidof(IDXGIResource), (void**)&pResource
         );
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet QueryInterface %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            CleanupProcessResource(processResource);
+            for (int j = 0; j < 3; j++) {
+                pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
+            }
+            return;
         }
         // LogDriver("QueryInterface %p res:%d %s", pResource, hr, GetDxErrorStr(hr).c_str());
 
         hr = pResource->GetSharedHandle(&processResource->sharedHandles[i]);
+        pResource->Release();
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet GetSharedHandle %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            pResource->Release();
-            break;
+            processResource->sharedHandles[i] = nullptr;
+            CleanupProcessResource(processResource);
+            for (int j = 0; j < 3; j++) {
+                pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
+            }
+            return;
         }
         // LogDriver("GetSharedHandle %p res:%d %s", processResource->sharedHandles[i], hr,
         // GetDxErrorStr(hr).c_str());
@@ -99,8 +153,6 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pOutSwapTextureSet->rSharedTextureHandles[i]
             = (vr::SharedTextureHandle_t)processResource->sharedHandles[i];
 
-        pResource->Release();
-
         Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
     }
     // m_processMap.insert(std::pair<uint32_t, ProcessResource *>(unPid, processResource));
@@ -111,15 +163,12 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) {
     Debug("OvrDirectModeComponent::DestroySwapTextureSet %p", sharedTextureHandle);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     auto it = m_handleMap.find((HANDLE)sharedTextureHandle);
     if (it != m_handleMap.end()) {
         // Release all reference (a bit forcible)
-        ProcessResource* p = it->second.first;
-        m_handleMap.erase(p->sharedHandles[0]);
-        m_handleMap.erase(p->sharedHandles[1]);
-        m_handleMap.erase(p->sharedHandles[2]);
-        m_swapchainIndices.erase(p);
-        delete p;
+        CleanupProcessResource(it->second.first);
     } else {
         Debug("Requested to destroy not managing texture. handle:%p", sharedTextureHandle);
     }
@@ -129,16 +178,16 @@ void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sha
 void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     Debug("OvrDirectModeComponent::DestroyAllSwapTextureSets pid=%d", unPid);
 
-    for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
-        if (it->second.first->pid == unPid) {
-            if (it->second.second == 0) {
-                m_swapchainIndices.erase(it->second.first);
-                delete it->second.first;
-            }
-            m_handleMap.erase(it++);
-        } else {
-            ++it;
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
+    std::vector<ProcessResource*> resourcesToDestroy;
+    for (auto it = m_handleMap.begin(); it != m_handleMap.end(); ++it) {
+        if (it->second.first->pid == unPid && it->second.second == 0) {
+            resourcesToDestroy.push_back(it->second.first);
         }
+    }
+    for (auto* p : resourcesToDestroy) {
+        CleanupProcessResource(p);
     }
 }
 
@@ -147,6 +196,8 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
     vr::SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2]
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
+
+    std::lock_guard<std::mutex> lock(m_presentMutex);
 
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find((HANDLE)sharedTextureHandles[eye]);
@@ -167,7 +218,7 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) {
     Debug("OvrDirectModeComponent::SubmitLayer");
 
-    m_presentMutex.lock();
+    std::lock_guard<std::mutex> lock(m_presentMutex);
 
     // mHmdPose is the same pose for both eyes, getting the eye view pose
     //  requires some records keeping, unfortunately (m_eyeToHead)
@@ -204,15 +255,13 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
     }
 
     // CopyTexture();
-
-    m_presentMutex.unlock();
 }
 
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     Debug("OvrDirectModeComponent::Present");
 
-    m_presentMutex.lock();
+    std::lock_guard<std::mutex> lock(m_presentMutex);
 
     ReportPresent(m_targetTimestampNs, 0);
 
@@ -231,7 +280,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
     if (!pSyncTexture) {
         Warn("[VDispDvr] SyncTexture is NULL!");
-        m_presentMutex.unlock();
         return;
     }
 
@@ -242,14 +290,20 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         if (SUCCEEDED(
                 pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
             )) {
-            // TODO: Reasonable timeout and timeout handling
-            HRESULT hr = pKeyedMutex->AcquireSync(0, 10);
+            // Allow up to ~2 frame periods (bounded to [50, 100] ms) so shader compiles
+            // or brief GPU spikes do not drop frames, while avoiding an unbounded wait.
+            const int refreshRate = Settings_Instance()->m_refreshRate;
+            const DWORD syncTimeoutMs = refreshRate > 0
+                ? std::clamp<DWORD>(
+                      static_cast<DWORD>((2000 + refreshRate - 1) / refreshRate), 50, 100
+                  )
+                : 50;
+            HRESULT hr = pKeyedMutex->AcquireSync(0, syncTimeoutMs);
             if (hr != S_OK) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
                 );
                 pKeyedMutex->Release();
-                m_presentMutex.unlock();
                 return;
             }
         }
@@ -269,14 +323,46 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     if (m_pEncoder) {
         m_pEncoder->NewFrameReady();
     }
-
-    m_presentMutex.unlock();
 }
 
-void OvrDirectModeComponent::PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t*) {
+void OvrDirectModeComponent::PostPresent(
+    const vr::IVRDriverDirectModeComponent::Throttling_t* pThrottling
+) {
     Debug("OvrDirectModeComponent::PostPresent");
 
-    WaitForVSync();
+    uint32_t throttleFrames = 0;
+    if (pThrottling != nullptr) {
+        throttleFrames = pThrottling->nFramesToThrottle;
+        if (pThrottling->nFramesToThrottle != m_lastThrottleFrames
+            || pThrottling->nAdditionalFramesToPredict != m_lastPredictFrames) {
+            m_lastThrottleFrames = pThrottling->nFramesToThrottle;
+            m_lastPredictFrames = pThrottling->nAdditionalFramesToPredict;
+            Info(
+                "Throttling: framesToThrottle=%u additionalFramesToPredict=%u\n",
+                pThrottling->nFramesToThrottle,
+                pThrottling->nAdditionalFramesToPredict
+            );
+        }
+    }
+
+    PaceAfterPresent(throttleFrames);
+}
+
+void OvrDirectModeComponent::GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) {
+    if (pFrameTiming == nullptr
+        || pFrameTiming->m_nSize < sizeof(vr::DriverDirectMode_FrameTiming)) {
+        return;
+    }
+
+    // Consume skipped ticks without reporting dropped frames so SteamVR does not
+    // latch into permanent interleaved reprojection.
+    (void)TakeSkippedVsyncs();
+    pFrameTiming->m_nNumFramePresents = 1;
+    pFrameTiming->m_nNumMisPresented = 0;
+    pFrameTiming->m_nNumDroppedFrames = 0;
+    // Clear input VRCompositor_ReprojectionMotion_* bits which overlap with
+    // VRCompositor_ThrottleMask per openvr_driver.h.
+    pFrameTiming->m_nReprojectionFlags = 0;
 }
 
 void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {

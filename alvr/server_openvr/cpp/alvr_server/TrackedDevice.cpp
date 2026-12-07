@@ -67,13 +67,6 @@ void TrackedDevice::set_prop(FfiOpenvrProperty prop) {
             vr::VRPropertiesRaw()->GetPropErrorNameFromEnum(result)
         );
     }
-
-    auto event_data = vr::VREvent_Data_t {};
-    event_data.property.container = this->prop_container;
-    event_data.property.prop = key;
-    vr::VRServerDriverHost()->VendorSpecificEvent(
-        this->object_id, vr::VREvent_PropertyChanged, event_data, 0.
-    );
 }
 
 void TrackedDevice::submit_pose(vr::DriverPose_t pose) {

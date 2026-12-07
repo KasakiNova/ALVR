@@ -20,7 +20,7 @@
 #include <map>
 #include <optional>
 
-#ifdef __linux__
+#ifndef __APPLE__
 #include "include/openvr_math.h"
 std::unique_ptr<vr::HmdMatrix34_t> GetInvZeroPose();
 
@@ -142,8 +142,7 @@ public:
                 HapticsSend(id, haptics.fDurationSeconds, haptics.fFrequency, haptics.fAmplitude);
             }
 
-// remove?
-#ifdef __linux__
+#ifndef __APPLE__
             else if (event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
                      || event.eventType == vr::VREvent_ChaperoneRoomSetupCommitted
                      || event.eventType == vr::VREvent_ChaperoneFlushCache
@@ -517,14 +516,6 @@ void SetBattery(unsigned long long deviceID, float gauge_value, bool is_plugged)
             props->SetBoolProperty(
                 device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, true
             );
-            if (device->object_id != vr::k_unTrackedDeviceIndexInvalid) {
-                auto event_data = vr::VREvent_Data_t {};
-                event_data.property.container = device->prop_container;
-                event_data.property.prop = vr::Prop_DeviceProvidesBatteryStatus_Bool;
-                vr::VRServerDriverHost()->VendorSpecificEvent(
-                    device->object_id, vr::VREvent_PropertyChanged, event_data, 0.
-                );
-            }
         }
 
         props->SetFloatProperty(

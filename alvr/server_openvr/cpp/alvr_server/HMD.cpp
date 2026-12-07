@@ -8,6 +8,7 @@
 #include "ViveTrackerProxy.h"
 #include "bindings.h"
 #include <cfloat>
+#include <cmath>
 #include <memory>
 
 #ifdef _WIN32
@@ -52,6 +53,8 @@ Hmd::~Hmd() {
     ShutdownRuntime();
 
 #ifdef _WIN32
+    m_directModeComponent.reset();
+
     if (m_encoder) {
         Debug("Hmd::~Hmd(): Stopping encoder...\n");
         m_encoder->Stop();
@@ -72,9 +75,7 @@ bool Hmd::activate() {
 
     SetOpenvrProps((void*)this, this->device_id);
 
-#if !defined(_WIN32) && !defined(__APPLE__)
-    // The property has no type suffix in the header, so the generated key
-    // enum cannot name it and it is set here instead of the props path.
+#ifndef __APPLE__
     vr_properties->SetBoolProperty(
         this->prop_container, vr::Prop_Hmd_AllowsClientToControlTextureIndex, true
     );
@@ -85,12 +86,13 @@ bool Hmd::activate() {
         vr::Prop_DisplayFrequency_Float,
         static_cast<float>(Settings_Instance()->m_refreshRate)
     );
+#ifndef __APPLE__
+    vr_properties->SetBoolProperty(
+        this->prop_container, vr::Prop_Hmd_SupportsHDR10_Bool, Settings_Instance()->m_enableHdr
+    );
+#endif
 
     vr::VRDriverInput()->CreateBooleanComponent(this->prop_container, "/proximity", &m_proximity);
-
-    float originalIPD
-        = vr::VRSettings()->GetFloat(vr::k_pch_SteamVR_Section, vr::k_pch_SteamVR_IPD_Float);
-    vr::VRSettings()->SetFloat(vr::k_pch_SteamVR_Section, vr::k_pch_SteamVR_IPD_Float, 0.063);
 
     HmdMatrix_SetIdentity(&m_eyeToHeadLeft);
     HmdMatrix_SetIdentity(&m_eyeToHeadRight);
@@ -102,13 +104,9 @@ bool Hmd::activate() {
 #ifdef _WIN32
             m_D3DRender = std::make_shared<CD3DRender>();
 
-            // Use the same adapter as vrcompositor uses. If another adapter is used, vrcompositor
-            // says "failed to open shared texture" and then crashes. It seems vrcompositor selects
-            // always(?) first adapter. vrcompositor may use Intel iGPU when user sets it as primary
-            // adapter. I don't know what happens on laptop which support optimus.
-            // Prop_GraphicsAdapterLuid_Uint64 is only for redirect display and is ignored on direct
-            // mode driver. So we can't specify an adapter for vrcompositor. m_nAdapterIndex is set
-            // 0 on the dashboard.
+            // Initialize D3D11 on the configured DXGI adapter and advertise its LUID to SteamVR
+            // via Prop_GraphicsAdapterLuid_Uint64 so vrcompositor and applications target the same
+            // GPU when opening shared textures.
             if (!m_D3DRender->Initialize(Settings_Instance()->m_nAdapterIndex)) {
                 Error(
                     "Could not create graphics device for adapter %d.  Requires a minimum of two "
@@ -122,6 +120,15 @@ bool Hmd::activate() {
             if (!m_D3DRender->GetAdapterInfo(&nDisplayAdapterIndex, m_adapterName)) {
                 Error("Failed to get primary adapter info!\n");
                 return false;
+            }
+
+            uint64_t adapterLuid = 0;
+            if (m_D3DRender->GetAdapterLuid(nDisplayAdapterIndex, &adapterLuid)) {
+                vr_properties->SetUint64Property(
+                    this->prop_container, vr::Prop_GraphicsAdapterLuid_Uint64, adapterLuid
+                );
+            } else {
+                Warn("Failed to get graphics adapter LUID for adapter %d\n", nDisplayAdapterIndex);
             }
 
             Info("Using %ls as primary graphics adapter.\n", m_adapterName.c_str());
@@ -138,8 +145,11 @@ bool Hmd::activate() {
     }
 
     if (this->device_class == vr::TrackedDeviceClass_HMD) {
-        vr::VREvent_Data_t eventData;
-        eventData.ipd = { 0.063 };
+        vr_properties->SetFloatProperty(
+            this->prop_container, vr::Prop_UserIpdMeters_Float, m_lastIpd
+        );
+        vr::VREvent_Data_t eventData {};
+        eventData.ipd.ipdMeters = m_lastIpd;
         vr::VRServerDriverHost()->VendorSpecificEvent(
             this->object_id, vr::VREvent_IpdChanged, eventData, 0
         );
@@ -192,6 +202,12 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
     pose.vecPosition[1] = motion.pose.position[1];
     pose.vecPosition[2] = motion.pose.position[2];
 
+    // Intentionally leave vecVelocity, vecAngularVelocity, and poseTimeOffset at zero:
+    // ALVR already predicts the HMD pose to motion_to_photon_latency in Rust and records that
+    // exact pose in HEAD_POSE_QUEUE and m_poseHistory. Per openvr_driver.h (Prop_DoNotApplyPrediction_Bool),
+    // SteamVR predicts whenever velocity is non-zero, which would double-predict HMD motion and
+    // diverge submitted mHmdPose from m_poseHistory / client ATW poses.
+
     this->submit_pose(pose);
 
     m_poseHistory->OnPoseUpdated(targetTimestampNs, motion);
@@ -203,22 +219,30 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
 void Hmd::StartStreaming() {
     Debug("Hmd::StartStreaming");
 
-#if !defined(_WIN32) && !defined(__APPLE__)
-    // Set at streaming start rather than activation because vrcompositor
-    // overwrites the display frequency after activation.
-    vr::VRProperties()->SetFloatProperty(
-        this->prop_container,
-        vr::Prop_DisplayFrequency_Float,
-        static_cast<float>(Settings_Instance()->m_refreshRate)
-    );
-    // One frame period. A streamed display has no measured panel latency to
-    // put here. ALVR compensates streaming latency in its own tracking path,
-    // so link latency deliberately is not folded in.
-    vr::VRProperties()->SetFloatProperty(
-        this->prop_container,
-        vr::Prop_SecondsFromVsyncToPhotons_Float,
-        1.0f / static_cast<float>(Settings_Instance()->m_refreshRate)
-    );
+#ifndef __APPLE__
+    if (this->prop_container != vr::k_ulInvalidPropertyContainer) {
+        // Set at streaming start rather than activation because vrcompositor
+        // overwrites the display frequency after activation.
+        const float refreshRate = static_cast<float>(Settings_Instance()->m_refreshRate);
+        vr::VRProperties()->SetFloatProperty(
+            this->prop_container, vr::Prop_DisplayFrequency_Float, refreshRate
+        );
+        // One frame period. A streamed display has no measured panel latency to
+        // put here. ALVR compensates streaming latency in its own tracking path,
+        // so link latency deliberately is not folded in.
+        if (refreshRate > 0.0f) {
+            vr::VRProperties()->SetFloatProperty(
+                this->prop_container,
+                vr::Prop_SecondsFromVsyncToPhotons_Float,
+                1.0f / refreshRate
+            );
+        }
+        vr::VRProperties()->SetBoolProperty(
+            this->prop_container,
+            vr::Prop_Hmd_SupportsHDR10_Bool,
+            Settings_Instance()->m_enableHdr
+        );
+    }
 #endif
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
@@ -283,6 +307,28 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
     auto left_proj = fov_to_tangents(params[0].fov);
     auto right_proj = fov_to_tangents(params[1].fov);
     vr::VRServerDriverHost()->SetDisplayProjectionRaw(object_id, left_proj, right_proj);
+
+    const float dx = params[1].pose.position[0] - params[0].pose.position[0];
+    const float dy = params[1].pose.position[1] - params[0].pose.position[1];
+    const float dz = params[1].pose.position[2] - params[0].pose.position[2];
+    float ipd = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(ipd) || ipd < 0.040f || ipd > 0.090f) {
+        ipd = 0.063f;
+    }
+    if (this->device_class == vr::TrackedDeviceClass_HMD
+        && this->object_id != vr::k_unTrackedDeviceIndexInvalid
+        && this->prop_container != vr::k_ulInvalidPropertyContainer
+        && std::fabs(ipd - m_lastIpd) > 1e-4f) {
+        m_lastIpd = ipd;
+        vr::VRProperties()->SetFloatProperty(
+            this->prop_container, vr::Prop_UserIpdMeters_Float, ipd
+        );
+        vr::VREvent_Data_t eventData {};
+        eventData.ipd.ipdMeters = ipd;
+        vr::VRServerDriverHost()->VendorSpecificEvent(
+            this->object_id, vr::VREvent_IpdChanged, eventData, 0
+        );
+    }
 
 #ifdef _WIN32
     if (m_encoder) {

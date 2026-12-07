@@ -24,6 +24,9 @@ bool FakeViveTracker::activate() {
         this->prop_container, vr::Prop_TrackingSystemName_String, "ALVRTrackerCustom"
     ); //"lighthouse");
     vr_properties->SetStringProperty(
+        this->prop_container, vr::Prop_ActualTrackingSystemName_String, "alvr_server"
+    );
+    vr_properties->SetStringProperty(
         this->prop_container, vr::Prop_ModelNumber_String, "Vive Tracker Pro MV"
     );
     vr_properties->SetStringProperty(
@@ -111,24 +114,34 @@ bool FakeViveTracker::activate() {
     vr_properties->SetStringProperty(this->prop_container, vr::Prop_ResourceRoot_String, "htc");
 
     const char* name;
+    const char* controller_type;
     if (this->device_id == BODY_CHEST_ID) {
         name = "ALVR/tracker/chest";
+        controller_type = "vive_tracker_chest";
     } else if (this->device_id == BODY_HIPS_ID) {
         name = "ALVR/tracker/waist";
+        controller_type = "vive_tracker_waist";
     } else if (this->device_id == BODY_LEFT_FOOT_ID) {
         name = "ALVR/tracker/left_foot";
+        controller_type = "vive_tracker_left_foot";
     } else if (this->device_id == BODY_RIGHT_FOOT_ID) {
         name = "ALVR/tracker/right_foot";
+        controller_type = "vive_tracker_right_foot";
     } else if (this->device_id == BODY_LEFT_KNEE_ID) {
         name = "ALVR/tracker/left_knee";
+        controller_type = "vive_tracker_left_knee";
     } else if (this->device_id == BODY_RIGHT_KNEE_ID) {
         name = "ALVR/tracker/right_knee";
+        controller_type = "vive_tracker_right_knee";
     } else if (this->device_id == BODY_LEFT_ELBOW_ID) {
         name = "ALVR/tracker/left_elbow";
+        controller_type = "vive_tracker_left_elbow";
     } else if (this->device_id == BODY_RIGHT_ELBOW_ID) {
         name = "ALVR/tracker/right_elbow";
+        controller_type = "vive_tracker_right_elbow";
     } else {
         name = "ALVR/tracker/unknown";
+        controller_type = "vive_tracker";
     }
     vr_properties->SetStringProperty(
         this->prop_container, vr::Prop_RegisteredDeviceType_String, name
@@ -146,7 +159,7 @@ bool FakeViveTracker::activate() {
         this->prop_container, vr::Prop_ControllerRoleHint_Int32, vr::TrackedControllerRole_Invalid
     );
     vr_properties->SetStringProperty(
-        this->prop_container, vr::Prop_ControllerType_String, "vive_tracker_waist"
+        this->prop_container, vr::Prop_ControllerType_String, controller_type
     );
     vr_properties->SetInt32Property(
         this->prop_container, vr::Prop_ControllerHandSelectionPriority_Int32, -1

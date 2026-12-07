@@ -42,6 +42,7 @@ private:
 
     bool m_baseComponentsInitialized;
     bool m_streamComponentsInitialized;
+    float m_lastIpd = 0.063f;
 
     vr::HmdMatrix34_t m_eyeToHeadLeft;
     vr::HmdMatrix34_t m_eyeToHeadRight;

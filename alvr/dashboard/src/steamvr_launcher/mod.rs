@@ -19,6 +19,7 @@ use std::{
     ffi::OsStr,
     fs,
     marker::PhantomData,
+    path::PathBuf,
     process::Command,
     thread,
     time::{Duration, Instant},
@@ -79,24 +80,47 @@ pub fn maybe_kill_steamvr() {
     }
 }
 
-fn unblock_alvr_driver() -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        return Ok(());
+fn steamvr_settings_path() -> Option<PathBuf> {
+    // Prefer openvrpaths.vrpath's "config" entry, which works on both Windows (any Steam drive)
+    // and Linux without relying on hardcoded install paths.
+    if let Ok(paths_json) = alvr_server_io::load_openvr_paths_json()
+        && let Some(config_paths) = paths_json.get("config")
+        && let Some(config_dir) = alvr_server_io::from_openvr_paths(config_paths)
+            .into_iter()
+            .next()
+    {
+        let settings_path = config_dir.join("steamvr.vrsettings");
+        return settings_path.exists().then_some(settings_path);
     }
 
-    let path = alvr_server_io::steamvr_settings_file_path()?;
+    if cfg!(windows) {
+        return None;
+    }
+
+    alvr_server_io::steamvr_settings_file_path().ok()
+}
+
+fn unblock_alvr_driver() -> Result<()> {
+    let Some(path) = steamvr_settings_path() else {
+        debug!("steamvr.vrsettings not found; skipping safe-mode unblock.");
+        return Ok(());
+    };
+
     let text = fs::read_to_string(&path).with_context(|| {
         tr_with(
             || format!("Failed to read {path:?}"),
             || format!("读取 {path:?} 失败"),
         )
     })?;
-    let new_text = unblock_alvr_driver_within_vrsettings(text.as_str()).with_context(|| {
+    let Some(new_text) = unblock_alvr_driver_within_vrsettings(text.as_str()).with_context(|| {
         tr(
             "Failed to rewrite .vrsettings.",
             "重写 .vrsettings 失败。",
         )
-    })?;
+    })?
+    else {
+        return Ok(());
+    };
     fs::write(&path, new_text).with_context(|| {
         tr(
             "Failed to write .vrsettings back after changing it.",
@@ -106,9 +130,9 @@ fn unblock_alvr_driver() -> Result<()> {
     Ok(())
 }
 
-// Reads and writes back steamvr.vrsettings in order to
-// ensure the ALVR driver is not blocked (safe mode).
-fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
+// Reads steamvr.vrsettings and returns updated JSON only when the ALVR driver
+// is currently blocked by SteamVR safe mode.
+fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<Option<String>> {
     let mut settings = serde_json::from_str::<serde_json::Value>(text)?;
     let values = settings
         .as_object_mut()
@@ -131,11 +155,11 @@ fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
             )
         })?;
         driver.insert(BLOCKED_KEY.into(), json!(false)); // overwrites if present
+        Ok(Some(serde_json::to_string_pretty(&settings)?))
     } else {
         debug!("ALVR is not blocked in SteamVR.");
+        Ok(None)
     }
-
-    Ok(serde_json::to_string_pretty(&settings)?)
 }
 
 pub struct Launcher {
@@ -279,3 +303,36 @@ impl Launcher {
 pub static LAUNCHER: Mutex<Launcher> = Mutex::new(Launcher {
     _phantom: PhantomData,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unblock_alvr_driver_clears_safe_mode_flag() {
+        let input = r#"{"driver_alvr_server": {"blocked_by_safe_mode": true, "enable": true}}"#;
+        let output = unblock_alvr_driver_within_vrsettings(input)
+            .unwrap()
+            .expect("expected updated settings when blocked");
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["driver_alvr_server"]["blocked_by_safe_mode"], false);
+        assert_eq!(parsed["driver_alvr_server"]["enable"], true);
+    }
+
+    #[test]
+    fn unblock_alvr_driver_noops_when_not_blocked() {
+        let input = r#"{"driver_alvr_server": {"blocked_by_safe_mode": false}}"#;
+        assert!(
+            unblock_alvr_driver_within_vrsettings(input)
+                .unwrap()
+                .is_none()
+        );
+
+        let missing = r#"{"steamvr": {}}"#;
+        assert!(
+            unblock_alvr_driver_within_vrsettings(missing)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

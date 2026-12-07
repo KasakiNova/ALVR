@@ -192,6 +192,12 @@ pub extern "C" fn get_serial_number(device_id: u64, out_str: *mut c_char) -> u64
     len as u64
 }
 
+fn vrlink_driver_missing() -> bool {
+    alvr_server_io::steamvr_root_dir()
+        .map(|root| !root.join("drivers").join("vrlink").is_dir())
+        .unwrap_or(false)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: u64) {
     #[expect(clippy::enum_glob_use)]
@@ -249,10 +255,8 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
     let headset_serial = &serial_number(*HEAD_ID);
 
     if device_id == *HEAD_ID {
-        // Capabilities of the linux direct driver, declared at activation.
-        // The win32 driver never sends vsync events and keeps SteamVR's
-        // hardcoded vsync-offset model, so these stay linux-only.
-        #[cfg(target_os = "linux")]
+        // Capabilities of the direct-mode driver, declared at activation.
+        #[cfg(not(target_os = "macos"))]
         {
             // SteamVR uses the timing of VsyncEvent calls instead of its
             // hardcoded vsync-offset model.
@@ -261,7 +265,10 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
             // the pacing grid honors.
             set_prop(HmdSupportsAppThrottlingBool, "true");
             set_prop(SupportsXrTextureSetsBool, "true");
+            set_prop(ForceSystemLayerUseAppPosesBool, "true");
         }
+        set_prop(DriverDisplaysIPDChangesBool, "true");
+        set_prop(ActualTrackingSystemNameString, "alvr_server");
 
         // Closure for all the common Quest headset properties
         let set_oculus_common_headset_props = || {
@@ -313,7 +320,14 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                 set_prop(RenderModelNameString, "generic_hmd");
                 set_prop(RegisteredDeviceTypeString, "pico");
                 set_prop(DriverVersionString, "");
-                set_icons("{vrlink}/icons/headset_pico4");
+                if vrlink_driver_missing() {
+                    warn!(
+                        "SteamVR 'vrlink' driver directory not found; falling back to Oculus headset icons for Pico 4 emulation"
+                    );
+                    set_icons("{oculus}/icons/quest_headset");
+                } else {
+                    set_icons("{vrlink}/icons/headset_pico4");
+                }
             }
             HeadsetEmulationMode::Vive => {
                 set_prop(TrackingSystemNameString, "Vive Tracker");
@@ -337,9 +351,6 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
         if cfg!(windows) {
             // avoid "not fullscreen" warnings from vrmonitor
             set_prop(IsOnDesktopBool, "false");
-
-            // We let SteamVR handle VSyncs. We just wait in PostPresent().
-            set_prop(DriverDirectModeSendsVsyncEventsBool, "false");
         }
         set_prop(DeviceProvidesBatteryStatusBool, "true");
         set_prop(ContainsProximitySensorBool, "true");
@@ -446,28 +457,43 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                     set_oculus_common_props();
                 }
                 ControllersEmulationMode::Pico4 => {
-                    set_prop(TrackingSystemNameString, "vrlink");
-                    set_prop(ManufacturerNameString, "ByteDance");
-                    if left_hand {
-                        set_prop(ModelNumberString, "PICO 4 (Left Controller)");
-                        set_prop(
-                            RenderModelNameString,
-                            "{vrlink}/rendermodels/pico_4_controller_left",
+                    if vrlink_driver_missing() {
+                        warn!(
+                            "SteamVR 'vrlink' driver directory not found; falling back to Oculus Touch controller resources for Pico 4 emulation"
                         );
-                        set_icons("{vrlink}/icons/left_pico4");
-                    } else if right_hand {
-                        set_prop(ModelNumberString, "PICO 4 (Right Controller)");
+                        set_prop(ManufacturerNameString, "ByteDance");
+                        if left_hand {
+                            set_prop(ModelNumberString, "PICO 4 (Left Controller)");
+                            set_prop(RenderModelNameString, "oculus_quest2_controller_left");
+                        } else if right_hand {
+                            set_prop(ModelNumberString, "PICO 4 (Right Controller)");
+                            set_prop(RenderModelNameString, "oculus_quest2_controller_right");
+                        }
+                        set_oculus_common_props();
+                    } else {
+                        set_prop(TrackingSystemNameString, "vrlink");
+                        set_prop(ManufacturerNameString, "ByteDance");
+                        if left_hand {
+                            set_prop(ModelNumberString, "PICO 4 (Left Controller)");
+                            set_prop(
+                                RenderModelNameString,
+                                "{vrlink}/rendermodels/pico_4_controller_left",
+                            );
+                            set_icons("{vrlink}/icons/left_pico4");
+                        } else if right_hand {
+                            set_prop(ModelNumberString, "PICO 4 (Right Controller)");
+                            set_prop(
+                                RenderModelNameString,
+                                "{vrlink}/rendermodels/pico_4_controller_right",
+                            );
+                            set_icons("{vrlink}/icons/right_pico4");
+                        }
+                        set_prop(ControllerTypeString, "pico_controller");
                         set_prop(
-                            RenderModelNameString,
-                            "{vrlink}/rendermodels/pico_4_controller_right",
+                            InputProfilePathString,
+                            "{vrlink}/input/pico_controller_profile.json",
                         );
-                        set_icons("{vrlink}/icons/right_pico4");
                     }
-                    set_prop(ControllerTypeString, "pico_controller");
-                    set_prop(
-                        InputProfilePathString,
-                        "{vrlink}/input/pico_controller_profile.json",
-                    );
                 }
                 ControllersEmulationMode::PSVR2Sense => {
                     set_prop(TrackingSystemNameString, "playstation_vr2");
@@ -546,7 +572,10 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                         set_prop(RegisteredDeviceTypeString, "htc/vive_controller_Right");
                     }
                     set_prop(ControllerTypeString, "vive_controller");
-                    set_prop(InputProfilePathString, "{oculus}/input/touch_profile.json");
+                    set_prop(
+                        InputProfilePathString,
+                        "{htc}/input/vive_controller_profile.json",
+                    );
                     set_icons("{htc}/icons/controller");
                 }
                 ControllersEmulationMode::ViveTracker => {
@@ -621,6 +650,11 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
             set_prop(AttachedDeviceIdString, device_serial);
 
             if full_skeletal_hand {
+                if vrlink_driver_missing() {
+                    warn!(
+                        "SteamVR 'vrlink' driver directory not found; separate skeletal hand tracking requires SteamVR's built-in vrlink resources"
+                    );
+                }
                 set_prop(TrackingSystemNameString, "vrlink");
                 set_prop(ManufacturerNameString, "VRLink");
 
@@ -673,6 +707,8 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                 // TrackedControllerRole_RightHand
                 set_prop(ControllerRoleHintInt32, "2");
             }
+
+            set_prop(ActualTrackingSystemNameString, "alvr_server");
 
             for prop in &config.extra_openvr_props {
                 set_prop(prop.key, &prop.value);

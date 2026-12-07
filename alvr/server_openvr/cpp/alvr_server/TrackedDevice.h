@@ -40,7 +40,7 @@ private:
     // ITrackedDeviceServerDriver
     vr::EVRInitError Activate(vr::TrackedDeviceIndex_t object_id) final;
     void Deactivate() final {
-        this->device_id = vr::k_unTrackedDeviceIndexInvalid;
+        this->object_id = vr::k_unTrackedDeviceIndexInvalid;
         this->prop_container = vr::k_ulInvalidPropertyContainer;
     }
     void EnterStandby() final { }

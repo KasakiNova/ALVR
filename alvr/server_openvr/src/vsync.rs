@@ -172,6 +172,14 @@ extern "C" fn stop_vsync_announcer() {
 /// compositor free-runs at encode speed and floods the client's decoder.
 #[unsafe(export_name = "PaceAfterPresent")]
 extern "C" fn pace_after_present(throttle_frames: u32) {
+    if !alvr_server_core::settings()
+        .video
+        .enforce_server_frame_pacing
+    {
+        thread::yield_now();
+        return;
+    }
+
     let interval = frame_interval();
 
     let Some(last_tick) = GRID.lock().last_tick else {
@@ -180,7 +188,7 @@ extern "C" fn pace_after_present(throttle_frames: u32) {
         return;
     };
 
-    let until = last_tick + interval * (1 + throttle_frames);
+    let until = last_tick + interval.saturating_mul(1u32.saturating_add(throttle_frames));
     let now = Instant::now();
     if until > now {
         thread::sleep(until - now);

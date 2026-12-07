@@ -13,6 +13,7 @@ public:
     OvrDirectModeComponent(
         std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
     );
+    ~OvrDirectModeComponent();
 
     void SetEncoder(std::shared_ptr<CEncoder> pEncoder);
 
@@ -22,31 +23,35 @@ public:
         uint32_t unPid,
         const SwapTextureSetDesc_t* pSwapTextureSetDesc,
         SwapTextureSet_t* pOutSwapTextureSet
-    );
+    ) override;
 
     /** Used to textures created using CreateSwapTextureSet.  Only one of the set's handles needs to
      * be used to destroy the entire set. */
-    virtual void DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle);
+    virtual void DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) override;
 
     /** Used to purge all texture sets for a given process. */
-    virtual void DestroyAllSwapTextureSets(uint32_t unPid);
+    virtual void DestroyAllSwapTextureSets(uint32_t unPid) override;
 
     /** After Present returns, calls this to get the next index to use for rendering. */
     virtual void GetNextSwapTextureSetIndex(
         vr::SharedTextureHandle_t sharedTextureHandles[2], uint32_t (*pIndices)[2]
-    );
+    ) override;
 
     /** Call once per layer to draw for this frame.  One shared texture handle per eye.  Textures
      * must be created using CreateSwapTextureSet and should be alternated per frame.  Call Present
      * once all layers have been submitted. */
-    virtual void SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]);
+    virtual void SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2]) override;
 
     /** Submits queued layers for display. */
-    virtual void Present(vr::SharedTextureHandle_t syncTexture);
+    virtual void Present(vr::SharedTextureHandle_t syncTexture) override;
 
     /** Called after Present to allow driver to take more time until vsync after they've
      * successfully acquired the sync texture in Present.*/
-    virtual void PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t* pThrottling);
+    virtual void
+    PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t* pThrottling) override;
+
+    /** Called to get additional frame timing stats from driver. */
+    virtual void GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) override;
 
     void CopyTexture(uint32_t layerCount);
 
@@ -58,11 +63,12 @@ private:
     // Resource for each process
     struct ProcessResource {
         ComPtr<ID3D11Texture2D> textures[3];
-        HANDLE sharedHandles[3];
-        uint32_t pid;
+        HANDLE sharedHandles[3] = {};
+        uint32_t pid = 0;
     };
     std::map<HANDLE, std::pair<ProcessResource*, int>> m_handleMap;
     std::map<ProcessResource*, uint32_t> m_swapchainIndices;
+    void CleanupProcessResource(ProcessResource* processResource);
 
     static const int MAX_LAYERS = 10;
     int m_submitLayer;
@@ -71,6 +77,9 @@ private:
     vr::HmdQuaternion_t m_framePoseRotation;
     uint64_t m_targetTimestampNs;
     uint64_t m_prevTargetTimestampNs;
+
+    uint32_t m_lastThrottleFrames = 0;
+    uint32_t m_lastPredictFrames = 0;
 
     std::mutex m_presentMutex;
 };

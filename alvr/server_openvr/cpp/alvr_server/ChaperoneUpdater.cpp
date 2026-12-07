@@ -1,6 +1,7 @@
 #include "ALVR-common/packet_types.h"
 #include "Logger.h"
 #include "bindings.h"
+#include <cstring>
 #include <memory>
 #include <mutex>
 
@@ -9,7 +10,17 @@
 namespace alvr_chaperone {
 #include <openvr.h>
 }
-using namespace alvr_chaperone;
+namespace chaperone_vr = alvr_chaperone::vr;
+
+// Match ::vr::HmdMatrix34_t from openvr_driver.h so GetInvZeroPose() links cleanly on MSVC
+// (which mangles return types) and avoids cross-TU type mismatch.
+namespace vr {
+#pragma pack(push, 8)
+struct HmdMatrix34_t {
+    float m[3][4];
+};
+#pragma pack(pop)
+}
 #endif
 
 std::mutex chaperone_mutex;
@@ -26,11 +37,11 @@ void InitOpenvrClient() {
         return;
     }
 
-    vr::EVRInitError error;
+    chaperone_vr::EVRInitError error;
     // Background needed for VRCompositor()->GetTrackingSpace()
-    vr::VR_Init(&error, vr::VRApplication_Background);
+    chaperone_vr::VR_Init(&error, chaperone_vr::VRApplication_Background);
 
-    if (error != vr::VRInitError_None) {
+    if (error != chaperone_vr::VRInitError_None) {
         Warn("Failed to init OpenVR client! Error: %d", error);
         return;
     }
@@ -49,7 +60,7 @@ void ShutdownOpenvrClient() {
     }
 
     isOpenvrInit = false;
-    vr::VR_Shutdown();
+    chaperone_vr::VR_Shutdown();
 #endif
 }
 
@@ -60,66 +71,80 @@ void _SetChaperoneArea(float areaWidth, float areaHeight) {
 
 #ifndef __APPLE__
     std::unique_lock<std::mutex> lock(chaperone_mutex);
+    if (!isOpenvrInit) {
+        return;
+    }
 
-    const vr::HmdMatrix34_t MATRIX_IDENTITY
+    const chaperone_vr::HmdMatrix34_t MATRIX_IDENTITY
         = { { { 1.0, 0.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0, 0.0 }, { 0.0, 0.0, 1.0, 0.0 } } };
 
     float perimeterPoints[4][2];
 
-    perimeterPoints[0][0] = -1.0f * areaWidth;
-    perimeterPoints[0][1] = -1.0f * areaHeight;
-    perimeterPoints[1][0] = -1.0f * areaWidth;
-    perimeterPoints[1][1] = 1.0f * areaHeight;
-    perimeterPoints[2][0] = 1.0f * areaWidth;
-    perimeterPoints[2][1] = 1.0f * areaHeight;
-    perimeterPoints[3][0] = 1.0f * areaWidth;
-    perimeterPoints[3][1] = -1.0f * areaHeight;
+    perimeterPoints[0][0] = -0.5f * areaWidth;
+    perimeterPoints[0][1] = -0.5f * areaHeight;
+    perimeterPoints[1][0] = -0.5f * areaWidth;
+    perimeterPoints[1][1] = 0.5f * areaHeight;
+    perimeterPoints[2][0] = 0.5f * areaWidth;
+    perimeterPoints[2][1] = 0.5f * areaHeight;
+    perimeterPoints[3][0] = 0.5f * areaWidth;
+    perimeterPoints[3][1] = -0.5f * areaHeight;
 
-    auto setup = vr::VRChaperoneSetup();
+    auto setup = chaperone_vr::VRChaperoneSetup();
 
     if (setup != nullptr) {
-        vr::VRChaperoneSetup()->SetWorkingPerimeter(
-            reinterpret_cast<vr::HmdVector2_t*>(perimeterPoints), 4
-        );
-        vr::VRChaperoneSetup()->SetWorkingStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
-        vr::VRChaperoneSetup()->SetWorkingSetupStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
-        vr::VRChaperoneSetup()->SetWorkingSeatedZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
-        vr::VRChaperoneSetup()->SetWorkingPlayAreaSize(areaWidth, areaHeight);
-        vr::VRChaperoneSetup()->CommitWorkingCopy(vr::EChaperoneConfigFile_Live, false);
-    }
+        setup->RevertWorkingCopy();
 
-    auto settings = vr::VRSettings();
+        // Preserve any existing user calibration (e.g. SteamVR room setup or Space Calibrator)
+        // and only initialize identity zero poses if none are configured yet.
+        chaperone_vr::HmdMatrix34_t existingStandingZeroPose {};
+        if (!setup->GetWorkingStandingZeroPoseToRawTrackingPose(&existingStandingZeroPose)) {
+            setup->SetWorkingStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
+            setup->SetWorkingSetupStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
+        }
 
-    if (settings != nullptr) {
-        // Hide SteamVR Chaperone
-        vr::VRSettings()->SetFloat(
-            vr::k_pch_CollisionBounds_Section, vr::k_pch_CollisionBounds_FadeDistance_Float, 0.0f
+        chaperone_vr::HmdMatrix34_t existingSeatedZeroPose {};
+        if (!setup->GetWorkingSeatedZeroPoseToRawTrackingPose(&existingSeatedZeroPose)) {
+            setup->SetWorkingSeatedZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
+        }
+
+        setup->SetWorkingPerimeter(
+            reinterpret_cast<chaperone_vr::HmdVector2_t*>(perimeterPoints), 4
         );
+        setup->SetWorkingPlayAreaSize(areaWidth, areaHeight);
+        setup->CommitWorkingCopy(chaperone_vr::EChaperoneConfigFile_Live, false);
     }
 
 #endif
 }
 
-#ifdef __linux__
-std::unique_ptr<vr::HmdMatrix34_t> GetInvZeroPose() {
+#ifndef __APPLE__
+std::unique_ptr<::vr::HmdMatrix34_t> GetInvZeroPose() {
     Debug("GetInvZeroPose");
 
     std::unique_lock<std::mutex> lock(chaperone_mutex);
     if (!isOpenvrInit) {
         return nullptr;
     }
-    auto mat = std::make_unique<vr::HmdMatrix34_t>();
-    // revert pulls live into working copy
-    vr::VRChaperoneSetup()->RevertWorkingCopy();
-    auto compositor = vr::VRCompositor();
-    if (compositor == nullptr) {
+    auto setup = chaperone_vr::VRChaperoneSetup();
+    auto compositor = chaperone_vr::VRCompositor();
+    if (setup == nullptr || compositor == nullptr) {
         return nullptr;
     }
-    if (compositor->GetTrackingSpace() == vr::TrackingUniverseStanding) {
-        vr::VRChaperoneSetup()->GetWorkingStandingZeroPoseToRawTrackingPose(mat.get());
+    chaperone_vr::HmdMatrix34_t rawMat {};
+    // revert pulls live into working copy
+    setup->RevertWorkingCopy();
+    bool ok = false;
+    if (compositor->GetTrackingSpace() == chaperone_vr::TrackingUniverseStanding) {
+        ok = setup->GetWorkingStandingZeroPoseToRawTrackingPose(&rawMat);
     } else {
-        vr::VRChaperoneSetup()->GetWorkingSeatedZeroPoseToRawTrackingPose(mat.get());
+        ok = setup->GetWorkingSeatedZeroPoseToRawTrackingPose(&rawMat);
     }
+    if (!ok) {
+        return nullptr;
+    }
+    static_assert(sizeof(::vr::HmdMatrix34_t) == sizeof(chaperone_vr::HmdMatrix34_t));
+    auto mat = std::make_unique<::vr::HmdMatrix34_t>();
+    std::memcpy(mat.get(), &rawMat, sizeof(rawMat));
     return mat;
 }
 #endif
