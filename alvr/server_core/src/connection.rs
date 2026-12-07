@@ -10,11 +10,13 @@ use crate::{
     statistics::StatisticsManager,
     tracking::{self, TrackingManager},
 };
-use alvr_adb::{WiredConnection, WiredConnectionStatus};
+use alvr_adb::{
+    ConnectionState as AdbConnectionState, WiredConnection, WiredConnectionStatus,
+};
 use alvr_common::{
     AlvrFoveatedEncodingParams, AnyhowToCon, BUTTON_INFO, CONTROLLER_PROFILE_INFO, ConResult,
-    ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, RelaxedAtomic,
-    con_bail, dbg_connection, debug, error,
+    ConnectionError, ConnectionState, HAND_LEFT_ID, HAND_RIGHT_ID, LifecycleState,
+    QUEST_CONTROLLER_PROFILE_PATH, RelaxedAtomic, con_bail, dbg_connection, debug, error,
     glam::{UVec2, Vec2},
     info,
     parking_lot::{Condvar, Mutex, RwLock},
@@ -23,10 +25,10 @@ use alvr_common::{
 };
 use alvr_events::{AdbEvent, ButtonEvent, EventType};
 use alvr_packets::{
-    AUDIO, CONTROL, ClientConnectionResult, ClientConnectionsAction, ClientControlPacket,
-    ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS, NegotiatedStreamingConfigExt,
-    RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, VIDEO,
-    VideoPacketHeader,
+    AUDIO, BatteryInfo, CONTROL, ClientConnectionResult, ClientConnectionsAction,
+    ClientControlPacket, ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS,
+    NegotiatedStreamingConfigExt, RealTimeConfig, STATISTICS, ServerControlPacket,
+    StreamConfigPacket, TRACKING, VIDEO, VideoPacketHeader,
 };
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_common::ViewParams;
@@ -1138,8 +1140,9 @@ fn connection_pipeline(
         ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
     );
 
-    let maybe_streaming_caps =
+    let (client_platform_string, maybe_streaming_caps) =
         if let ClientConnectionResult::ConnectionAccepted(info) = connection_result {
+            let platform_string = info.platform_string.clone();
             session_manager_lock.update_client_connections(
                 client_hostname.clone(),
                 ClientConnectionsAction::SetDisplayName(info.platform_string),
@@ -1155,7 +1158,7 @@ fn connection_pipeline(
                 return Ok(());
             }
 
-            info.streaming_capabilities
+            (platform_string, info.streaming_capabilities)
         } else {
             debug!("Found client in standby. Retrying");
             return Ok(());
@@ -2027,8 +2030,12 @@ fn connection_pipeline(
 
     // ---------- CONTROL RECEIVE STREAM ----------
 
+    let client_controller_battery_seen: Arc<Mutex<[Option<Instant>; 2]>> =
+        Arc::new(Mutex::new([None, None]));
+
     let control_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
+        let client_controller_battery_seen = Arc::clone(&client_controller_battery_seen);
 
         let controllers_config = session_manager_lock
             .settings()
@@ -2147,17 +2154,30 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::LocalViewParams(params))
                             .ok();
                     }
-                    ClientControlPacket::Battery(packet) => {
-                        ctx.events_sender
-                            .send(ServerCoreEvent::Battery(packet.clone()))
-                            .ok();
-
-                        if let Some(stats) = &mut *ctx.statistics_manager.write() {
-                            stats.report_battery(
-                                packet.device_id,
-                                packet.gauge_value,
-                                packet.is_plugged,
+                    ClientControlPacket::Battery(mut packet) => {
+                        if !packet.gauge_value.is_finite() {
+                            warn!(
+                                "Ignoring non-finite battery gauge value ({}) for device {:#x}",
+                                packet.gauge_value, packet.device_id
                             );
+                        } else {
+                            packet.gauge_value = packet.gauge_value.clamp(0.0, 1.0);
+                            if packet.device_id == *HAND_LEFT_ID {
+                                client_controller_battery_seen.lock()[0] = Some(Instant::now());
+                            } else if packet.device_id == *HAND_RIGHT_ID {
+                                client_controller_battery_seen.lock()[1] = Some(Instant::now());
+                            }
+                            ctx.events_sender
+                                .send(ServerCoreEvent::Battery(packet.clone()))
+                                .ok();
+
+                            if let Some(stats) = &mut *ctx.statistics_manager.write() {
+                                stats.report_battery(
+                                    packet.device_id,
+                                    packet.gauge_value,
+                                    packet.is_plugged,
+                                );
+                            }
                         }
                     }
                     ClientControlPacket::Buttons(entries) => {
@@ -2341,6 +2361,116 @@ fn connection_pipeline(
         })
     });
 
+    let adb_controller_battery_thread = if client_platform_string
+        .to_ascii_lowercase()
+        .contains("quest")
+        && let Some(adb_path) = FILESYSTEM_LAYOUT.get().and_then(alvr_adb::commands::get_adb_path)
+    {
+        let ctx = Arc::clone(&ctx);
+        let streaming = Arc::clone(&streaming);
+        let client_controller_battery_seen = Arc::clone(&client_controller_battery_seen);
+        Some(thread::spawn(move || {
+            const INITIAL_OPENXR_GRACE: Duration = Duration::from_secs(2);
+            const OPENXR_FRESH_WINDOW: Duration = Duration::from_secs(15);
+            const POLL_INTERVAL: Duration = Duration::from_secs(5);
+            const NO_DEVICE_BACKOFF: Duration = Duration::from_secs(15);
+            const SLEEP_SLICE: Duration = Duration::from_millis(250);
+
+            fn sleep_while_streaming(streaming: &RelaxedAtomic, duration: Duration) {
+                let deadline = Instant::now() + duration;
+                while streaming.value() && Instant::now() < deadline {
+                    thread::sleep(SLEEP_SLICE.min(deadline.saturating_duration_since(Instant::now())));
+                }
+            }
+
+            sleep_while_streaming(&streaming, INITIAL_OPENXR_GRACE);
+
+            let mut logged_active = false;
+            while streaming.value() {
+                let (need_left, need_right) = {
+                    let seen = client_controller_battery_seen.lock();
+                    let is_stale = |t: Option<Instant>| {
+                        t.is_none_or(|instant| instant.elapsed() > OPENXR_FRESH_WINDOW)
+                    };
+                    (is_stale(seen[0]), is_stale(seen[1]))
+                };
+
+                if !need_left && !need_right {
+                    sleep_while_streaming(&streaming, NO_DEVICE_BACKOFF);
+                    continue;
+                }
+
+                let device_serial = alvr_adb::commands::list_devices(&adb_path)
+                    .ok()
+                    .and_then(|devices| {
+                        devices.into_iter().find_map(|d| {
+                            let is_online =
+                                matches!(d.connection_state, Some(AdbConnectionState::Device));
+                            let serial = d.serial?;
+                            (is_online && !serial.starts_with("127.0.0.1")).then_some(serial)
+                        })
+                    });
+
+                let Some(serial) = device_serial else {
+                    sleep_while_streaming(&streaming, NO_DEVICE_BACKOFF);
+                    continue;
+                };
+
+                match alvr_adb::commands::get_quest_controller_batteries(&adb_path, &serial) {
+                    Ok(batteries) => {
+                        let mut reported_any = false;
+                        for (needed, maybe_bat, device_id) in [
+                            (need_left, batteries.left, *HAND_LEFT_ID),
+                            (need_right, batteries.right, *HAND_RIGHT_ID),
+                        ] {
+                            if needed && let Some(bat) = maybe_bat {
+                                reported_any = true;
+                                ctx.events_sender
+                                    .send(ServerCoreEvent::Battery(BatteryInfo {
+                                        device_id,
+                                        gauge_value: bat.gauge_value,
+                                        is_plugged: bat.is_plugged,
+                                    }))
+                                    .ok();
+
+                                if let Some(stats) = &mut *ctx.statistics_manager.write() {
+                                    stats.report_battery(
+                                        device_id,
+                                        bat.gauge_value,
+                                        bat.is_plugged,
+                                    );
+                                }
+                            }
+                        }
+
+                        if reported_any && !logged_active {
+                            let fmt_pct = |b: Option<alvr_adb::ControllerBattery>| {
+                                b.map_or_else(
+                                    || "N/A".to_owned(),
+                                    |v| format!("{}%", (v.gauge_value * 100.0).round() as u32),
+                                )
+                            };
+                            info!(
+                                "Controller battery fallback active via ADB OVRRemoteService \
+                                (device {serial}): left={}, right={}",
+                                fmt_pct(batteries.left),
+                                fmt_pct(batteries.right),
+                            );
+                            logged_active = true;
+                        }
+                        sleep_while_streaming(&streaming, POLL_INTERVAL);
+                    }
+                    Err(e) => {
+                        debug!("ADB Quest controller battery query failed for {serial}: {e}");
+                        sleep_while_streaming(&streaming, NO_DEVICE_BACKOFF);
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let lifecycle_check_thread = thread::spawn({
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let streaming = Arc::clone(&streaming);
@@ -2513,6 +2643,9 @@ fn connection_pipeline(
         thread.join().ok();
     }
     keepalive_thread.join().ok();
+    if let Some(thread) = adb_controller_battery_thread {
+        thread.join().ok();
+    }
     lifecycle_check_thread.join().ok();
 
     ctx.events_sender

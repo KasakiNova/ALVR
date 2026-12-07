@@ -1,4 +1,5 @@
 use crate::{
+    extra_extensions::ControllerBatterySample,
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
 };
@@ -15,9 +16,11 @@ use alvr_common::{
     AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
     anyhow::Result,
-    error,
+    debug, error,
     glam::{UVec2, Vec2},
+    info,
     parking_lot::RwLock,
+    warn,
 };
 use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
@@ -757,9 +760,20 @@ fn stream_input_loop(
     let mut last_palm_poses = [Pose::IDENTITY; 2];
     let mut last_view_params = [ViewParams::DUMMY; 2];
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BatteryLogState {
+        Available,
+        ExtensionUnsupported,
+        NoActiveProfile,
+        NoBattery,
+        Invalid(u64),
+        Error(i32),
+    }
+
     const IPD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
     let mut deadline = Instant::now();
     let mut battery_deadline = Instant::now();
+    let mut last_battery_log_state: [Option<BatteryLogState>; 2] = [None, None];
     let mut ipd_check_deadline = Instant::now();
     let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
     while running.value() {
@@ -884,12 +898,80 @@ fn stream_input_loop(
 
         drop(int_ctx_lock);
 
-        if let Some([left_battery, right_battery]) = controller_batteries {
-            if let Some(battery) = left_battery {
-                core_ctx.send_battery(*HAND_LEFT_ID, battery.gauge_value, battery.is_plugged);
-            }
-            if let Some(battery) = right_battery {
-                core_ctx.send_battery(*HAND_RIGHT_ID, battery.gauge_value, battery.is_plugged);
+        if let Some(samples) = controller_batteries {
+            const HANDS: [(&str, fn() -> u64); 2] =
+                [("left", || *HAND_LEFT_ID), ("right", || *HAND_RIGHT_ID)];
+            for (idx, sample) in samples.into_iter().enumerate() {
+                let (hand_name, device_id_fn) = HANDS[idx];
+                match sample {
+                    Ok(ControllerBatterySample::Available(battery)) => {
+                        if last_battery_log_state[idx] != Some(BatteryLogState::Available) {
+                            info!(
+                                "Controller battery ({hand_name}): {}% ({})",
+                                (battery.gauge_value * 100.0).round() as u32,
+                                if battery.is_plugged {
+                                    "plugged"
+                                } else {
+                                    "unplugged"
+                                }
+                            );
+                            last_battery_log_state[idx] = Some(BatteryLogState::Available);
+                        }
+                        core_ctx.send_battery(
+                            device_id_fn(),
+                            battery.gauge_value,
+                            battery.is_plugged,
+                        );
+                    }
+                    Ok(ControllerBatterySample::ExtensionUnsupported) => {
+                        if idx == 0
+                            && last_battery_log_state[idx]
+                                != Some(BatteryLogState::ExtensionUnsupported)
+                        {
+                            warn!(
+                                "OpenXR runtime does not support XR_EXT_interaction_profile_battery_state_display; \
+                                client cannot report controller battery via OpenXR"
+                            );
+                            last_battery_log_state[idx] =
+                                Some(BatteryLogState::ExtensionUnsupported);
+                        }
+                    }
+                    Ok(ControllerBatterySample::NoActiveInteractionProfile) => {
+                        if last_battery_log_state[idx] != Some(BatteryLogState::NoActiveProfile) {
+                            debug!(
+                                "Controller battery ({hand_name}) unavailable: no active interaction profile"
+                            );
+                            last_battery_log_state[idx] = Some(BatteryLogState::NoActiveProfile);
+                        }
+                    }
+                    Ok(ControllerBatterySample::NoBattery) => {
+                        if last_battery_log_state[idx] != Some(BatteryLogState::NoBattery) {
+                            debug!("Controller battery ({hand_name}) reports NO_BATTERY");
+                            last_battery_log_state[idx] = Some(BatteryLogState::NoBattery);
+                        }
+                    }
+                    Ok(ControllerBatterySample::Invalid {
+                        state_flags,
+                        battery_level,
+                    }) => {
+                        let key = BatteryLogState::Invalid(state_flags.into_raw());
+                        if last_battery_log_state[idx] != Some(key) {
+                            debug!(
+                                "Controller battery ({hand_name}) invalid: flags={state_flags:?}, level={battery_level}"
+                            );
+                            last_battery_log_state[idx] = Some(key);
+                        }
+                    }
+                    Err(err) => {
+                        let key = BatteryLogState::Error(err.into_raw());
+                        if last_battery_log_state[idx] != Some(key) {
+                            warn!(
+                                "Failed to query {hand_name} controller battery via OpenXR: {err:?}"
+                            );
+                            last_battery_log_state[idx] = Some(key);
+                        }
+                    }
+                }
             }
         }
 

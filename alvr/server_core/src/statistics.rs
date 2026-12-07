@@ -1,4 +1,4 @@
-use alvr_common::{HEAD_ID, SlidingWindowAverage};
+use alvr_common::{HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, SlidingWindowAverage};
 use alvr_events::{BitrateDirectives, GraphStatistics, StatisticsSummary};
 use alvr_packets::ClientStatistics;
 use std::{
@@ -43,6 +43,13 @@ impl Default for HistoryFrame {
             total_pipeline_latency: Duration::ZERO,
         }
     }
+}
+
+fn gauge_to_percent(gauge_value: f32) -> u32 {
+    if !gauge_value.is_finite() {
+        return 0;
+    }
+    (gauge_value.clamp(0.0, 1.0) * 100.0).round() as u32
 }
 
 #[derive(Default, Clone)]
@@ -224,8 +231,11 @@ impl StatisticsManager {
     }
 
     pub fn report_battery(&mut self, device_id: u64, gauge_value: f32, is_plugged: bool) {
+        if !gauge_value.is_finite() {
+            return;
+        }
         *self.battery_gauges.entry(device_id).or_default() = BatteryData {
-            gauge_value,
+            gauge_value: gauge_value.clamp(0.0, 1.0),
             is_plugged,
         };
     }
@@ -300,6 +310,8 @@ impl StatisticsManager {
                         .get(&HEAD_ID)
                         .cloned()
                         .unwrap_or_default();
+                    let left_controller_battery = self.battery_gauges.get(&HAND_LEFT_ID);
+                    let right_controller_battery = self.battery_gauges.get(&HAND_RIGHT_ID);
 
                     summary = Some(StatisticsSummary {
                         video_packets_total: self.video_packets_total,
@@ -315,8 +327,16 @@ impl StatisticsManager {
                         decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
                         client_fps: client_fps as _,
                         server_fps: server_fps as _,
-                        battery_hmd: (head_battery.gauge_value * 100.) as u32,
+                        battery_hmd: gauge_to_percent(head_battery.gauge_value),
                         hmd_plugged: head_battery.is_plugged,
+                        battery_left_controller: left_controller_battery
+                            .map(|b| gauge_to_percent(b.gauge_value)),
+                        left_controller_plugged: left_controller_battery
+                            .is_some_and(|b| b.is_plugged),
+                        battery_right_controller: right_controller_battery
+                            .map(|b| gauge_to_percent(b.gauge_value)),
+                        right_controller_plugged: right_controller_battery
+                            .is_some_and(|b| b.is_plugged),
                     });
                 }
 
@@ -402,5 +422,43 @@ impl StatisticsManager {
                 .checked_sub(d)
                 .unwrap_or(self.last_vsync_time);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_percentage_rounding_and_clamping() {
+        assert_eq!(gauge_to_percent(0.0), 0);
+        assert_eq!(gauge_to_percent(0.29), 29);
+        assert_eq!(gauge_to_percent(0.855), 86);
+        assert_eq!(gauge_to_percent(1.0), 100);
+        assert_eq!(gauge_to_percent(1.5), 100);
+        assert_eq!(gauge_to_percent(-0.2), 0);
+        assert_eq!(gauge_to_percent(f32::NAN), 0);
+        assert_eq!(gauge_to_percent(f32::INFINITY), 0);
+    }
+
+    #[test]
+    fn report_battery_sanitizes_and_tracks_controllers() {
+        let mut stats = StatisticsManager::new(16, Duration::from_millis(11), 3.0);
+        assert!(stats.battery_gauges.get(&HAND_LEFT_ID).is_none());
+        assert!(stats.battery_gauges.get(&HAND_RIGHT_ID).is_none());
+
+        stats.report_battery(*HAND_LEFT_ID, f32::NAN, true);
+        assert!(stats.battery_gauges.get(&HAND_LEFT_ID).is_none());
+
+        stats.report_battery(*HAND_LEFT_ID, 0.29, false);
+        stats.report_battery(*HAND_RIGHT_ID, 1.25, true);
+
+        let left = stats.battery_gauges.get(&HAND_LEFT_ID).unwrap();
+        assert_eq!(gauge_to_percent(left.gauge_value), 29);
+        assert!(!left.is_plugged);
+
+        let right = stats.battery_gauges.get(&HAND_RIGHT_ID).unwrap();
+        assert_eq!(gauge_to_percent(right.gauge_value), 100);
+        assert!(right.is_plugged);
     }
 }

@@ -1,6 +1,8 @@
 pub mod commands;
 mod parse;
 
+pub use parse::{ConnectionState, ControllerBattery, QuestControllerBatteries};
+
 use alvr_common::anyhow::Result;
 use alvr_common::{dbg_connection, error, warn};
 use alvr_session::WiredClientAutoLaunchConfig;

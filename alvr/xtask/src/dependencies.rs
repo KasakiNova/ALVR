@@ -415,15 +415,31 @@ pub fn prepare_server_deps(
 }
 
 fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
-    fn get_openxr_loader(name: &str, url: &str, source_dir: &str) {
+    fn get_openxr_loader(
+        name: &str,
+        url: &str,
+        source_dir: &str,
+        expected_sha256: Option<&str>,
+        version_stamp: Option<(&Path, &str)>,
+    ) {
         let destination_dir = afs::deps_dir().join("android_openxr/arm64-v8a");
         let loader_path = destination_dir.join(format!("libopenxr_loader{name}.so"));
-        if loader_path.is_file() {
+        let stamp_matches = version_stamp.is_none_or(|(stamp_path, expected_version)| {
+            fs::read_to_string(stamp_path).is_ok_and(|recorded| recorded.trim() == expected_version)
+        });
+        if loader_path.is_file() && stamp_matches {
             println!(
                 "OpenXR loader already present at {}, skipping download.",
                 loader_path.display()
             );
             return;
+        }
+        if !stamp_matches && loader_path.is_file() {
+            println!(
+                "OpenXR loader version changed, refreshing {}.",
+                loader_path.display()
+            );
+            fs::remove_file(&loader_path).unwrap();
         }
 
         let sh = Shell::new().unwrap();
@@ -432,16 +448,27 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
         sh.create_dir(&temp_dir).unwrap();
         fs::create_dir_all(&destination_dir).unwrap();
 
-        command::download_and_extract_zip(url, &temp_dir).unwrap();
+        if let Some(sha256) = expected_sha256 {
+            command::download_and_extract_zip_verified(url, &temp_dir, sha256).unwrap();
+        } else {
+            command::download_and_extract_zip(url, &temp_dir).unwrap();
+        }
         fs::copy(
             temp_dir.join(source_dir).join("libopenxr_loader.so"),
-            loader_path,
+            &loader_path,
         )
         .unwrap();
+        if let Some((stamp_path, version)) = version_stamp {
+            fs::write(stamp_path, version).unwrap();
+        }
         fs::remove_dir_all(&temp_dir).ok();
     }
 
-    const OPENXR_VERSION: &str = "1.1.36";
+    const OPENXR_VERSION: &str = "1.1.65";
+    const OPENXR_AAR_SHA256: &str =
+        "a298c326085b09181c85235fb04d37510939bd30938ed4322c093c09780e8643";
+    // Kept outside `tmp/android_openxr` so cargo-apk `runtime_libs` contains only `.so` files.
+    let generic_loader_stamp = afs::deps_dir().join("android_openxr_loader_version.txt");
     get_openxr_loader(
         "",
         &format!(
@@ -449,6 +476,8 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
             release-{OPENXR_VERSION}/openxr_loader_for_android-{OPENXR_VERSION}.aar",
         ),
         "prefab/modules/openxr_loader/libs/android.arm64-v8a",
+        Some(OPENXR_AAR_SHA256),
+        Some((&generic_loader_stamp, OPENXR_VERSION)),
     );
 
     if matches!(selection, OpenXRLoadersSelection::OnlyGeneric) {
@@ -459,6 +488,8 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
         "_pico_old",
         "https://sdk.picovr.com/developer-platform/sdk/PICO_OpenXR_SDK_220.zip",
         "libs/android.arm64-v8a",
+        None,
+        None,
     );
 
     if matches!(selection, OpenXRLoadersSelection::OnlyPico) {
@@ -469,12 +500,16 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
         "_quest1",
         "https://securecdn.oculus.com/binaries/download/?id=7577210995650755", // Version 64
         "OpenXR/Libs/Android/arm64-v8a/Release",
+        None,
+        None,
     );
 
     get_openxr_loader(
         "_yvr",
         "https://developer.yvrdream.com/yvrdoc/sdk/openxr/yvr_openxr_mobile_sdk_2.0.0.zip",
         "yvr_openxr_mobile_sdk_2.0.0/OpenXR/Libs/Android/arm64-v8a",
+        None,
+        None,
     );
 }
 

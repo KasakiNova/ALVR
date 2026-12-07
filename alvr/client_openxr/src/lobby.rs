@@ -26,13 +26,20 @@ impl Lobby {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         platform: Platform,
+        negotiated_api_version: xr::Version,
         view_resolution: UVec2,
         initial_hud_message: &str,
     ) -> Self {
-        let reference_space_type = if xr_session.instance().exts().ext_local_floor.is_some() {
-            xr::ReferenceSpaceType::LOCAL_FLOOR_EXT
+        let local_floor_available = (negotiated_api_version >= xr::Version::new(1, 1, 0)
+            || xr_session.instance().exts().ext_local_floor.is_some())
+            && xr_session
+                .enumerate_reference_spaces()
+                .is_ok_and(|spaces| spaces.contains(&xr::ReferenceSpaceType::LOCAL_FLOOR));
+
+        let reference_space_type = if local_floor_available {
+            xr::ReferenceSpaceType::LOCAL_FLOOR
         } else {
-            // The Quest 1 doesn't support LOCAL_FLOOR_EXT, recentering is required for AppLab, but
+            // The Quest 1 doesn't support LOCAL_FLOOR, recentering is required for AppLab, but
             // the Quest 1 is excluded from AppLab anyway.
             xr::ReferenceSpaceType::STAGE
         };

@@ -280,6 +280,34 @@ pub fn get_adb_path(layout: &afs::Layout) -> Option<String> {
 
 ////////
 // Utility
+pub fn get_quest_controller_batteries(
+    adb_path: &str,
+    device_serial: &str,
+) -> Result<parse::QuestControllerBatteries> {
+    let output = get_command(
+        adb_path,
+        &[
+            "-s",
+            device_serial,
+            "shell",
+            "dumpsys",
+            "OVRRemoteService",
+        ],
+    )
+    .output()
+    .context("Failed to query OVRRemoteService via ADB")?;
+
+    if !output.status.success() {
+        return Err(anyhow!(
+            "dumpsys OVRRemoteService exited with status {}",
+            output.status
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse::parse_ovr_remote_service_batteries(&text))
+}
+
 pub fn get_uptime(adb_path: &str, device_serial: &str) -> Result<Duration> {
     let output = get_command(
         adb_path,

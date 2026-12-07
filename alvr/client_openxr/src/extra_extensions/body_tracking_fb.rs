@@ -1,31 +1,8 @@
-#![allow(dead_code)]
-
-use crate::extra_extensions::get_instance_proc;
 use openxr::{
     self as xr, raw,
     sys::{self, Handle},
 };
-use std::{ptr, sync::LazyLock};
-
-pub const META_BODY_TRACKING_FIDELITY_EXTENSION_NAME: &str = "XR_META_body_tracking_fidelity";
-pub static SYSTEM_PROPERTIES_BODY_TRACKING_FIDELITY_META: LazyLock<xr::StructureType> =
-    LazyLock::new(|| xr::StructureType::from_raw(1000284001));
-
-#[repr(C)]
-struct SystemPropertiesBodyTrackingFidelityMETA {
-    ty: xr::StructureType,
-    next: *mut std::ffi::c_void,
-    supports_body_tracking_fidelity: sys::Bool32,
-}
-
-#[repr(C)]
-enum BodyTrackingFidelityMode {
-    Low = 1,
-    High = 2,
-}
-
-type RequestBodyTrackingFidelityMETA =
-    unsafe extern "system" fn(sys::BodyTrackerFB, BodyTrackingFidelityMode) -> sys::Result;
+use std::ptr;
 
 pub struct BodyTrackerFB {
     handle: sys::BodyTrackerFB,
@@ -39,11 +16,11 @@ impl BodyTrackerFB {
         body_joint_set: xr::BodyJointSetFB,
         prefer_high_fidelity: bool,
     ) -> xr::Result<Self> {
-        let ext_fns = session
-            .instance()
-            .exts()
+        let exts = session.instance().exts();
+        let ext_fns = exts
             .fb_body_tracking
             .ok_or(sys::Result::ERROR_EXTENSION_NOT_PRESENT)?;
+        let fidelity_ext_fns = exts.meta_body_tracking_fidelity;
 
         let mut handle = sys::BodyTrackerFB::NULL;
         let info = sys::BodyTrackerCreateInfoFB {
@@ -51,19 +28,25 @@ impl BodyTrackerFB {
             next: ptr::null(),
             body_joint_set,
         };
-        let body_tracking_fidelity_props = super::get_props(
-            session,
-            system,
-            SystemPropertiesBodyTrackingFidelityMETA {
-                ty: *SYSTEM_PROPERTIES_BODY_TRACKING_FIDELITY_META,
-                next: ptr::null_mut(),
-                supports_body_tracking_fidelity: sys::FALSE,
-            },
-        )?;
-        let preferred_fidelity_mode: BodyTrackingFidelityMode = if prefer_high_fidelity {
-            BodyTrackingFidelityMode::High
+        let supports_body_tracking_fidelity = if fidelity_ext_fns.is_some() {
+            super::get_props(
+                session,
+                system,
+                sys::SystemPropertiesBodyTrackingFidelityMETA {
+                    ty: sys::SystemPropertiesBodyTrackingFidelityMETA::TYPE,
+                    next: ptr::null_mut(),
+                    supports_body_tracking_fidelity: sys::FALSE,
+                },
+            )?
+            .supports_body_tracking_fidelity
+                == sys::TRUE
         } else {
-            BodyTrackingFidelityMode::Low
+            false
+        };
+        let preferred_fidelity_mode = if prefer_high_fidelity {
+            sys::BodyTrackingFidelityMETA::HIGH
+        } else {
+            sys::BodyTrackingFidelityMETA::LOW
         };
         unsafe {
             super::xr_res((ext_fns.create_body_tracker)(
@@ -72,10 +55,8 @@ impl BodyTrackerFB {
                 &mut handle,
             ))?;
 
-            if body_tracking_fidelity_props.supports_body_tracking_fidelity == sys::TRUE {
-                let request_body_tracking_fidelity: RequestBodyTrackingFidelityMETA =
-                    get_instance_proc(session, "xrRequestBodyTrackingFidelityMETA")?;
-                super::xr_res(request_body_tracking_fidelity(
+            if supports_body_tracking_fidelity && let Some(fidelity_ext_fns) = fidelity_ext_fns {
+                super::xr_res((fidelity_ext_fns.request_body_tracking_fidelity)(
                     handle,
                     preferred_fidelity_mode,
                 ))

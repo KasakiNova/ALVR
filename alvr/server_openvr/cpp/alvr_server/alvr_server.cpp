@@ -85,7 +85,13 @@ public:
     bool devices_initialized = false;
     bool shutdown_called = false;
 
+    struct PendingBattery {
+        float gauge_value;
+        bool is_plugged;
+    };
+
     std::map<uint64_t, TrackedDevice*> tracked_devices;
+    std::map<uint64_t, PendingBattery> pending_batteries;
 
     virtual vr::EVRInitError Init(vr::IVRDriverContext* pContext) override {
         InitializeRuntime(); // sets up rust logging/runtime, keep first
@@ -108,6 +114,8 @@ public:
     virtual void Cleanup() override {
         Debug("DriverProvider::Cleanup");
 
+        this->pending_batteries.clear();
+        this->tracked_devices.clear();
         this->left_hand_tracker.reset();
         this->right_hand_tracker.reset();
         this->left_controller.reset();
@@ -224,6 +232,8 @@ void* CppOpenvrEntryPoint(const char* interface_name, int* return_code) {
         return nullptr;
     }
 }
+
+static bool apply_device_battery(TrackedDevice* device, float gauge_value, bool is_plugged);
 
 bool InitializeStreaming(Settings settings) {
     g_settings = settings;
@@ -361,10 +371,24 @@ bool InitializeStreaming(Settings settings) {
         g_driver_provider.hmd->StartStreaming();
     }
 
+    for (auto it = g_driver_provider.pending_batteries.begin();
+         it != g_driver_provider.pending_batteries.end();) {
+        auto device_it = g_driver_provider.tracked_devices.find(it->first);
+        if (device_it != g_driver_provider.tracked_devices.end()
+            && apply_device_battery(
+                device_it->second, it->second.gauge_value, it->second.is_plugged
+            )) {
+            it = g_driver_provider.pending_batteries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     return true;
 }
 
 void DeinitializeStreaming() {
+    g_driver_provider.pending_batteries.clear();
 #ifdef __linux__
     if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
         g_driver_provider.hmd->m_directModeComponent->RequestEncoderShutdown();
@@ -501,29 +525,47 @@ void SetLocalViewParams(const FfiViewParams params[2]) {
     }
 }
 
-void SetBattery(unsigned long long deviceID, float gauge_value, bool is_plugged) {
-    auto device_it = g_driver_provider.tracked_devices.find(deviceID);
+static bool apply_device_battery(TrackedDevice* device, float gauge_value, bool is_plugged) {
+    if (!device || device->prop_container == vr::k_ulInvalidPropertyContainer) {
+        return false;
+    }
 
-    if (device_it != g_driver_provider.tracked_devices.end()) {
-        auto* device = device_it->second;
-        auto props = vr::VRProperties();
+    auto props = vr::VRProperties();
 
-        vr::ETrackedPropertyError err = vr::TrackedProp_Success;
-        const bool had_battery_status = props->GetBoolProperty(
-            device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err
-        );
-        if (err != vr::TrackedProp_Success || !had_battery_status) {
-            props->SetBoolProperty(
-                device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, true
-            );
-        }
+    // Write level and charging state before enabling Prop_DeviceProvidesBatteryStatus_Bool so
+    // SteamVR UI listeners reacting to the property-changed event read populated values.
+    props->SetFloatProperty(
+        device->prop_container, vr::Prop_DeviceBatteryPercentage_Float, gauge_value
+    );
+    props->SetBoolProperty(
+        device->prop_container, vr::Prop_DeviceIsCharging_Bool, is_plugged
+    );
 
-        props->SetFloatProperty(
-            device->prop_container, vr::Prop_DeviceBatteryPercentage_Float, gauge_value
-        );
+    vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+    const bool had_battery_status = props->GetBoolProperty(
+        device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, &err
+    );
+    if (err != vr::TrackedProp_Success || !had_battery_status) {
         props->SetBoolProperty(
-            device->prop_container, vr::Prop_DeviceIsCharging_Bool, is_plugged
+            device->prop_container, vr::Prop_DeviceProvidesBatteryStatus_Bool, true
         );
+    }
+
+    return true;
+}
+
+void SetBattery(unsigned long long deviceID, float gauge_value, bool is_plugged) {
+    if (!std::isfinite(gauge_value)) {
+        return;
+    }
+    gauge_value = std::clamp(gauge_value, 0.0f, 1.0f);
+
+    auto device_it = g_driver_provider.tracked_devices.find(deviceID);
+    if (device_it == g_driver_provider.tracked_devices.end()
+        || !apply_device_battery(device_it->second, gauge_value, is_plugged)) {
+        g_driver_provider.pending_batteries[deviceID] = { gauge_value, is_plugged };
+    } else {
+        g_driver_provider.pending_batteries.erase(deviceID);
     }
 }
 

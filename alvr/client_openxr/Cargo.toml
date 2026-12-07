@@ -23,7 +23,7 @@ alvr_session.workspace = true
 alvr_system_info.workspace = true
 
 jni = "0.22"
-openxr = "0.21"
+openxr = "0.23"
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Pinning android-activity to 0.6.0. v0.6.1 changed ndk-context initialization from Activity to

@@ -1,26 +1,6 @@
 use super::xr_res;
 use openxr::{self as xr, sys};
-use std::{ffi::c_void, ptr};
-
-pub const EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME: &str =
-    "XR_EXT_interaction_profile_battery_state_display";
-
-// OpenXR extension #837 (XR_EXT_interaction_profile_battery_state_display), offset 0:
-// 1000000000 + (837 - 1) * 1000 + 0 = 1000836000
-const TYPE_BATTERY_STATE_DISPLAY_EXT_RAW: i32 = 1_000_836_000;
-
-const BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT: u64 = 0x0000_0001;
-const BATTERY_STATE_DISPLAY_STATE_CHARGING_BIT_EXT: u64 = 0x0000_0002;
-const BATTERY_STATE_DISPLAY_STATE_PLUGGED_IN_BIT_EXT: u64 = 0x0000_0004;
-const BATTERY_STATE_DISPLAY_STATE_NO_BATTERY_BIT_EXT: u64 = 0x0000_0008;
-
-#[repr(C)]
-struct BatteryStateDisplayEXT {
-    ty: sys::StructureType,
-    next: *mut c_void,
-    state_flags: u64,
-    battery_level: f32,
-}
+use std::ptr;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ControllerBatteryState {
@@ -28,19 +8,40 @@ pub struct ControllerBatteryState {
     pub is_plugged: bool,
 }
 
-fn decode_battery_state(state_flags: u64, battery_level: f32) -> Option<ControllerBatteryState> {
-    let valid = (state_flags & BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT) != 0;
-    let no_battery = (state_flags & BATTERY_STATE_DISPLAY_STATE_NO_BATTERY_BIT_EXT) != 0;
-    if !valid || no_battery || !battery_level.is_finite() {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ControllerBatterySample {
+    Available(ControllerBatteryState),
+    ExtensionUnsupported,
+    NoActiveInteractionProfile,
+    NoBattery,
+    Invalid {
+        state_flags: sys::BatteryStateDisplayStateFlagsEXT,
+        battery_level: f32,
+    },
+}
+
+fn decode_battery_state(
+    state_flags: sys::BatteryStateDisplayStateFlagsEXT,
+    battery_level: f32,
+) -> ControllerBatterySample {
+    if state_flags.contains(sys::BatteryStateDisplayStateFlagsEXT::NO_BATTERY) {
+        return ControllerBatterySample::NoBattery;
     }
 
-    let is_plugged = (state_flags
-        & (BATTERY_STATE_DISPLAY_STATE_CHARGING_BIT_EXT
-            | BATTERY_STATE_DISPLAY_STATE_PLUGGED_IN_BIT_EXT))
-        != 0;
+    let valid = state_flags.contains(sys::BatteryStateDisplayStateFlagsEXT::VALID);
+    if !valid || !battery_level.is_finite() {
+        return ControllerBatterySample::Invalid {
+            state_flags,
+            battery_level,
+        };
+    }
 
-    Some(ControllerBatteryState {
+    let is_plugged = state_flags.intersects(
+        sys::BatteryStateDisplayStateFlagsEXT::CHARGING
+            | sys::BatteryStateDisplayStateFlagsEXT::PLUGGED_IN,
+    );
+
+    ControllerBatterySample::Available(ControllerBatteryState {
         gauge_value: battery_level.clamp(0.0, 1.0),
         is_plugged,
     })
@@ -49,11 +50,20 @@ fn decode_battery_state(state_flags: u64, battery_level: f32) -> Option<Controll
 pub fn get_interaction_profile_battery_state<G>(
     session: &xr::Session<G>,
     top_level_user_path: xr::Path,
-) -> xr::Result<Option<ControllerBatteryState>> {
-    let mut battery_state = BatteryStateDisplayEXT {
-        ty: sys::StructureType::from_raw(TYPE_BATTERY_STATE_DISPLAY_EXT_RAW),
+) -> xr::Result<ControllerBatterySample> {
+    if session
+        .instance()
+        .exts()
+        .ext_interaction_profile_battery_state_display
+        .is_none()
+    {
+        return Ok(ControllerBatterySample::ExtensionUnsupported);
+    }
+
+    let mut battery_state = sys::BatteryStateDisplayEXT {
+        ty: sys::BatteryStateDisplayEXT::TYPE,
         next: ptr::null_mut(),
-        state_flags: 0,
+        state_flags: sys::BatteryStateDisplayStateFlagsEXT::EMPTY,
         battery_level: 0.0,
     };
     let mut profile_state = sys::InteractionProfileState {
@@ -72,7 +82,7 @@ pub fn get_interaction_profile_battery_state<G>(
     xr_res(result)?;
 
     if profile_state.interaction_profile == sys::Path::NULL {
-        return Ok(None);
+        return Ok(ControllerBatterySample::NoActiveInteractionProfile);
     }
 
     Ok(decode_battery_state(
@@ -88,38 +98,63 @@ mod tests {
     #[test]
     fn battery_state_display_constants_and_decoding() {
         assert_eq!(
-            sys::StructureType::from_raw(TYPE_BATTERY_STATE_DISPLAY_EXT_RAW).into_raw(),
-            1_000_836_000
+            sys::BatteryStateDisplayEXT::TYPE,
+            sys::StructureType::BATTERY_STATE_DISPLAY_EXT
         );
-        assert_eq!(decode_battery_state(0, 0.5), None);
+        assert_eq!(sys::BatteryStateDisplayEXT::TYPE.into_raw(), 1_000_836_000);
+        assert_eq!(
+            decode_battery_state(sys::BatteryStateDisplayStateFlagsEXT::EMPTY, 0.5),
+            ControllerBatterySample::Invalid {
+                state_flags: sys::BatteryStateDisplayStateFlagsEXT::EMPTY,
+                battery_level: 0.5,
+            }
+        );
         assert_eq!(
             decode_battery_state(
-                BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT
-                    | BATTERY_STATE_DISPLAY_STATE_NO_BATTERY_BIT_EXT,
+                sys::BatteryStateDisplayStateFlagsEXT::VALID
+                    | sys::BatteryStateDisplayStateFlagsEXT::NO_BATTERY,
                 0.5,
             ),
-            None
+            ControllerBatterySample::NoBattery
         );
+        assert!(matches!(
+            decode_battery_state(sys::BatteryStateDisplayStateFlagsEXT::VALID, f32::NAN),
+            ControllerBatterySample::Invalid { .. }
+        ));
         assert_eq!(
-            decode_battery_state(BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT, f32::NAN),
-            None
-        );
-        assert_eq!(
-            decode_battery_state(BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT, 0.75),
-            Some(ControllerBatteryState {
+            decode_battery_state(sys::BatteryStateDisplayStateFlagsEXT::VALID, 0.75),
+            ControllerBatterySample::Available(ControllerBatteryState {
                 gauge_value: 0.75,
                 is_plugged: false,
             })
         );
         assert_eq!(
             decode_battery_state(
-                BATTERY_STATE_DISPLAY_STATE_VALID_BIT_EXT
-                    | BATTERY_STATE_DISPLAY_STATE_CHARGING_BIT_EXT,
+                sys::BatteryStateDisplayStateFlagsEXT::VALID
+                    | sys::BatteryStateDisplayStateFlagsEXT::CHARGING,
                 1.2,
             ),
-            Some(ControllerBatteryState {
+            ControllerBatterySample::Available(ControllerBatteryState {
                 gauge_value: 1.0,
                 is_plugged: true,
+            })
+        );
+        assert_eq!(
+            decode_battery_state(
+                sys::BatteryStateDisplayStateFlagsEXT::VALID
+                    | sys::BatteryStateDisplayStateFlagsEXT::PLUGGED_IN,
+                0.4,
+            ),
+            ControllerBatterySample::Available(ControllerBatteryState {
+                gauge_value: 0.4,
+                is_plugged: true,
+            })
+        );
+        assert_eq!(
+            decode_battery_state(sys::BatteryStateDisplayStateFlagsEXT::VALID, -0.25),
+            ControllerBatterySample::Available(ControllerBatteryState {
+                gauge_value: 0.0,
+                is_plugged: false,
             })
         );
     }

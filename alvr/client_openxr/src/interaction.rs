@@ -1,8 +1,7 @@
 use crate::{
     Platform,
     extra_extensions::{
-        self, BodyTrackerBD, BodyTrackerFB, ControllerBatteryState,
-        EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME, EyeTrackerSocial,
+        self, BodyTrackerBD, BodyTrackerFB, ControllerBatterySample, EyeTrackerSocial,
         FaceTracker2FB, FaceTrackerBD, FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
         get_interaction_profile_battery_state,
     },
@@ -460,9 +459,20 @@ impl InteractionContext {
 
         xr_session.attach_action_sets(&[&action_set]).unwrap();
 
-        let battery_state_display_enabled = extra_extensions
-            .iter()
-            .any(|ext| ext == EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME);
+        let battery_state_display_enabled = xr_instance
+            .exts()
+            .ext_interaction_profile_battery_state_display
+            .is_some();
+        if battery_state_display_enabled {
+            info!(
+                "Controller battery reporting enabled via XR_EXT_interaction_profile_battery_state_display"
+            );
+        } else {
+            warn!(
+                "OpenXR runtime does not advertise XR_EXT_interaction_profile_battery_state_display; \
+                controller battery reporting unavailable"
+            );
+        }
         let hand_paths = [
             xr_instance.string_to_path("/user/hand/left").unwrap(),
             xr_instance.string_to_path("/user/hand/right").unwrap(),
@@ -516,16 +526,16 @@ impl InteractionContext {
         }
     }
 
-    pub fn get_controller_batteries(&self) -> [Option<ControllerBatteryState>; 2] {
+    pub fn get_controller_batteries(&self) -> [xr::Result<ControllerBatterySample>; 2] {
         if !self.battery_state_display_enabled {
-            return [None, None];
+            return [
+                Ok(ControllerBatterySample::ExtensionUnsupported),
+                Ok(ControllerBatterySample::ExtensionUnsupported),
+            ];
         }
 
-        self.hand_paths.map(|path| {
-            get_interaction_profile_battery_state(&self.xr_session, path)
-                .ok()
-                .flatten()
-        })
+        self.hand_paths
+            .map(|path| get_interaction_profile_battery_state(&self.xr_session, path))
     }
 
     pub fn select_sources(&mut self, config: &InteractionSourcesConfig) {

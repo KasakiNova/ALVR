@@ -517,6 +517,30 @@ impl StatisticsTab {
                     tr("unplugged", "未充电")
                 }
             ));
+
+            let format_controller_battery = |battery: Option<u32>, plugged: bool| match battery {
+                Some(level) => format!(
+                    "{level}% ({})",
+                    if plugged {
+                        tr("plugged", "充电中")
+                    } else {
+                        tr("unplugged", "未充电")
+                    }
+                ),
+                None => tr("N/A", "未知").to_owned(),
+            };
+
+            ui[0].label(tr("Left controller battery:", "左手柄电量："));
+            ui[1].label(format_controller_battery(
+                statistics.battery_left_controller,
+                statistics.left_controller_plugged,
+            ));
+
+            ui[0].label(tr("Right controller battery:", "右手柄电量："));
+            ui[1].label(format_controller_battery(
+                statistics.battery_right_controller,
+                statistics.right_controller_plugged,
+            ));
         });
     }
 }

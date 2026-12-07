@@ -18,6 +18,14 @@ pub struct StatisticsSummary {
     pub server_fps: u32,
     pub battery_hmd: u32,
     pub hmd_plugged: bool,
+    #[serde(default)]
+    pub battery_left_controller: Option<u32>,
+    #[serde(default)]
+    pub left_controller_plugged: bool,
+    #[serde(default)]
+    pub battery_right_controller: Option<u32>,
+    #[serde(default)]
+    pub right_controller_plugged: bool,
 }
 
 // Bitrate statistics minus the empirical output value

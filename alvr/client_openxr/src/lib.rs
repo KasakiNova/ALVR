@@ -25,11 +25,7 @@ use alvr_common::{
 use alvr_graphics::GraphicsContext;
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, PerformanceLevel};
 use alvr_system_info::Platform;
-use extra_extensions::{
-    BD_MOTION_TRACKING_EXTENSION_NAME,
-    EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME,
-    META_BODY_TRACKING_FIDELITY_EXTENSION_NAME, PICO_CONFIGURATION_EXTENSION_NAME,
-};
+use extra_extensions::{BD_MOTION_TRACKING_EXTENSION_NAME, PICO_CONFIGURATION_EXTENSION_NAME};
 use interaction::{InteractionContext, InteractionSourcesConfig};
 use lobby::Lobby;
 use openxr as xr;
@@ -233,12 +229,50 @@ fn platform_slice_capabilities(platform: Platform) -> Option<SliceClientCapabili
     })
 }
 
+const LEGACY_OPENXR_VERSION: xr::Version = xr::Version::new(1, 0, 34);
+const PREVIOUS_OPENXR_VERSION: xr::Version = xr::Version::new(1, 1, 36);
+const CURRENT_OPENXR_VERSION: xr::Version = xr::Version::new(1, 1, 65);
+
+fn openxr_api_version_candidates(requested: xr::Version) -> &'static [xr::Version] {
+    if requested == CURRENT_OPENXR_VERSION {
+        &[
+            CURRENT_OPENXR_VERSION,
+            PREVIOUS_OPENXR_VERSION,
+            LEGACY_OPENXR_VERSION,
+        ]
+    } else {
+        &[LEGACY_OPENXR_VERSION]
+    }
+}
+
+fn negotiate_openxr_instance<T, F>(
+    requested: xr::Version,
+    mut try_create: F,
+) -> xr::Result<(T, xr::Version)>
+where
+    F: FnMut(xr::Version) -> xr::Result<T>,
+{
+    let candidates = openxr_api_version_candidates(requested);
+    for (idx, &api_version) in candidates.iter().enumerate() {
+        match try_create(api_version) {
+            Ok(instance) => return Ok((instance, api_version)),
+            Err(xr::sys::Result::ERROR_API_VERSION_UNSUPPORTED)
+                if let Some(&fallback_version) = candidates.get(idx + 1) =>
+            {
+                alvr_common::warn!(
+                    "OpenXR runtime rejected API version {api_version} \
+                    (ERROR_API_VERSION_UNSUPPORTED), falling back to {fallback_version}"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("openxr_api_version_candidates is always non-empty")
+}
+
 pub fn entry_point() {
     alvr_client_core::init_logging();
     alvr_system_info::init_system_language();
-
-    const LEGACY_OPENXR_VERSION: xr::Version = xr::Version::new(1, 0, 34);
-    const CURRENT_OPENXR_VERSION: xr::Version = xr::Version::new(1, 1, 36);
 
     // Using a provisional platform, before we can get the runtime info
     let (loader_suffix, openxr_version) = match alvr_system_info::platform(None, None) {
@@ -252,12 +286,22 @@ pub fn entry_point() {
         p if p.is_yvr() => ("_yvr", LEGACY_OPENXR_VERSION),
         _ => ("", CURRENT_OPENXR_VERSION),
     };
-    let xr_entry = unsafe {
-        xr::Entry::load_from(Path::new(&format!("libopenxr_loader{loader_suffix}.so"))).unwrap()
-    };
 
     #[cfg(target_os = "android")]
-    xr_entry.initialize_android_loader().unwrap();
+    let platform_info = {
+        let context = ndk_context::android_context();
+        unsafe { xr::AndroidPlatformInfo::new(context.vm(), context.context()) }
+    };
+    #[cfg(not(target_os = "android"))]
+    let platform_info = ();
+
+    let xr_entry = unsafe {
+        xr::Entry::load_from(
+            Path::new(&format!("libopenxr_loader{loader_suffix}.so")),
+            &platform_info,
+        )
+        .unwrap()
+    };
 
     let available_exts = xr_entry.enumerate_extensions().unwrap();
     info!(
@@ -278,6 +322,7 @@ pub fn entry_point() {
     selected_exts.bd_facial_simulation = true;
     selected_exts.ext_eye_gaze_interaction = true;
     selected_exts.ext_hand_tracking = true;
+    selected_exts.ext_interaction_profile_battery_state_display = true;
     selected_exts.ext_local_floor = true;
     selected_exts.ext_performance_settings = true;
     selected_exts.ext_user_presence = true;
@@ -301,12 +346,11 @@ pub fn entry_point() {
     }
     selected_exts.khr_convert_timespec_time = true;
     selected_exts.khr_opengl_es_enable = true;
+    selected_exts.meta_body_tracking_fidelity = true;
     selected_exts.meta_body_tracking_full_body = true;
     selected_exts.meta_simultaneous_hands_and_controllers = true;
     selected_exts.meta_detached_controllers = true;
     selected_exts.other = [
-        EXT_INTERACTION_PROFILE_BATTERY_STATE_DISPLAY_EXTENSION_NAME,
-        META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
         BD_MOTION_TRACKING_EXTENSION_NAME,
         PICO_CONFIGURATION_EXTENSION_NAME,
     ]
@@ -332,19 +376,23 @@ pub fn entry_point() {
         .collect::<Vec<_>>();
     info!("OpenXR extra extensions enabled: {other_exts:?}");
 
-    let xr_instance = xr_entry
-        .create_instance(
-            &xr::ApplicationInfo {
-                application_name: "ALVR Client",
-                application_version: 0,
-                engine_name: "ALVR",
-                engine_version: 0,
-                api_version: openxr_version,
-            },
-            &selected_exts,
-            &[],
-        )
+    let (xr_instance, negotiated_api_version) =
+        negotiate_openxr_instance(openxr_version, |api_version| {
+            xr_entry.create_instance(
+                &xr::ApplicationInfo {
+                    application_name: "ALVR Client",
+                    application_version: 0,
+                    engine_name: "ALVR",
+                    engine_version: 0,
+                    api_version,
+                },
+                &selected_exts,
+                &[],
+                &platform_info,
+            )
+        })
         .unwrap();
+    info!("OpenXR instance created with API version {negotiated_api_version}");
 
     let platform = alvr_system_info::platform(
         xr_instance
@@ -463,6 +511,7 @@ pub fn entry_point() {
             Rc::clone(&graphics_context),
             Arc::clone(&interaction_context),
             platform,
+            negotiated_api_version,
             UVec2::min(default_view_resolution * 2, max_view_resolution),
             &last_lobby_message,
         );
@@ -795,4 +844,76 @@ fn android_main(app: android_activity::AndroidApp) {
 
     // Note: the quit event is sent from OpenXR too, this will return rather quicly.
     rendering_thread.join().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_version_negotiation_fallback_order() {
+        let mut attempted = vec![];
+        let (val, ver) = negotiate_openxr_instance(CURRENT_OPENXR_VERSION, |v| {
+            attempted.push(v);
+            Ok("ok")
+        })
+        .unwrap();
+        assert_eq!(val, "ok");
+        assert_eq!(ver, CURRENT_OPENXR_VERSION);
+        assert_eq!(attempted, vec![CURRENT_OPENXR_VERSION]);
+
+        let mut attempted = vec![];
+        let (_, ver) = negotiate_openxr_instance(CURRENT_OPENXR_VERSION, |v| {
+            attempted.push(v);
+            if v == PREVIOUS_OPENXR_VERSION {
+                Ok(())
+            } else {
+                Err(xr::sys::Result::ERROR_API_VERSION_UNSUPPORTED)
+            }
+        })
+        .unwrap();
+        assert_eq!(ver, PREVIOUS_OPENXR_VERSION);
+        assert_eq!(
+            attempted,
+            vec![CURRENT_OPENXR_VERSION, PREVIOUS_OPENXR_VERSION]
+        );
+
+        let mut attempted = vec![];
+        let (_, ver) = negotiate_openxr_instance(CURRENT_OPENXR_VERSION, |v| {
+            attempted.push(v);
+            if v == LEGACY_OPENXR_VERSION {
+                Ok(())
+            } else {
+                Err(xr::sys::Result::ERROR_API_VERSION_UNSUPPORTED)
+            }
+        })
+        .unwrap();
+        assert_eq!(ver, LEGACY_OPENXR_VERSION);
+        assert_eq!(
+            attempted,
+            vec![
+                CURRENT_OPENXR_VERSION,
+                PREVIOUS_OPENXR_VERSION,
+                LEGACY_OPENXR_VERSION
+            ]
+        );
+
+        let mut attempted = vec![];
+        let err = negotiate_openxr_instance(CURRENT_OPENXR_VERSION, |v| {
+            attempted.push(v);
+            Err::<(), _>(xr::sys::Result::ERROR_RUNTIME_FAILURE)
+        })
+        .unwrap_err();
+        assert_eq!(err, xr::sys::Result::ERROR_RUNTIME_FAILURE);
+        assert_eq!(attempted, vec![CURRENT_OPENXR_VERSION]);
+
+        let mut attempted = vec![];
+        let err = negotiate_openxr_instance(LEGACY_OPENXR_VERSION, |v| {
+            attempted.push(v);
+            Err::<(), _>(xr::sys::Result::ERROR_API_VERSION_UNSUPPORTED)
+        })
+        .unwrap_err();
+        assert_eq!(err, xr::sys::Result::ERROR_API_VERSION_UNSUPPORTED);
+        assert_eq!(attempted, vec![LEGACY_OPENXR_VERSION]);
+    }
 }
