@@ -30,6 +30,11 @@ public:
         uint64_t targetTimestampNs,
         bool insertIDR
     );
+#ifdef ALVR_SLICE_STREAM_GPL
+    void TransmitSlice(
+        ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+    ) override;
+#endif
 
 private:
     void CheckVPLConfig();
@@ -68,6 +73,9 @@ private:
     mfxExtCodingOption m_vplExtCodingOption = {};
     mfxExtCodingOption2 m_vplExtCodingOption2 = {};
     mfxExtCodingOption3 m_vplExtCodingOption3 = {};
+#ifdef ALVR_SLICE_STREAM_GPL
+    mfxExtVideoSignalInfo m_vplExtVideoSignalInfo = {};
+#endif
     std::vector<mfxExtBuffer*> m_vplExtBuffers;
 
     mfxLoader m_vplLoader = nullptr;

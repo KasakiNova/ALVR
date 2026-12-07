@@ -2,7 +2,11 @@
 mod android;
 
 use alvr_common::anyhow::Result;
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_graphics::DecodedSliceSurface;
 use alvr_session::{CodecType, MediacodecProperty};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_slice_stream::{SliceColorSpace, SliceStreamConfig};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default, PartialEq)]
@@ -84,4 +88,123 @@ pub fn create_decoder(
     }
     #[cfg(not(target_os = "android"))]
     (VideoDecoderSink {}, VideoDecoderSource {})
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[derive(Clone)]
+pub struct SliceDecoderPoolConfig {
+    pub codec: CodecType,
+    pub slice_config: SliceStreamConfig,
+    pub force_software_decoder: bool,
+    pub max_buffering_frames: f32,
+    pub buffering_history_weight: f32,
+    pub options: Vec<(String, MediacodecProperty)>,
+    pub frame_interval: Duration,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[derive(Debug, Clone)]
+pub enum SliceDecoderEvent {
+    SliceDecoded {
+        timestamp: Duration,
+        slice_id: u8,
+        frame_completed: bool,
+    },
+    SliceError {
+        slice_id: u8,
+        is_malformed: bool,
+        detail: String,
+    },
+    FatalError(String),
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub struct AssembledSliceFrame {
+    pub timestamp: Duration,
+    pub surfaces: Vec<DecodedSliceSurface>,
+    pub decoded_mask: u32,
+    pub carried_over_mask: u32,
+    pub is_carryover_partial: bool,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub struct SliceDecoderSliceSink {
+    #[cfg(target_os = "android")]
+    inner: android::VideoDecoderSink,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl SliceDecoderSliceSink {
+    #[allow(unused_variables)]
+    pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal)).unwrap_or(false)
+        }
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub struct SliceDecoderPoolSource {
+    #[cfg(target_os = "android")]
+    inner: android::SliceDecoderPoolSource,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl SliceDecoderPoolSource {
+    #[allow(unused_variables)]
+    pub fn initialize_slice(
+        &mut self,
+        slice_id: u8,
+        codec: CodecType,
+        csd_0: Vec<u8>,
+        encoded_width: u32,
+        encoded_height: u32,
+        color_space: SliceColorSpace,
+    ) -> Result<Option<SliceDecoderSliceSink>> {
+        #[cfg(target_os = "android")]
+        {
+            Ok(self
+                .inner
+                .initialize_slice(
+                    slice_id,
+                    codec,
+                    csd_0,
+                    encoded_width,
+                    encoded_height,
+                    color_space,
+                )?
+                .map(|inner| SliceDecoderSliceSink { inner }))
+        }
+        #[cfg(not(target_os = "android"))]
+        Ok(None)
+    }
+
+    #[allow(unused_variables)]
+    pub fn wait_for_assembled_frame(&mut self, deadline: Instant) -> Option<AssembledSliceFrame> {
+        #[cfg(target_os = "android")]
+        {
+            self.inner.wait_for_assembled_frame(deadline)
+        }
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[allow(unused_variables)]
+pub fn create_slice_decoder_pool(
+    config: SliceDecoderPoolConfig,
+    event_callback: impl Fn(SliceDecoderEvent) + Send + Sync + 'static,
+) -> Result<SliceDecoderPoolSource> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(SliceDecoderPoolSource {
+            inner: android::SliceDecoderPoolSource::new(config, event_callback)?,
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    Ok(SliceDecoderPoolSource {})
 }

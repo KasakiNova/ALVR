@@ -21,6 +21,14 @@ fn has_event_subscribers() -> bool {
 }
 
 fn dispatch_event(event_type: EventType) {
+    #[cfg(feature = "slice-stream-gpl")]
+    let is_stats_event = matches!(
+        event_type,
+        EventType::GraphStatistics(_)
+            | EventType::StatisticsSummary(_)
+            | EventType::SliceFrameTelemetry(_)
+    );
+    #[cfg(not(feature = "slice-stream-gpl"))]
     let is_stats_event = matches!(
         event_type,
         EventType::GraphStatistics(_) | EventType::StatisticsSummary(_)

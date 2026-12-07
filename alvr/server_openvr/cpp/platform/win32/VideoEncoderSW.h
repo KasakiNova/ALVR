@@ -36,6 +36,11 @@ public:
         uint64_t targetTimestampNs,
         bool insertIDR
     );
+#ifdef ALVR_SLICE_STREAM_GPL
+    void TransmitSlice(
+        ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+    ) override;
+#endif
     HRESULT SetupStagingTexture(ID3D11Texture2D* pTexture);
     HRESULT CopyTexture(ID3D11Texture2D* pTexture);
 

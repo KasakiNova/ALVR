@@ -23,6 +23,19 @@ public:
         bool insertIDR
     );
 
+#ifdef ALVR_SLICE_STREAM_GPL
+    void EnableSliceRingMode(uint32_t numSlots) override { m_sliceRingSlots = numSlots; }
+
+    ID3D11Texture2D*
+    AcquireDirectSliceInputTexture(uint32_t slotIndex, DXGI_FORMAT srcFormat) override;
+
+    void TransmitDirectSliceInput(const alvr_slice_stream::SliceEncodeRequest& req) override;
+
+    void TransmitSlice(
+        ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+    ) override;
+#endif
+
 private:
     void FillEncodeConfig(
         NV_ENC_INITIALIZE_PARAMS& initializeParams,
@@ -42,4 +55,12 @@ private:
     int m_renderWidth;
     int m_renderHeight;
     int m_bitrateInMBits;
+#ifdef ALVR_SLICE_STREAM_GPL
+    uint32_t m_sliceRingSlots = 0;
+
+    void EmitSlicePackets(
+        std::vector<std::vector<uint8_t>>& vPacket,
+        const alvr_slice_stream::SliceEncodeRequest& req
+    );
+#endif
 };

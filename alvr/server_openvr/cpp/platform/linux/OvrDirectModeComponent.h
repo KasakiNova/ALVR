@@ -25,6 +25,9 @@ public:
     ~OvrDirectModeComponent();
 
     void RequestIdr() { enc.requestIdr(); }
+#ifdef ALVR_SLICE_STREAM_GPL
+    void RequestSliceIdr(uint32_t sliceMask) { enc.requestSliceIdr(sliceMask); }
+#endif
 
     // Called from the event loop thread when negotiated settings arrive.
     // The state change itself is applied on the compositor thread inside

@@ -46,7 +46,33 @@ pub fn include_base_licenses(root_path: &Path) {
     generate_licenses(&licenses_dir.join("dependencies.html"));
 }
 
-pub fn include_licenses(root_path: &Path, gpl: bool) {
+const COMBINED_WORK_GPL_NOTICE: &str = "\
+This ALVR binary package was compiled with the optional `slice-stream-gpl` feature enabled,\n\
+which links the `alvr-slice-stream` submodule licensed under GNU General Public License v3.0\n\
+or later (GPL-3.0-or-later).\n\
+\n\
+Accordingly, this combined binary distribution is governed as a whole by the GNU GPL v3.0 or\n\
+later (GPLv3 Sections 5-6). See `LICENSE-alvr-slice-stream-GPL-3.0.txt` for the full license\n\
+text. Distributors must provide Corresponding Source for the combined build.\n";
+
+fn include_slice_stream_gpl_licenses(licenses_dir: &Path) {
+    let sh = Shell::new().unwrap();
+    sh.create_dir(licenses_dir).unwrap();
+
+    let submodule_license = afs::workspace_dir().join("alvr-modules/LICENSE");
+    sh.copy_file(
+        submodule_license,
+        licenses_dir.join("LICENSE-alvr-slice-stream-GPL-3.0.txt"),
+    )
+    .unwrap();
+    fs::write(
+        licenses_dir.join("COMBINED-WORK-GPL-3.0-NOTICE.txt"),
+        COMBINED_WORK_GPL_NOTICE,
+    )
+    .unwrap();
+}
+
+pub fn include_licenses(root_path: &Path, gpl: bool, slice_stream_gpl: bool) {
     let sh = Shell::new().unwrap();
 
     // Add licenses
@@ -70,6 +96,9 @@ pub fn include_licenses(root_path: &Path, gpl: bool) {
         )
         .ok();
     }
+    if slice_stream_gpl {
+        include_slice_stream_gpl_licenses(&licenses_dir);
+    }
     if cfg!(windows) {
         sh.copy_file(
             afs::deps_dir().join("windows/libvpl/alvr_build/share/vpl/licensing/license.txt"),
@@ -84,15 +113,24 @@ pub fn package_streamer(
     skip_admin_priv: bool,
     enable_nvenc: bool,
     gpl: bool,
+    slice_stream_gpl: bool,
     root: Option<String>,
 ) {
     let sh = Shell::new().unwrap();
 
     dependencies::prepare_server_deps(platform, skip_admin_priv, enable_nvenc);
 
-    build::build_streamer(Profile::Distribution, gpl, root, true, false, false);
+    build::build_streamer(
+        Profile::Distribution,
+        gpl,
+        slice_stream_gpl,
+        root,
+        true,
+        false,
+        false,
+    );
 
-    include_licenses(&afs::streamer_build_dir(), gpl);
+    include_licenses(&afs::streamer_build_dir(), gpl, slice_stream_gpl);
 
     if cfg!(windows) {
         command::zip(&sh, &afs::streamer_build_dir()).unwrap();
@@ -128,7 +166,11 @@ pub fn replace_client_openxr_manifest(from_pattern: &str, to: &str) {
     fs::write(manifest_path, manifest_string).unwrap();
 }
 
-pub fn package_client_openxr(flavor: ReleaseFlavor, skip_admin_priv: bool) {
+pub fn package_client_openxr(
+    flavor: ReleaseFlavor,
+    skip_admin_priv: bool,
+    slice_stream_gpl: bool,
+) {
     fs::remove_dir_all(afs::deps_dir().join("android_openxr")).ok();
 
     let openxr_selection = match flavor {
@@ -150,13 +192,26 @@ pub fn package_client_openxr(flavor: ReleaseFlavor, skip_admin_priv: bool) {
         replace_client_openxr_manifest(r#"value = "all""#, r#"value = "quest2|questpro|quest3""#);
     }
 
-    build::build_android_client(Profile::Distribution);
+    build::build_android_client(Profile::Distribution, slice_stream_gpl);
+
+    if slice_stream_gpl {
+        include_slice_stream_gpl_licenses(&afs::build_dir().join("alvr_client_android/licenses"));
+    }
 }
 
-pub fn package_client_lib(link_stdcpp: bool, all_targets: bool) {
+pub fn package_client_lib(link_stdcpp: bool, all_targets: bool, slice_stream_gpl: bool) {
     let sh = Shell::new().unwrap();
 
-    build::build_android_client_core_lib(Profile::Distribution, link_stdcpp, all_targets);
+    build::build_android_client_core_lib(
+        Profile::Distribution,
+        link_stdcpp,
+        all_targets,
+        slice_stream_gpl,
+    );
+
+    if slice_stream_gpl {
+        include_slice_stream_gpl_licenses(&afs::build_dir().join("alvr_client_core/licenses"));
+    }
 
     command::zip(&sh, &afs::build_dir().join("alvr_client_core")).unwrap();
 }

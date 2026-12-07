@@ -1,4 +1,5 @@
 use alvr_common::{anyhow::Result, parking_lot::Mutex};
+use alvr_system_info::UsbNcmState;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::net::IpAddr;
 
@@ -26,45 +27,82 @@ const DNS_TYPE_SRV: u16 = 33;
 #[cfg(any(target_os = "android", test))]
 const MDNS_TTL_SECS: u32 = 15;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegisteredMdnsState {
+    ncm_addrs: Vec<IpAddr>,
+    ncm_pending: bool,
+}
+
+fn mdns_state_from_usb_ncm(state: &UsbNcmState) -> RegisteredMdnsState {
+    match state {
+        UsbNcmState::Inactive => RegisteredMdnsState {
+            ncm_addrs: Vec::new(),
+            ncm_pending: false,
+        },
+        UsbNcmState::Pending { .. } => RegisteredMdnsState {
+            ncm_addrs: Vec::new(),
+            ncm_pending: true,
+        },
+        UsbNcmState::Ready(info) => RegisteredMdnsState {
+            ncm_addrs: info.addrs.clone(),
+            ncm_pending: false,
+        },
+    }
+}
+
+fn build_mdns_txt_properties(
+    hostname: &str,
+    protocol_id: &str,
+    state: &RegisteredMdnsState,
+) -> Vec<(&'static str, String)> {
+    let mut properties = vec![
+        (alvr_sockets::MDNS_DEVICE_ID_KEY, hostname.to_owned()),
+        (alvr_sockets::MDNS_PROTOCOL_KEY, protocol_id.to_owned()),
+    ];
+    let ncm_csv = format_ncm_addrs(&state.ncm_addrs);
+    if !ncm_csv.is_empty() {
+        properties.push((alvr_sockets::MDNS_USB_NCM_ADDRS_KEY, ncm_csv));
+    }
+    if state.ncm_pending {
+        properties.push((alvr_sockets::MDNS_USB_NCM_PENDING_KEY, "1".to_owned()));
+    }
+    properties
+}
+
 pub struct AnnouncerSocket {
     hostname: String,
     instance_name: String,
     daemon: ServiceDaemon,
-    registered_ncm_addrs: Mutex<Option<Vec<IpAddr>>>,
+    registered_state: Mutex<Option<RegisteredMdnsState>>,
 }
 
 impl AnnouncerSocket {
     pub fn new(hostname: &str) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
-        daemon.set_ip_check_interval(2).ok();
+        daemon.set_ip_check_interval(1).ok();
 
         Ok(Self {
             daemon,
             instance_name: stable_instance_name(hostname),
             hostname: hostname.to_owned(),
-            registered_ncm_addrs: Mutex::new(None),
+            registered_state: Mutex::new(None),
         })
     }
 
-    pub fn announce(&self) -> Result<()> {
-        let ncm_info = alvr_system_info::usb_ncm_network_info();
-        let ncm_addrs = ncm_info
-            .as_ref()
-            .map(|info| info.addrs.clone())
-            .unwrap_or_default();
+    pub fn announce(&self) -> Result<UsbNcmState> {
+        let ncm_state = alvr_system_info::usb_ncm_state();
+        let desired_state = mdns_state_from_usb_ncm(&ncm_state);
         let protocol_id = alvr_common::protocol_id();
 
         {
-            let mut registered = self.registered_ncm_addrs.lock();
-            if registered.as_ref() != Some(&ncm_addrs) {
-                let ncm_csv = format_ncm_addrs(&ncm_addrs);
-                let mut properties = vec![
-                    (alvr_sockets::MDNS_DEVICE_ID_KEY, self.hostname.as_str()),
-                    (alvr_sockets::MDNS_PROTOCOL_KEY, protocol_id.as_str()),
-                ];
-                if !ncm_csv.is_empty() {
-                    properties.push((alvr_sockets::MDNS_USB_NCM_ADDRS_KEY, ncm_csv.as_str()));
-                }
+            let mut registered = self.registered_state.lock();
+            if registered.as_ref() != Some(&desired_state) {
+                let properties =
+                    build_mdns_txt_properties(&self.hostname, &protocol_id, &desired_state);
+                let property_refs: Vec<(&str, &str)> = properties
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
 
                 let mut service_info = ServiceInfo::new(
                     alvr_sockets::MDNS_SERVICE_TYPE,
@@ -72,18 +110,18 @@ impl AnnouncerSocket {
                     &self.hostname,
                     "",
                     alvr_sockets::CLIENT_PORT,
-                    properties.as_slice(),
+                    property_refs.as_slice(),
                 )?
                 .enable_addr_auto();
                 service_info.set_requires_probe(false);
 
                 self.daemon.register(service_info)?;
-                *registered = Some(ncm_addrs);
+                *registered = Some(desired_state);
             }
         }
 
         #[cfg(target_os = "android")]
-        if let Some(ncm) = ncm_info
+        if let UsbNcmState::Ready(ref ncm) = ncm_state
             && !ncm.addrs.is_empty()
         {
             let packet = build_usb_ncm_mdns_response(
@@ -94,10 +132,10 @@ impl AnnouncerSocket {
                 &ncm.addrs,
                 MDNS_TTL_SECS,
             );
-            send_usb_ncm_mdns_packet(&packet, &ncm);
+            send_usb_ncm_mdns_packet(&packet, ncm);
         }
 
-        Ok(())
+        Ok(ncm_state)
     }
 }
 
@@ -105,7 +143,7 @@ impl Drop for AnnouncerSocket {
     fn drop(&mut self) {
         #[cfg(target_os = "android")]
         if let Some(ncm) = alvr_system_info::usb_ncm_network_info()
-            && !ncm.addrs.is_empty()
+            && ncm.is_ready()
         {
             let protocol_id = alvr_common::protocol_id();
             let goodbye = build_usb_ncm_mdns_response(
@@ -559,5 +597,76 @@ mod tests {
             g_offset += 10 + rdlen;
         }
         assert_eq!(g_offset, goodbye.len());
+    }
+
+    #[test]
+    fn test_mdns_txt_transitions_for_usb_ncm_states() {
+        use alvr_system_info::UsbNcmNetworkInfo;
+        use std::time::Duration;
+
+        let inactive_state = mdns_state_from_usb_ncm(&UsbNcmState::Inactive);
+        assert!(!inactive_state.ncm_pending);
+        assert!(inactive_state.ncm_addrs.is_empty());
+        let inactive_txt =
+            build_mdns_txt_properties("0630.client.local.", "21.0.0-dev17", &inactive_state);
+        assert_eq!(
+            inactive_txt,
+            vec![
+                (
+                    alvr_sockets::MDNS_DEVICE_ID_KEY,
+                    "0630.client.local.".to_owned()
+                ),
+                (alvr_sockets::MDNS_PROTOCOL_KEY, "21.0.0-dev17".to_owned()),
+            ]
+        );
+
+        let pending_state = mdns_state_from_usb_ncm(&UsbNcmState::Pending {
+            elapsed: Duration::from_millis(300),
+            ncm_link_present: false,
+        });
+        assert!(pending_state.ncm_pending);
+        assert!(pending_state.ncm_addrs.is_empty());
+        assert_ne!(pending_state, inactive_state);
+        let pending_txt =
+            build_mdns_txt_properties("0630.client.local.", "21.0.0-dev17", &pending_state);
+        assert_eq!(
+            pending_txt,
+            vec![
+                (
+                    alvr_sockets::MDNS_DEVICE_ID_KEY,
+                    "0630.client.local.".to_owned()
+                ),
+                (alvr_sockets::MDNS_PROTOCOL_KEY, "21.0.0-dev17".to_owned()),
+                (alvr_sockets::MDNS_USB_NCM_PENDING_KEY, "1".to_owned()),
+            ]
+        );
+
+        let v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x1234, 0x56ff, 0xfe78, 0x9abc);
+        let ready_state = mdns_state_from_usb_ncm(&UsbNcmState::Ready(UsbNcmNetworkInfo {
+            net_handle: 99,
+            interface_name: "usb0".to_owned(),
+            scope_id: 7,
+            addrs: vec![IpAddr::V6(v6)],
+            bandwidth_kbps: Some(5_000_000),
+        }));
+        assert!(!ready_state.ncm_pending);
+        assert_eq!(ready_state.ncm_addrs, vec![IpAddr::V6(v6)]);
+        assert_ne!(ready_state, pending_state);
+        let ready_txt =
+            build_mdns_txt_properties("0630.client.local.", "21.0.0-dev17", &ready_state);
+        assert_eq!(
+            ready_txt,
+            vec![
+                (
+                    alvr_sockets::MDNS_DEVICE_ID_KEY,
+                    "0630.client.local.".to_owned()
+                ),
+                (alvr_sockets::MDNS_PROTOCOL_KEY, "21.0.0-dev17".to_owned()),
+                (
+                    alvr_sockets::MDNS_USB_NCM_ADDRS_KEY,
+                    "fe80::1234:56ff:fe78:9abc".to_owned()
+                ),
+            ]
+        );
     }
 }

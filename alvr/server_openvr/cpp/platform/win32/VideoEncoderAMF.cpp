@@ -2,6 +2,9 @@
 #include "ALVR-common/packet_types.h"
 
 #include "alvr_server/Logger.h"
+#ifdef ALVR_SLICE_STREAM_GPL
+#include "alvr_server/Utils.h"
+#endif
 #include "alvr_server/bindings.h"
 
 #define AMF_THROW_IF(expr)                                                                         \
@@ -592,6 +595,55 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_JPEG
         );
+#ifdef ALVR_SLICE_STREAM_GPL
+        if (Settings_Instance()->m_enableHdr) {
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PROFILE,
+                AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC,
+                AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
+                AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+                AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020
+            );
+        } else {
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PROFILE,
+                AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC,
+                AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
+                AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+                AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
+            );
+            amfEncoder->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
+            );
+        }
+#endif
 
         // May impact performance but improves quality in high-motion areas
         amfEncoder->SetProperty(
@@ -662,9 +714,43 @@ VideoEncoderAMF::MakePreprocessor(amf::AMF_SURFACE_FORMAT inputFormat, int width
     return amfPreprocessor;
 }
 
+#ifdef ALVR_SLICE_STREAM_GPL
+namespace {
+std::mutex g_amfFactoryRefMutex;
+int g_amfFactoryRefCount = 0;
+
+AMF_RESULT AcquireAmfFactory() {
+    std::lock_guard<std::mutex> lock(g_amfFactoryRefMutex);
+    if (g_amfFactoryRefCount == 0) {
+        AMF_RESULT res = g_AMFFactory.Init();
+        if (res != AMF_OK) {
+            return res;
+        }
+    }
+    ++g_amfFactoryRefCount;
+    return AMF_OK;
+}
+
+void ReleaseAmfFactory() {
+    std::lock_guard<std::mutex> lock(g_amfFactoryRefMutex);
+    if (g_amfFactoryRefCount > 0) {
+        --g_amfFactoryRefCount;
+        if (g_amfFactoryRefCount == 0) {
+            g_AMFFactory.Terminate();
+        }
+    }
+}
+} // namespace
+#endif
+
 void VideoEncoderAMF::Initialize() {
     Debug("Initializing VideoEncoderAMF.\n");
+#ifdef ALVR_SLICE_STREAM_GPL
+    AMF_THROW_IF(AcquireAmfFactory());
+    m_factoryAcquired = true;
+#else
     AMF_THROW_IF(g_AMFFactory.Init());
+#endif
 
     AMF_THROW_IF(g_AMFFactory.GetFactory()->CreateContext(&m_amfContext));
     AMF_THROW_IF(m_amfContext->InitDX11(m_d3dRender->GetDevice()));
@@ -713,10 +799,19 @@ void VideoEncoderAMF::Shutdown() {
     }
     m_amfComponents.clear();
 
-    m_amfContext->Terminate();
-    m_amfContext = NULL;
+    if (m_amfContext) {
+        m_amfContext->Terminate();
+        m_amfContext = NULL;
+    }
 
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_factoryAcquired) {
+        ReleaseAmfFactory();
+        m_factoryAcquired = false;
+    }
+#else
     g_AMFFactory.Terminate();
+#endif
 
     if (fpOut) {
         fpOut.close();
@@ -786,6 +881,73 @@ void VideoEncoderAMF::Transmit(
     m_pipeline->Run(m_hasQueryTimeout);
 }
 
+#ifdef ALVR_SLICE_STREAM_GPL
+void VideoEncoderAMF::TransmitSlice(
+    ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+) {
+    if (req.reconfigure_bitrate && req.target_bps > 0 && req.framerate > 0.0f) {
+        amf_int64 bitRateIn
+            = static_cast<amf_int64>(req.target_bps / req.framerate * m_refreshRate);
+        const amf_int64 maxRate = 1'000'000'000;
+        if (bitRateIn > maxRate) {
+            bitRateIn = maxRate;
+        }
+        if (m_codec == ALVR_CODEC_H264) {
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+            );
+        } else if (m_codec == ALVR_CODEC_HEVC) {
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+            );
+        } else {
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+            );
+        }
+
+        if (Settings_Instance()->m_amdBitrateCorruptionFix) {
+            RequestSliceIDR(1u << req.slice_id);
+        }
+    }
+
+    amf::AMFSurfacePtr surface;
+    {
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        AMF_THROW_IF(m_amfContext->AllocSurface(
+            amf::AMF_MEMORY_DX11, m_surfaceFormat, m_renderWidth, m_renderHeight, &surface
+        ));
+        ID3D11Texture2D* textureDX11
+            = static_cast<ID3D11Texture2D*>(surface->GetPlaneAt(0)->GetNative());
+        m_d3dRender->GetContext()->CopyResource(textureDX11, pTexture);
+    }
+
+    amf_pts start_time = amf_high_precision_clock();
+    surface->SetProperty(START_TIME_PROPERTY, start_time);
+    surface->SetProperty(FRAME_INDEX_PROPERTY, req.target_timestamp_ns);
+    ApplyFrameProperties(surface, req.insert_idr);
+
+    struct ActiveSliceGuard {
+        const alvr_slice_stream::SliceEncodeRequest*& slot;
+        ~ActiveSliceGuard() { slot = nullptr; }
+    };
+    m_activeSliceReq = &req;
+    ActiveSliceGuard guard { m_activeSliceReq };
+
+    m_amfComponents.front()->SubmitInput(surface);
+    m_pipeline->Run(m_hasQueryTimeout);
+}
+#endif
+
 void VideoEncoderAMF::Receive(AMFDataPtr data) {
     amf_pts current_time = amf_high_precision_clock();
     amf_pts start_time = 0;
@@ -817,6 +979,29 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
             isIdr = type == AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY;
         }
     }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_activeSliceReq != nullptr) {
+        const uint64_t done_us = GetTimestampUs();
+        const uint32_t offset_us = (done_us >= m_activeSliceReq->submit_time_us)
+            ? static_cast<uint32_t>(done_us - m_activeSliceReq->submit_time_us)
+            : 0u;
+        ParseSliceFrameNals(
+            m_activeSliceReq->slice_id,
+            m_activeSliceReq->slice_count,
+            m_activeSliceReq->frame_index,
+            m_activeSliceReq->encoded_width,
+            m_activeSliceReq->encoded_height,
+            m_codec,
+            reinterpret_cast<uint8_t*>(p),
+            length,
+            targetTimestampNs,
+            isIdr,
+            offset_us
+        );
+        return;
+    }
+#endif
 
     ParseFrameNals(m_codec, reinterpret_cast<uint8_t*>(p), length, targetTimestampNs, isIdr);
 }

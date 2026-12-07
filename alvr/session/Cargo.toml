@@ -5,6 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+slice-stream-gpl = []
+
 [dependencies]
 alvr_common.workspace = true
 alvr_system_info.workspace = true

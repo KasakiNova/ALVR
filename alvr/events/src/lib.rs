@@ -91,6 +91,8 @@ pub enum EventType {
     ServerRequestsSelfRestart,
     Adb(AdbEvent),
     NewVersionFound { version: String, message: String },
+    #[cfg(feature = "slice-stream-gpl")]
+    SliceFrameTelemetry(alvr_slice_stream::SliceFrameTelemetry),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -119,6 +121,8 @@ impl Event {
             EventType::ServerRequestsSelfRestart => "RESTART".to_string(),
             EventType::Adb(_) => "ADB".to_string(),
             EventType::NewVersionFound { .. } => "NEW VER".to_string(),
+            #[cfg(feature = "slice-stream-gpl")]
+            EventType::SliceFrameTelemetry(_) => "SLICE TELEMETRY".to_string(),
         }
     }
 
@@ -135,6 +139,8 @@ impl Event {
             EventType::ServerRequestsSelfRestart => "Request for server restart".into(),
             EventType::Adb(adb) => serde_json::to_string(adb).unwrap(),
             EventType::NewVersionFound { version, .. } => version.clone(),
+            #[cfg(feature = "slice-stream-gpl")]
+            EventType::SliceFrameTelemetry(telemetry) => serde_json::to_string(telemetry).unwrap(),
         }
     }
 }
@@ -157,10 +163,22 @@ pub fn has_subscribers() -> bool {
 pub fn send_event(event_type: EventType) {
     if let Some(callback) = EVENT_CALLBACK.get() {
         callback(event_type);
-    } else if !matches!(
-        event_type,
-        EventType::GraphStatistics(_) | EventType::StatisticsSummary(_)
-    ) {
-        info!("{}", serde_json::to_string(&event_type).unwrap());
+    } else {
+        #[cfg(feature = "slice-stream-gpl")]
+        let skip_log = matches!(
+            event_type,
+            EventType::GraphStatistics(_)
+                | EventType::StatisticsSummary(_)
+                | EventType::SliceFrameTelemetry(_)
+        );
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        let skip_log = matches!(
+            event_type,
+            EventType::GraphStatistics(_) | EventType::StatisticsSummary(_)
+        );
+
+        if !skip_log {
+            info!("{}", serde_json::to_string(&event_type).unwrap());
+        }
     }
 }

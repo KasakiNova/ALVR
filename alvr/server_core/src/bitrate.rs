@@ -98,6 +98,11 @@ impl BitrateManager {
         self.packet_bytes_history.push_back((timestamp, size_bytes));
     }
 
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn request_urgent_update(&mut self) {
+        self.update_needed = true;
+    }
+
     // decoder_latency is used to learn a suitable maximum bitrate bound to avoid decoder runaway
     // latency
     pub fn report_frame_latencies(

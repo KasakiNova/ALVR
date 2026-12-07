@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef ALVR_SLICE_STREAM_GPL
+#include "alvr_slice_stream_capi.h"
+#endif
+
 struct FfiFov {
     float left;
     float right;
@@ -169,6 +173,9 @@ struct Settings {
     bool m_enableBodyTrackingFakeVive = false;
     bool m_bodyTrackingHasLegs = false;
     bool m_useSeparateHandTrackers = false;
+#ifdef ALVR_SLICE_STREAM_GPL
+    AlvrSliceConfigC m_sliceConfig = {};
+#endif
 };
 
 extern "C" const unsigned char* FRAME_RENDER_VS_CSO_PTR;
@@ -267,6 +274,21 @@ extern "C" void SetChaperoneArea(float areaWidth, float areaHeight);
 void ParseFrameNals(
     int codec, unsigned char* buf, int len, unsigned long long targetTimestampNs, bool isIdr
 );
+#ifdef ALVR_SLICE_STREAM_GPL
+void ParseSliceFrameNals(
+    uint8_t sliceId,
+    uint8_t sliceCount,
+    uint64_t frameIndex,
+    uint32_t encodedW,
+    uint32_t encodedH,
+    int codec,
+    unsigned char* buf,
+    int len,
+    unsigned long long targetTimestampNs,
+    bool isIdr,
+    uint32_t encodeDoneOffsetUs
+);
+#endif
 
 // CrashHandler.cpp
 void HookCrashHandler();

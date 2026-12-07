@@ -680,6 +680,109 @@ pub struct UpscalingConfig {
     pub upscale_factor: f32,
 }
 
+#[cfg(feature = "slice-stream-gpl")]
+#[repr(u8)]
+#[derive(SettingsSchema, Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[schema(gui = "button_group")]
+pub enum SliceStreamLayoutMode {
+    #[schema(strings(
+        display_name = "2-Eye Split",
+        help = "Splits the frame into 2 slices along the stereo seam (Left eye + Right eye). Uses 0 overlap and 0 blending overhead with no intra-eye seam. Recommended first choice on Quest 2/3 and dual-NVENC GPUs."
+    ))]
+    EyeSplit2 = 0,
+    #[schema(strings(
+        display_name = "Full-Frame Horizontal Strips",
+        help = "Splits the full stereo frame into horizontal bands spanning both eyes. Ideal for single-engine GPUs so Slice 0 can transmit and decode while Slice 1 is still encoding; uses overlap feathering to hide horizontal seams."
+    ))]
+    FullFrameHorizontalStrips = 1,
+    #[schema(strings(
+        display_name = "Per-Eye Horizontal Strips",
+        help = "Splits each eye independently into horizontal strips (2 * rows slices, e.g. 4 slices on Quest 3 / XR2 Gen2 with dual-NVENC). Higher pipeline parallelism at the cost of more concurrent encoder/decoder sessions."
+    ))]
+    PerEyeHorizontalStrips = 2,
+    #[schema(strings(
+        display_name = "Per-Eye Tile Grid",
+        help = "Generalized 2D tile grid per eye (up to 8 slices total). Best suited for very high-resolution streams on dual-NVENC GPUs paired with headsets that support many concurrent hardware decoders."
+    ))]
+    PerEyeTileGrid = 3,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[repr(u8)]
+#[derive(SettingsSchema, Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+#[schema(gui = "button_group")]
+pub enum SliceStreamAssemblyPolicy {
+    #[schema(strings(
+        display_name = "Strict Atomic",
+        help = "Recommended. Presents a frame only when all slices sharing the same timestamp have finished decoding, preventing cross-frame tearing (falls back to OpenXR reprojection if a deadline is missed)."
+    ))]
+    StrictAtomic = 0,
+    #[schema(strings(
+        display_name = "Partial Carryover",
+        help = "During single-slice packet loss or partial IDR recovery, keeps updating healthy slices while holding the recovering slice's previous pixels. Reduces perceived freezes at the cost of brief inter-slice motion mismatch."
+    ))]
+    PartialCarryover = 1,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[schema(collapsible)]
+pub struct SliceStreamSettings {
+    #[schema(strings(
+        display_name = "Slice layout mode",
+        help = "Spatial partitioning strategy across parallel encoders and decoders.\n- 2-Eye Split: Left/Right eyes (2 slices, zero overlap/blend cost, no intra-eye seam; recommended default).\n- Full-Frame Horizontal Strips: full-width bands overlapping Slice 0 TX/decode with Slice 1 encode on single-engine GPUs.\n- Per-Eye Horizontal Strips: splits each eye horizontally (4+ slices for higher parallelism).\n- Per-Eye Tile Grid: 2D tiles per eye (up to 8 slices for high-res dual-NVENC setups)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub layout_mode: SliceStreamLayoutMode,
+
+    #[schema(strings(
+        display_name = "Slice count",
+        help = "Requested number of concurrent slices (valid range: 2–8). Each slice allocates one PC GPU encoder session and one headset hardware decoder session.\nTypical HMD limits: 2–4 slices for H.264/HEVC on Quest 2/3, up to 2 slices for AV1 on Quest 3 (XR2 Gen2). Values exceeding GPU or headset limits are automatically clamped or fall back to single-stream."
+    ))]
+    #[schema(gui(slider(min = 2, max = 8, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub slice_count: u8,
+
+    #[schema(strings(
+        display_name = "Interior overlap band",
+        help = "Total shared overlap width in even pixels between adjacent interior slices (default 16 px; always 0 px on outer frame borders and the L/R stereo seam). Hides 4:2:0 chroma subsampling and macroblock boundary artifacts across seams. Ignored in 2-Eye Split; larger values slightly increase total encoded pixels."
+    ))]
+    #[schema(gui(slider(min = 0, max = 64, step = 2)), suffix = "px")]
+    #[schema(flag = "steamvr-restart")]
+    pub overlap_px: u16,
+
+    #[schema(strings(
+        display_name = "Overlap feather width",
+        help = "Smoothstep blending width inside each interior overlap band.\n- 0 px: hard midpoint crop with no blending.\n- Recommended: 12 px with 16 px overlap, leaving a 2 px outer codec-edge guard masked out on each side for invisible seams.\nAutomatically clamped to <= Interior overlap band."
+    ))]
+    #[schema(gui(slider(min = 0, max = 64, step = 2)), suffix = "px")]
+    #[schema(flag = "steamvr-restart")]
+    pub feather_px: u16,
+
+    #[schema(strings(
+        display_name = "Frame assembly policy",
+        help = "Controls how the client handles a missing slice at frame-presentation time.\n- Strict Atomic (recommended): waits for all slices of the same timestamp to prevent cross-frame tearing (re-projects previous frame on miss).\n- Partial Carryover: updates healthy slices while holding a recovering slice's previous pixels during partial IDR recovery."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub assembly_policy: SliceStreamAssemblyPolicy,
+
+    #[schema(strings(
+        display_name = "Adaptive bitrate complexity blend",
+        help = "Blends dynamic per-slice bitstream complexity (EMA) into bitrate allocation.\n- 0.0 (recommended default): strictly proportional to post-FFR pixel area (most stable, avoids double-counting foveated encoding).\n- 0.15–0.30: shifts extra bitrate toward visually busier slices while applying a 5% reconfigure hysteresis to avoid encoder stalls."
+    ))]
+    #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.05)))]
+    #[schema(flag = "steamvr-restart")]
+    pub adaptive_bitrate_alpha: f32,
+
+    #[schema(strings(
+        display_name = "Congestion backoff cooldown",
+        help = "Minimum cooldown between rapid adaptive-bitrate backoff triggers when tail-slice arrival spread spikes under Wi-Fi congestion.\nRecommended: 250–300 ms (default 250 ms) so the network queue can drain without cascading consecutive bitrate drops. Set to 0 ms to disable cooldown suppression."
+    ))]
+    #[schema(gui(slider(min = 0, max = 1000, step = 10)), suffix = "ms")]
+    #[schema(flag = "steamvr-restart")]
+    pub urgent_bitrate_cooldown_ms: u64,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct VideoConfig {
     #[schema(flag = "real-time")]
@@ -770,6 +873,17 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
+
+    #[cfg(feature = "slice-stream-gpl")]
+    #[schema(
+        strings(
+            display_name = "Parallel slice streaming (GPL)",
+            help = "Splits each frame into multiple parallel slices so encode, network transmission, and hardware decode overlap for lower end-to-end latency. Packet loss triggers partial per-slice IDR recovery instead of full-frame keyframe spikes. Automatically falls back to stock single-stream if the GPU encoder or headset hardware decoder cannot allocate enough concurrent sessions.",
+            notice = "Changing parallel slice streaming settings requires restarting SteamVR. Builds compiled with this feature link the optional GPL-3.0-or-later alvr-slice-stream submodule (combined binary governed by GPL-3.0-or-later)."
+        ),
+        flag = "steamvr-restart"
+    )]
+    pub slice_stream: Switch<SliceStreamSettings>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1947,6 +2061,24 @@ pub fn session_settings_default() -> SettingsDefault {
                     saturation: 0.5,
                     gamma: 1.,
                     sharpening: 0.5,
+                },
+            },
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_stream: SwitchDefault {
+                enabled: false,
+                content: SliceStreamSettingsDefault {
+                    gui_collapsed: true,
+                    layout_mode: SliceStreamLayoutModeDefault {
+                        variant: SliceStreamLayoutModeDefaultVariant::EyeSplit2,
+                    },
+                    slice_count: 2,
+                    overlap_px: 16,
+                    feather_px: 12,
+                    assembly_policy: SliceStreamAssemblyPolicyDefault {
+                        variant: SliceStreamAssemblyPolicyDefaultVariant::StrictAtomic,
+                    },
+                    adaptive_bitrate_alpha: 0.0,
+                    urgent_bitrate_cooldown_ms: 250,
                 },
             },
         },

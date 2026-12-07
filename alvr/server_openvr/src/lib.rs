@@ -149,6 +149,38 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
     // has to read a setting back across the boundary.
     vsync::set_refresh_rate(refresh_rate as f32);
 
+    #[cfg(feature = "slice-stream-gpl")]
+    let slice_config = {
+        let mut out = AlvrSliceConfigC::default();
+        if let Some(cfg) = negotiated.and_then(|n| n.slice_stream.as_ref()) {
+            out.enabled = cfg.slice_count > 1;
+            out.slice_count = cfg.slice_count;
+            out.color_space = cfg.color_space as u8;
+            for (i, s) in cfg
+                .slices
+                .iter()
+                .take(alvr_slice_stream::MAX_SLICES)
+                .enumerate()
+            {
+                out.slices[i] = AlvrSliceDescriptorC {
+                    slice_id: s.slice_id,
+                    eye_target: s.eye_target as u8,
+                    overlap_band_px: s.overlap_band_px,
+                    frame_rect: AlvrSliceRectC {
+                        x: s.frame_rect.x,
+                        y: s.frame_rect.y,
+                        width: s.frame_rect.width,
+                        height: s.frame_rect.height,
+                    },
+                    encoded_width: s.encoded_width,
+                    encoded_height: s.encoded_height,
+                    base_bitrate_weight: s.base_bitrate_weight,
+                };
+            }
+        }
+        out
+    };
+
     Settings {
         m_refreshRate: refresh_rate,
         m_renderWidth: render_width,
@@ -216,6 +248,8 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
         m_bodyTrackingHasLegs: body_tracking_has_legs,
         m_useSeparateHandTrackers: use_separate_hand_trackers,
+        #[cfg(feature = "slice-stream-gpl")]
+        m_sliceConfig: slice_config,
     }
 }
 
@@ -482,6 +516,10 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     }
                 }
                 ServerCoreEvent::RequestIDR => unsafe { RequestIDR() },
+                #[cfg(feature = "slice-stream-gpl")]
+                ServerCoreEvent::RequestSliceIDR(slice_mask) => unsafe {
+                    RequestSliceIDR(slice_mask)
+                },
                 ServerCoreEvent::GameRenderLatencyFeedback(game_latency) => {
                     if cfg!(target_os = "linux") && game_latency.as_secs_f32() > 0.25 {
                         let now = Instant::now();
@@ -580,6 +618,100 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
 
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         context.set_video_config_nals(config_buffer, codec);
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[unsafe(export_name = "SetSliceVideoConfigNals")]
+extern "C" fn set_slice_video_config_nals(
+    slice_id: u8,
+    buffer_ptr: *const u8,
+    len: i32,
+    codec: i32,
+    encoded_w: u32,
+    encoded_h: u32,
+) {
+    let codec = if codec == 0 {
+        CodecType::H264
+    } else if codec == 1 {
+        CodecType::Hevc
+    } else {
+        CodecType::AV1
+    };
+
+    let config_buffer = if buffer_ptr.is_null() || len <= 0 {
+        Vec::new()
+    } else {
+        let mut buf = vec![0u8; len as usize];
+        unsafe { ptr::copy_nonoverlapping(buffer_ptr, buf.as_mut_ptr(), len as usize) };
+        buf
+    };
+
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        context.set_slice_video_config_nals(slice_id, config_buffer, codec, encoded_w, encoded_h);
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[unsafe(export_name = "VideoSendSlice")]
+extern "C" fn send_video_slice(
+    timestamp_ns: u64,
+    frame_index: u64,
+    slice_id: u8,
+    slice_count: u8,
+    is_idr: bool,
+    encode_done_offset_us: u32,
+    buffer_ptr: *const u8,
+    len: i32,
+) {
+    if buffer_ptr.is_null() || len <= 0 {
+        return;
+    }
+
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        let timestamp = Duration::from_nanos(timestamp_ns);
+        let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+
+        let Some(head_pose) = HEAD_POSE_QUEUE
+            .lock()
+            .iter()
+            .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
+        else {
+            return;
+        };
+
+        let local_views_params = LOCAL_VIEW_PARAMS.read();
+        let global_view_params = [
+            ViewParams {
+                pose: head_pose * local_views_params[0].pose,
+                fov: local_views_params[0].fov,
+            },
+            ViewParams {
+                pose: head_pose * local_views_params[1].pose,
+                fov: local_views_params[1].fov,
+            },
+        ];
+
+        let foveation_center_shifts =
+            FOVEATION_CENTER_QUEUE
+                .lock()
+                .iter()
+                .rev()
+                .find_map(|(frame_timestamp, centers)| {
+                    (*frame_timestamp == timestamp).then_some(*centers)
+                });
+
+        context.send_video_slice_nal(
+            timestamp,
+            frame_index,
+            slice_id,
+            slice_count,
+            is_idr,
+            encode_done_offset_us,
+            global_view_params,
+            foveation_center_shifts,
+            buffer.to_vec(),
+        );
     }
 }
 

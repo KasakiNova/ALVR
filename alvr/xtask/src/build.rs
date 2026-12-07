@@ -26,8 +26,92 @@ impl Display for Profile {
     }
 }
 
-pub fn build_server_lib(profile: Profile, root: Option<String>, reproducible: bool) {
+pub fn ensure_slice_stream_submodule() {
+    let manifest = afs::workspace_dir().join("alvr-modules/Cargo.toml");
+    assert!(
+        manifest.is_file(),
+        "Missing submodule: run 'git submodule update --init alvr-modules'"
+    );
+}
+
+/// Fail-closed license compatibility guardrail (Revision #5a):
+/// When `--slice-stream-gpl` (GPL-3.0-or-later) is combined with FFmpeg linking, verify that
+/// the prepared FFmpeg build is explicitly GPLv3-compatible (`--enable-gpl` + `--enable-version3`
+/// without `--enable-nonfree`), aborting immediately if GPLv2-only, nonfree, or unverified.
+pub fn verify_ffmpeg_gplv3_compatible() {
+    if cfg!(windows) {
+        let ffmpeg_dir = afs::deps_dir().join("windows/ffmpeg");
+        let license_path = ffmpeg_dir.join("LICENSE.txt");
+        let license_text = fs::read_to_string(&license_path).unwrap_or_else(|e| {
+            panic!(
+                "Cannot combine --gpl and --slice-stream-gpl: missing or unreadable FFmpeg license at {} ({e})",
+                license_path.display()
+            )
+        });
+        assert!(
+            license_text.contains("GNU GENERAL PUBLIC LICENSE")
+                && license_text.contains("Version 3, 29 June 2007"),
+            "Cannot combine --gpl and --slice-stream-gpl: {} is not GNU GPL v3.0",
+            license_path.display()
+        );
+
+        let ffmpeg_exe = ffmpeg_dir.join("bin/ffmpeg.exe");
+        let output = std::process::Command::new(&ffmpeg_exe)
+            .arg("-version")
+            .output()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "Cannot combine --gpl and --slice-stream-gpl: failed to inspect FFmpeg build configuration via {} ({e})",
+                    ffmpeg_exe.display()
+                )
+            });
+        assert!(
+            output.status.success(),
+            "Cannot combine --gpl and --slice-stream-gpl: {} -version exited with {}",
+            ffmpeg_exe.display(),
+            output.status
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("--enable-gpl") && stdout.contains("--enable-version3"),
+            "Cannot combine --gpl and --slice-stream-gpl: FFmpeg build is not verified GPLv3-compatible (missing --enable-gpl and/or --enable-version3)"
+        );
+        assert!(
+            !stdout.contains("--enable-nonfree"),
+            "Cannot combine --gpl and --slice-stream-gpl: FFmpeg build includes --enable-nonfree, which is incompatible with GPL-3.0-or-later"
+        );
+    } else if cfg!(target_os = "linux") {
+        let config_mak = afs::deps_dir().join("linux/ffmpeg/ffbuild/config.mak");
+        let text = fs::read_to_string(&config_mak).unwrap_or_else(|e| {
+            panic!(
+                "Cannot build Linux streamer with --slice-stream-gpl: missing or unreadable FFmpeg config at {} ({e})",
+                config_mak.display()
+            )
+        });
+        assert!(
+            text.lines().any(|line| line.trim() == "CONFIG_GPLV3=yes"),
+            "Cannot build Linux streamer with --slice-stream-gpl: {} does not enable CONFIG_GPLV3=yes",
+            config_mak.display()
+        );
+        assert!(
+            !text.lines().any(|line| line.trim() == "CONFIG_NONFREE=yes"),
+            "Cannot build Linux streamer with --slice-stream-gpl: {} enables CONFIG_NONFREE=yes",
+            config_mak.display()
+        );
+    }
+}
+
+pub fn build_server_lib(
+    profile: Profile,
+    slice_stream_gpl: bool,
+    root: Option<String>,
+    reproducible: bool,
+) {
     let sh = Shell::new().unwrap();
+
+    if slice_stream_gpl {
+        ensure_slice_stream_submodule();
+    }
 
     let mut flags = vec![];
     match profile {
@@ -40,6 +124,10 @@ pub fn build_server_lib(profile: Profile, root: Option<String>, reproducible: bo
     }
     if reproducible {
         flags.push("--locked");
+    }
+    if slice_stream_gpl {
+        flags.push("--features");
+        flags.push("slice-stream-gpl");
     }
     let flags_ref = &flags;
 
@@ -73,12 +161,20 @@ pub fn build_server_lib(profile: Profile, root: Option<String>, reproducible: bo
 pub fn build_streamer(
     profile: Profile,
     gpl: bool,
+    slice_stream_gpl: bool,
     root: Option<String>,
     reproducible: bool,
     profiling: bool,
     keep_config: bool,
 ) {
     let sh = Shell::new().unwrap();
+
+    if slice_stream_gpl {
+        ensure_slice_stream_submodule();
+        if gpl || cfg!(target_os = "linux") {
+            verify_ffmpeg_gplv3_compatible();
+        }
+    }
 
     let build_layout = Layout::new(&afs::streamer_build_dir());
 
@@ -135,6 +231,12 @@ pub fn build_streamer(
             vec![]
         };
 
+        let slice_stream_flag = if slice_stream_gpl {
+            vec!["--features", "slice-stream-gpl"]
+        } else {
+            vec![]
+        };
+
         let profiling_flag = if profiling {
             vec!["--features", "alvr_server_core/trace-performance"]
         } else {
@@ -144,7 +246,7 @@ pub fn build_streamer(
         let _push_guard = sh.push_dir(afs::crate_dir("server_openvr"));
         cmd!(
             sh,
-            "cargo build {common_flags_ref...} {gpl_flag...} {profiling_flag...}"
+            "cargo build {common_flags_ref...} {gpl_flag...} {slice_stream_flag...} {profiling_flag...}"
         )
         .run()
         .unwrap();
@@ -168,8 +270,19 @@ pub fn build_streamer(
 
     // Build dashboard
     {
+        let slice_stream_flag = if slice_stream_gpl {
+            vec!["--features", "slice-stream-gpl"]
+        } else {
+            vec![]
+        };
+
         let _push_guard = sh.push_dir(afs::crate_dir("dashboard"));
-        cmd!(sh, "cargo build {common_flags_ref...}").run().unwrap();
+        cmd!(
+            sh,
+            "cargo build {common_flags_ref...} {slice_stream_flag...}"
+        )
+        .run()
+        .unwrap();
 
         sh.copy_file(
             artifacts_dir.join(afs::exec_fname("alvr_dashboard")),
@@ -265,8 +378,18 @@ pub fn build_launcher(profile: Profile, reproducible: bool) {
     .unwrap();
 }
 
-fn build_android_lib_impl(dir_name: &str, profile: Profile, link_stdcpp: bool, all_targets: bool) {
+fn build_android_lib_impl(
+    dir_name: &str,
+    profile: Profile,
+    link_stdcpp: bool,
+    all_targets: bool,
+    slice_stream_gpl: bool,
+) {
     let sh = Shell::new().unwrap();
+
+    if slice_stream_gpl {
+        ensure_slice_stream_submodule();
+    }
 
     let mut ndk_flags = vec!["--no-strip", "-p", "28", "-t", "arm64-v8a"];
 
@@ -286,6 +409,10 @@ fn build_android_lib_impl(dir_name: &str, profile: Profile, link_stdcpp: bool, a
     if !link_stdcpp {
         rust_flags.push("--no-default-features");
     }
+    if slice_stream_gpl {
+        rust_flags.push("--features");
+        rust_flags.push("slice-stream-gpl");
+    }
     let rust_flags_ref = &rust_flags;
 
     let build_dir = afs::build_dir().join(format!("alvr_{dir_name}"));
@@ -303,16 +430,35 @@ fn build_android_lib_impl(dir_name: &str, profile: Profile, link_stdcpp: bool, a
     cmd!(sh, "cbindgen --output {out}").run().unwrap();
 }
 
-pub fn build_android_client_core_lib(profile: Profile, link_stdcpp: bool, all_targets: bool) {
-    build_android_lib_impl("client_core", profile, link_stdcpp, all_targets)
+pub fn build_android_client_core_lib(
+    profile: Profile,
+    link_stdcpp: bool,
+    all_targets: bool,
+    slice_stream_gpl: bool,
+) {
+    build_android_lib_impl(
+        "client_core",
+        profile,
+        link_stdcpp,
+        all_targets,
+        slice_stream_gpl,
+    )
 }
 
-pub fn build_android_client_openxr_lib(profile: Profile, link_stdcpp: bool) {
-    build_android_lib_impl("client_openxr", profile, link_stdcpp, false)
+pub fn build_android_client_openxr_lib(
+    profile: Profile,
+    link_stdcpp: bool,
+    slice_stream_gpl: bool,
+) {
+    build_android_lib_impl("client_openxr", profile, link_stdcpp, false, slice_stream_gpl)
 }
 
-pub fn build_android_client(profile: Profile) {
+pub fn build_android_client(profile: Profile, slice_stream_gpl: bool) {
     let sh = Shell::new().unwrap();
+
+    if slice_stream_gpl {
+        ensure_slice_stream_submodule();
+    }
 
     let mut flags = vec![];
     match profile {
@@ -322,6 +468,10 @@ pub fn build_android_client(profile: Profile) {
         }
         Profile::Release => flags.push("--release"),
         Profile::Debug => (),
+    }
+    if slice_stream_gpl {
+        flags.push("--features");
+        flags.push("slice-stream-gpl");
     }
     let flags_ref = &flags;
 

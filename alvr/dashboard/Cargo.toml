@@ -5,6 +5,12 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+slice-stream-gpl = [
+    "alvr_session/slice-stream-gpl",
+    "alvr_events/slice-stream-gpl",
+]
+
 [dependencies]
 alvr_adb.workspace = true
 alvr_common.workspace = true

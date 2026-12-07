@@ -2,6 +2,10 @@
 #include "Logger.h"
 #include "Utils.h"
 #include "bindings.h"
+#ifdef ALVR_SLICE_STREAM_GPL
+#include <array>
+#include <atomic>
+#endif
 #include <mutex>
 #include <string.h>
 
@@ -115,3 +119,146 @@ void ParseFrameNals(
 
     VideoSend(targetTimestampNs, buf, len, isIdr);
 }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+namespace {
+
+void sendSliceHeaders(
+    uint8_t sliceId,
+    uint32_t encodedW,
+    uint32_t encodedH,
+    int codec,
+    unsigned char*& buf,
+    int& len,
+    int nalNum
+) {
+    unsigned char* cursor = buf;
+    int headersLen = 0;
+    int foundHeaders = -1;
+
+    while (headersLen <= len) {
+        if (headersLen + static_cast<int>(sizeof(NAL_PREFIX_4B)) > len) {
+            cursor++;
+            headersLen++;
+            continue;
+        }
+        int8_t prefixSize = getNalPrefixSize(cursor);
+        if (prefixSize == -1) {
+            cursor++;
+            headersLen++;
+            continue;
+        }
+        foundHeaders++;
+        if (foundHeaders == nalNum) {
+            break;
+        }
+        headersLen += prefixSize;
+        cursor += prefixSize;
+    }
+
+    if (foundHeaders != nalNum) {
+        return;
+    }
+
+    SetSliceVideoConfigNals(
+        sliceId, reinterpret_cast<const uint8_t*>(buf), headersLen, codec, encodedW, encodedH
+    );
+
+    buf = cursor;
+    len -= headersLen;
+}
+
+void processSliceH264Nals(
+    uint8_t sliceId, uint32_t encodedW, uint32_t encodedH, unsigned char*& buf, int& len
+) {
+    int8_t prefixSize = getNalPrefixSize(buf);
+    if (prefixSize < 0 || prefixSize >= len) {
+        return;
+    }
+    unsigned char nalType = buf[prefixSize] & 0x1F;
+
+    if (nalType == H264_NAL_TYPE_AUD && len > prefixSize * 2 + 2) {
+        buf += prefixSize + 2;
+        len -= prefixSize + 2;
+        prefixSize = getNalPrefixSize(buf);
+        if (prefixSize < 0 || prefixSize >= len) {
+            return;
+        }
+        nalType = buf[prefixSize] & 0x1F;
+    }
+    if (nalType == H264_NAL_TYPE_SPS) {
+        sendSliceHeaders(sliceId, encodedW, encodedH, ALVR_CODEC_H264, buf, len, 2);
+    }
+}
+
+void processSliceHevcNals(
+    uint8_t sliceId, uint32_t encodedW, uint32_t encodedH, unsigned char*& buf, int& len
+) {
+    int8_t prefixSize = getNalPrefixSize(buf);
+    if (prefixSize < 0 || prefixSize >= len) {
+        return;
+    }
+    unsigned char nalType = (buf[prefixSize] >> 1) & 0x3F;
+
+    if (nalType == HEVC_NAL_TYPE_AUD && len > prefixSize * 2 + 3) {
+        buf += prefixSize + 3;
+        len -= prefixSize + 3;
+        prefixSize = getNalPrefixSize(buf);
+        if (prefixSize < 0 || prefixSize >= len) {
+            return;
+        }
+        nalType = (buf[prefixSize] >> 1) & 0x3F;
+    }
+    if (nalType == HEVC_NAL_TYPE_VPS) {
+        sendSliceHeaders(sliceId, encodedW, encodedH, ALVR_CODEC_HEVC, buf, len, 3);
+    }
+}
+
+} // namespace
+
+void ParseSliceFrameNals(
+    uint8_t sliceId,
+    uint8_t sliceCount,
+    uint64_t frameIndex,
+    uint32_t encodedW,
+    uint32_t encodedH,
+    int codec,
+    unsigned char* buf,
+    int len,
+    unsigned long long targetTimestampNs,
+    bool isIdr,
+    uint32_t encodeDoneOffsetUs
+) {
+    // Per-slice atomic flag eliminates the race of stock NalParsing's global static bool.
+    static std::array<std::atomic<bool>, ALVR_SLICE_MAX_COUNT> av1GotFrame {};
+
+    if (!buf || len < static_cast<int>(sizeof(NAL_PREFIX_4B)) || sliceId >= ALVR_SLICE_MAX_COUNT) {
+        return;
+    }
+
+    if (codec == ALVR_CODEC_H264) {
+        processSliceH264Nals(sliceId, encodedW, encodedH, buf, len);
+    } else if (codec == ALVR_CODEC_HEVC) {
+        processSliceHevcNals(sliceId, encodedW, encodedH, buf, len);
+    } else if (codec == ALVR_CODEC_AV1) {
+        bool expected = false;
+        if (isIdr || av1GotFrame[sliceId].compare_exchange_strong(expected, true)) {
+            av1GotFrame[sliceId].store(true, std::memory_order_relaxed);
+            SetSliceVideoConfigNals(sliceId, nullptr, 0, codec, encodedW, encodedH);
+        }
+    }
+
+    if (len > 0) {
+        VideoSendSlice(
+            targetTimestampNs,
+            frameIndex,
+            sliceId,
+            sliceCount,
+            isIdr,
+            encodeDoneOffsetUs,
+            reinterpret_cast<const uint8_t*>(buf),
+            len
+        );
+    }
+}
+#endif

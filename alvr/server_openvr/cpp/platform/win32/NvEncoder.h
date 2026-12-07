@@ -126,6 +126,41 @@ public:
     */
     virtual void EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams = nullptr);
 
+#ifdef ALVR_SLICE_STREAM_GPL
+    /**
+     * Split-phase encode for multi-slice concurrency (Rev #1): holds `submitMutex` ONLY around
+     * microsecond D3D11 MapResources/DoEncode and UnmapInputResource calls, leaving hardware wait,
+     * bitstream lock/copy, and unlock completely lock-free across parallel slice worker threads.
+     */
+    void EncodeFrameSplit(
+        std::vector<std::vector<uint8_t>>& vPacket,
+        NV_ENC_PIC_PARAMS* pPicParams,
+        std::mutex* submitMutex
+    );
+
+    /**
+     * Explicit-slot split-phase encode for zero-double-copy multi-slice NVENC: encodes the
+     * already-populated registered input surface at `slotIndex % m_nEncoderBuffer` with
+     * zero output delay (`m_nOutputDelay == 0`).
+     */
+    void EncodeFrameSplitSlot(
+        std::vector<std::vector<uint8_t>>& vPacket,
+        NV_ENC_PIC_PARAMS* pPicParams,
+        std::mutex* submitMutex,
+        uint32_t slotIndex
+    );
+
+    void SetMinSliceRingBuffers(uint32_t count) { m_minSliceRingBuffers = count; }
+    bool IsZeroOutputDelay() const { return m_nOutputDelay == 0; }
+    void* GetInputFramePtr(uint32_t slotIndex) const {
+        return !m_vInputFrames.empty()
+            ? m_vInputFrames[slotIndex % m_vInputFrames.size()].inputPtr
+            : nullptr;
+    }
+
+    bool IsAsyncEncodeEnabled() const { return m_initializeParams.enableEncodeAsync != 0; }
+#endif
+
     /**
     *  @brief  This function to flush the encoder queue.
     *  The encoder might be queuing frames for B picture encoding or lookahead;
@@ -445,4 +480,7 @@ private:
     uint32_t m_nMaxEncodeWidth = 0;
     uint32_t m_nMaxEncodeHeight = 0;
     void* m_hModule = nullptr;
+#ifdef ALVR_SLICE_STREAM_GPL
+    uint32_t m_minSliceRingBuffers = 0;
+#endif
 };

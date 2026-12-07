@@ -120,6 +120,24 @@ fn main() {
     #[cfg(feature = "gpl")]
     build.define("ALVR_GPL", None);
 
+    #[cfg(feature = "slice-stream-gpl")]
+    let slice_stream_dir = {
+        let dir = alvr_filesystem::workspace_dir().join("alvr-modules");
+        assert!(
+            dir.join("Cargo.toml").exists(),
+            "Missing submodule: run 'git submodule update --init alvr-modules'"
+        );
+        build.define("ALVR_SLICE_STREAM_GPL", None);
+        build.include(dir.join("cpp/include"));
+        build.file(dir.join("cpp/server/slice_idr_state.cpp"));
+        if platform_name == "windows" {
+            build.file(dir.join("cpp/server/win32_slice_encoder_pool.cpp"));
+        } else if platform_name == "linux" {
+            build.file(dir.join("cpp/server/linux_slice_encoder_pool.cpp"));
+        }
+        dir
+    };
+
     if platform_name == "windows" {
         let vpl_path = alvr_filesystem::deps_dir().join("windows/libvpl/alvr_build");
         let vpl_include_path = vpl_path.join("include");
@@ -211,10 +229,23 @@ fn main() {
         }
     }
 
-    bindgen::builder()
+    #[allow(unused_mut)]
+    let mut bindgen_builder = bindgen::builder()
         .clang_arg("-xc++")
         .header("cpp/alvr_server/bindings.h")
-        .derive_default(true)
+        .derive_default(true);
+
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        bindgen_builder = bindgen_builder
+            .clang_arg("-DALVR_SLICE_STREAM_GPL")
+            .clang_arg(format!(
+                "-I{}",
+                slice_stream_dir.join("cpp/include").to_string_lossy()
+            ));
+    }
+
+    bindgen_builder
         .generate()
         .unwrap()
         .write_to_file(out_dir.join("bindings.rs"))
@@ -253,6 +284,22 @@ fn main() {
 
     for path in cpp_paths {
         println!("cargo:rerun-if-changed={}", path.to_string_lossy());
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        for rel in [
+            "cpp/include/alvr_slice_stream_capi.h",
+            "cpp/include/slice_encoder_pool.hpp",
+            "cpp/server/slice_idr_state.cpp",
+            "cpp/server/win32_slice_encoder_pool.cpp",
+            "cpp/server/linux_slice_encoder_pool.cpp",
+        ] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                slice_stream_dir.join(rel).to_string_lossy()
+            );
+        }
     }
 
     for path in walkdir::WalkDir::new(alvr_filesystem::workspace_dir().join("openvr/headers"))

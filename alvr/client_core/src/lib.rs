@@ -17,6 +17,9 @@ mod audio;
 
 pub mod video_decoder;
 
+#[cfg(feature = "slice-stream-gpl")]
+pub use alvr_slice_stream;
+
 use alvr_common::{
     ConnectionState, LifecycleState, ViewParams, dbg_client_core, error,
     glam::{UVec2, Vec2},
@@ -27,6 +30,8 @@ use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientControlPacket, ClientStreamConfig, RealTimeConfig, TrackingData,
 };
 use alvr_session::CodecType;
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_slice_stream::{SliceClientCapabilities, SliceColorSpace, SliceIdrRequestReason};
 use alvr_system_info::Platform;
 use connection::{ConnectionContext, DecoderCallback};
 use std::{
@@ -54,6 +59,15 @@ pub enum ClientCoreEvent {
         codec: CodecType,
         config_nal: Vec<u8>,
     },
+    #[cfg(feature = "slice-stream-gpl")]
+    SliceDecoderConfig {
+        slice_id: u8,
+        codec: CodecType,
+        config_nal: Vec<u8>,
+        encoded_width: u32,
+        encoded_height: u32,
+        color_space: SliceColorSpace,
+    },
     RealTimeConfig(RealTimeConfig),
 }
 
@@ -71,6 +85,8 @@ pub struct ClientCapabilities {
     pub prefer_10bit: bool,
     pub preferred_encoding_gamma: f32,
     pub prefer_hdr: bool,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_capabilities: Option<SliceClientCapabilities>,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +165,9 @@ impl ClientCoreContext {
     pub fn pause(&self) {
         dbg_client_core!("pause");
 
-        alvr_system_info::release_usb_ncm();
+        // Keep the USB NCM NetworkCallback alive across brief pause/sleep to avoid
+        // re-enumeration; full release happens on Drop (app exit).
+        alvr_system_info::pause_usb_ncm();
 
         let mut connection_state_lock = self.connection_context.state.write();
 
@@ -278,6 +296,73 @@ impl ClientCoreContext {
         }
     }
 
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn set_slice_decoder_input_callback(&self, slice_id: u8, callback: Box<DecoderCallback>) {
+        dbg_client_core!("set_slice_decoder_input_callback");
+
+        if let Some(slot) = self
+            .connection_context
+            .slice_decoder_callbacks
+            .get(usize::from(slice_id))
+        {
+            *slot.lock() = Some(callback);
+            connection::send_slice_idr_request(
+                &self.connection_context,
+                1u32 << slice_id,
+                SliceIdrRequestReason::InitialSync,
+                0,
+            );
+        }
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn request_slice_idr(
+        &self,
+        slice_mask: u32,
+        reason: SliceIdrRequestReason,
+        last_good_timestamp_ns: u64,
+    ) {
+        connection::send_slice_idr_request(
+            &self.connection_context,
+            slice_mask,
+            reason,
+            last_good_timestamp_ns,
+        );
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_decoded(
+        &self,
+        timestamp: Duration,
+        slice_id: u8,
+        frame_completed: bool,
+    ) {
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_slice_decoded(timestamp, slice_id, frame_completed);
+        }
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_compositor_start(
+        &self,
+        timestamp: Duration,
+        decoded_mask: u32,
+        carried_over_mask: u32,
+    ) -> Option<VideoFrameMetadata> {
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_slice_compositor_start(timestamp, decoded_mask, carried_over_mask);
+        }
+
+        self.connection_context
+            .video_frame_metadata_queue
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|(frame_timestamp, metadata)| {
+                (*frame_timestamp == timestamp).then_some(*metadata)
+            })
+    }
+
     pub fn report_frame_decoded(&self, timestamp: Duration) {
         dbg_client_core!("report_frame_decoded");
 
@@ -324,6 +409,13 @@ impl ClientCoreContext {
                 } else {
                     warn!("Statistics summary not ready!");
                 }
+            }
+
+            #[cfg(feature = "slice-stream-gpl")]
+            if let Some(slice_sender) = &mut *self.connection_context.slice_telemetry_sender.lock()
+                && let Some(slice_stats) = stats.slice_summary(timestamp)
+            {
+                slice_sender.send_header(&slice_stats).ok();
             }
         }
     }

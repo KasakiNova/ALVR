@@ -225,6 +225,7 @@ dependencies = [
  "alvr_graphics",
  "alvr_packets",
  "alvr_session",
+ "alvr_slice_stream",
  "alvr_sockets",
  "alvr_system_info",
  "android_logger",
@@ -324,6 +325,7 @@ dependencies = [
  "alvr_common",
  "alvr_packets",
  "alvr_session",
+ "alvr_slice_stream",
  "serde",
  "serde_json",
 ]
@@ -342,6 +344,7 @@ version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
  "alvr_session",
+ "alvr_slice_stream",
  "glow",
  "glyph_brush_layout",
  "khronos-egl",
@@ -386,6 +389,7 @@ version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
  "alvr_session",
+ "alvr_slice_stream",
  "regex",
  "serde",
  "serde_json",
@@ -403,6 +407,7 @@ dependencies = [
  "alvr_packets",
  "alvr_server_io",
  "alvr_session",
+ "alvr_slice_stream",
  "alvr_sockets",
  "ash",
  "axum",
@@ -418,6 +423,7 @@ dependencies = [
  "sysinfo",
  "tokio",
  "tower-http",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -445,6 +451,7 @@ dependencies = [
  "alvr_server_core",
  "alvr_server_io",
  "alvr_session",
+ "alvr_slice_stream",
  "bindgen",
  "cc",
  "pkg-config",
@@ -465,6 +472,14 @@ dependencies = [
  "serde",
  "serde_json",
  "settings-schema",
+]
+
+[[package]]
+name = "alvr_slice_stream"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

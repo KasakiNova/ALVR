@@ -3,7 +3,10 @@ use crate::{
     ServerNegotiatedStreamingConfig,
     bitrate::BitrateManager,
     input_mapping::ButtonMappingManager,
-    sockets::WelcomeSocket,
+    sockets::{
+        DiscoveredClient, DiscoveredEndpoint, HostUsbNcmSnapshot, WelcomeSocket,
+        query_host_usb_ncm_adapters,
+    },
     statistics::StatisticsManager,
     tracking::{self, TrackingManager},
 };
@@ -25,6 +28,25 @@ use alvr_packets::{
     RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, VIDEO,
     VideoPacketHeader,
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_common::ViewParams;
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_packets::{VIDEO_SLICE_STREAM_ID_BASE, VIDEO_SLICE_TELEMETRY_STREAM_ID};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_session::{SliceStreamAssemblyPolicy, SliceStreamLayoutMode};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_slice_stream::{
+    DEFAULT_URGENT_BITRATE_COOLDOWN_US, MAX_SLICES, SLICE_CONTROL_MAGIC, SLICE_PROTOCOL_VERSION,
+    SliceAssemblyPolicy, SliceClientFrameMetrics, SliceColorSpace, SliceControlMessage,
+    SliceFrameMeta, SliceFrameTelemetry, SliceLayoutMode, SlicePlanRequest, SlicePlanner,
+    SliceStreamConfig, SliceTelemetryJoiner, SliceVideoPacketHeader, TelemetryConfig,
+    active_mask_for_count,
+    layout::{DEFAULT_MAX_ENCODED_DIM, DEFAULT_MIN_ENCODED_DIM},
+    protocol::{
+        LAYOUT_FLAG_HORIZONTAL_STRIPS, LAYOUT_FLAG_SPLIT_EYE, LAYOUT_FLAG_TILE_GRID_2D,
+        SliceViewParams,
+    },
+};
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
     SocketTransport, SteamvrHmdInitConfig,
@@ -44,6 +66,207 @@ use std::{
 };
 
 const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+// Per Meta Horizon OS Direct USB Networking docs, ConnectivityManager.requestNetwork(TRANSPORT_USB)
+// drops pending requests after 30s (`onUnavailable`). Hold Wi-Fi fallback for that full window
+// whenever a Quest explicitly advertises `ncm_pending=1`.
+const USB_NCM_CLIENT_PENDING_GRACE: Duration = Duration::from_secs(30);
+// When the host OS reports a present USB NCM adapter, or a client advertises `ncm_addrs` / an NCM
+// endpoint failed transiently during IPv6 DAD, defer Wi-Fi fallback while link-local addressing
+// and mDNS resolution settle.
+const USB_NCM_HOST_ADAPTER_GRACE: Duration = Duration::from_secs(12);
+const USB_NCM_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsbNcmWaitReason {
+    ClientPending,
+    HostBringingUp,
+}
+
+impl UsbNcmWaitReason {
+    fn grace_duration(self) -> Duration {
+        match self {
+            Self::ClientPending => USB_NCM_CLIENT_PENDING_GRACE,
+            Self::HostBringingUp => USB_NCM_HOST_ADAPTER_GRACE,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::ClientPending => "client USB NCM initialization / Horizon OS consent",
+            Self::HostBringingUp => "host USB NCM adapter bring-up / link-local resolution",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UsbNcmSignals {
+    client_usb_ncm_pending: bool,
+    client_advertises_usb_ncm: bool,
+    host_usb_ncm_present: bool,
+    has_usb_ncm_endpoints: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WirelessDeferDecision {
+    AllowWireless,
+    DeferWireless {
+        reason: UsbNcmWaitReason,
+        started_wait: bool,
+    },
+    TimedOutFallback {
+        reason: UsbNcmWaitReason,
+        waited: Duration,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsbNcmArbiterState {
+    Idle,
+    Waiting {
+        started_at: Instant,
+        deadline: Instant,
+        reason: UsbNcmWaitReason,
+    },
+    TimedOut {
+        reason: UsbNcmWaitReason,
+    },
+}
+
+struct UsbNcmArbiter {
+    state: UsbNcmArbiterState,
+    prev_signals: UsbNcmSignals,
+}
+
+impl Default for UsbNcmArbiter {
+    fn default() -> Self {
+        Self {
+            state: UsbNcmArbiterState::Idle,
+            prev_signals: UsbNcmSignals::default(),
+        }
+    }
+}
+
+impl UsbNcmArbiter {
+    fn reset(&mut self) {
+        self.state = UsbNcmArbiterState::Idle;
+        self.prev_signals = UsbNcmSignals::default();
+    }
+
+    fn evaluate(&mut self, now: Instant, signals: UsbNcmSignals) -> WirelessDeferDecision {
+        let prev = self.prev_signals;
+        self.prev_signals = signals;
+
+        let host_rising = !prev.host_usb_ncm_present && signals.host_usb_ncm_present;
+        let client_pending_rising = !prev.client_usb_ncm_pending && signals.client_usb_ncm_pending;
+        let advertises_rising = !prev.client_advertises_usb_ncm && signals.client_advertises_usb_ncm;
+        let endpoints_rising = !prev.has_usb_ncm_endpoints && signals.has_usb_ncm_endpoints;
+        let any_wake_rising =
+            host_rising || client_pending_rising || advertises_rising || endpoints_rising;
+
+        let desired_reason = if signals.client_usb_ncm_pending {
+            Some(UsbNcmWaitReason::ClientPending)
+        } else if signals.client_advertises_usb_ncm
+            || signals.host_usb_ncm_present
+            || signals.has_usb_ncm_endpoints
+        {
+            Some(UsbNcmWaitReason::HostBringingUp)
+        } else {
+            None
+        };
+
+        let Some(reason) = desired_reason else {
+            self.state = UsbNcmArbiterState::Idle;
+            return WirelessDeferDecision::AllowWireless;
+        };
+
+        match self.state {
+            UsbNcmArbiterState::Idle => {
+                self.state = UsbNcmArbiterState::Waiting {
+                    started_at: now,
+                    deadline: now + reason.grace_duration(),
+                    reason,
+                };
+                WirelessDeferDecision::DeferWireless {
+                    reason,
+                    started_wait: true,
+                }
+            }
+            UsbNcmArbiterState::Waiting {
+                started_at,
+                mut deadline,
+                reason: prev_reason,
+            } => {
+                if client_pending_rising
+                    || (prev_reason == UsbNcmWaitReason::HostBringingUp
+                        && reason == UsbNcmWaitReason::ClientPending)
+                {
+                    deadline = deadline.max(now + reason.grace_duration());
+                } else if prev_reason == UsbNcmWaitReason::ClientPending
+                    && reason == UsbNcmWaitReason::HostBringingUp
+                {
+                    // Client finished Horizon OS consent and brought up USB NCM; give the host
+                    // OS a full adapter bring-up window to enumerate UsbNcm and resolve mDNS.
+                    deadline = deadline.max(now + USB_NCM_HOST_ADAPTER_GRACE);
+                }
+
+                if now >= deadline {
+                    self.state = UsbNcmArbiterState::TimedOut { reason };
+                    WirelessDeferDecision::TimedOutFallback {
+                        reason,
+                        waited: now.saturating_duration_since(started_at),
+                    }
+                } else {
+                    self.state = UsbNcmArbiterState::Waiting {
+                        started_at,
+                        deadline,
+                        reason,
+                    };
+                    WirelessDeferDecision::DeferWireless {
+                        reason,
+                        started_wait: false,
+                    }
+                }
+            }
+            UsbNcmArbiterState::TimedOut {
+                reason: timed_out_reason,
+            } => {
+                if any_wake_rising
+                    || (timed_out_reason == UsbNcmWaitReason::HostBringingUp
+                        && reason == UsbNcmWaitReason::ClientPending)
+                {
+                    self.state = UsbNcmArbiterState::Waiting {
+                        started_at: now,
+                        deadline: now + reason.grace_duration(),
+                        reason,
+                    };
+                    WirelessDeferDecision::DeferWireless {
+                        reason,
+                        started_wait: true,
+                    }
+                } else {
+                    WirelessDeferDecision::AllowWireless
+                }
+            }
+        }
+    }
+}
+
+fn filter_wireless_candidate_endpoints(
+    endpoints: Vec<DiscoveredEndpoint>,
+    enable_usb_ncm: bool,
+    wired_enabled: bool,
+) -> Vec<DiscoveredEndpoint> {
+    endpoints
+        .into_iter()
+        .filter(|ep| {
+            if wired_enabled {
+                !ep.is_usb_ncm
+            } else {
+                enable_usb_ncm || !ep.is_usb_ncm
+            }
+        })
+        .collect()
+}
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -53,6 +276,223 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 pub struct VideoPacket {
     pub header: VideoPacketHeader,
     pub payload: Vec<u8>,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub struct SliceVideoPacket {
+    pub header: SliceVideoPacketHeader,
+    pub global_view_params: [ViewParams; 2],
+    pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
+    pub payload: Vec<u8>,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn to_slice_view_params(vp: &ViewParams) -> SliceViewParams {
+    SliceViewParams {
+        orientation: vp.pose.orientation.to_array(),
+        position: vp.pose.position.to_array(),
+        fov: [vp.fov.left, vp.fov.right, vp.fov.up, vp.fov.down],
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn negotiate_slice_stream_config(
+    settings: &Settings,
+    streaming_caps: &alvr_packets::VideoStreamingCapabilities,
+    transcoding_view_resolution: UVec2,
+    foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    codec: CodecType,
+    enable_hdr: bool,
+) -> Option<SliceStreamConfig> {
+    let Switch::Enabled(slice_settings) = &settings.video.slice_stream else {
+        info!("[slice-stream] Disabled by server settings; using stock single-stream video");
+        return None;
+    };
+
+    let client_caps = match streaming_caps.ext() {
+        Ok(ext) => match ext.slice_stream {
+            Some(caps) => caps,
+            None => {
+                info!(
+                    "[slice-stream] Disabled: client did not advertise slice_stream capabilities; falling back to single-stream"
+                );
+                return None;
+            }
+        },
+        Err(e) => {
+            warn!(
+                "[slice-stream] Disabled: failed to parse client capabilities ext_str ({e}); falling back to single-stream"
+            );
+            return None;
+        }
+    };
+
+    if client_caps.protocol_version != SLICE_PROTOCOL_VERSION {
+        warn!(
+            "[slice-stream] Disabled: protocol version mismatch (client={}, server={})",
+            client_caps.protocol_version, SLICE_PROTOCOL_VERSION
+        );
+        return None;
+    }
+
+    let max_codec_decoders = match codec {
+        CodecType::AV1 => client_caps.max_concurrent_av1_decoders,
+        CodecType::H264 | CodecType::Hevc => client_caps.max_concurrent_decoders,
+    };
+    let max_slices = max_codec_decoders
+        .min(client_caps.max_slices)
+        .min(MAX_SLICES as u8);
+    if max_slices < 2 {
+        warn!(
+            "[slice-stream] Disabled: client supports only {max_codec_decoders} concurrent decoder(s) for {codec:?} (max_slices={}); falling back to single-stream",
+            client_caps.max_slices
+        );
+        return None;
+    }
+
+    let eye_res = foveated_encoding
+        .map_or(transcoding_view_resolution, |f| {
+            UVec2::from_array(f.encoded_view_resolution)
+        });
+    let frame_width = eye_res.x * 2;
+    let frame_height = eye_res.y;
+
+    let align_px = match codec {
+        CodecType::H264 => 16,
+        CodecType::Hevc => 32,
+        CodecType::AV1 => 64,
+    };
+
+    let desired_slices = slice_settings.slice_count.clamp(2, max_slices);
+    let flags = client_caps.supported_layouts;
+    let supports_split_eye = (flags & LAYOUT_FLAG_SPLIT_EYE) != 0;
+    let supports_h_strips = (flags & LAYOUT_FLAG_HORIZONTAL_STRIPS) != 0;
+    let supports_grid = (flags & LAYOUT_FLAG_TILE_GRID_2D) != 0;
+
+    let (mode, cols, rows) = match slice_settings.layout_mode {
+        SliceStreamLayoutMode::EyeSplit2 if supports_split_eye => {
+            (SliceLayoutMode::EyeSplit2, 1, 1)
+        }
+        SliceStreamLayoutMode::FullFrameHorizontalStrips if supports_h_strips => {
+            (SliceLayoutMode::FullFrameHorizontalStrips, 1, desired_slices)
+        }
+        SliceStreamLayoutMode::PerEyeHorizontalStrips if supports_h_strips => {
+            let rows_per_eye = (desired_slices / 2).max(1);
+            if rows_per_eye <= 1 && supports_split_eye {
+                (SliceLayoutMode::EyeSplit2, 1, 1)
+            } else {
+                (SliceLayoutMode::PerEyeHorizontalStrips, 1, rows_per_eye)
+            }
+        }
+        SliceStreamLayoutMode::PerEyeTileGrid if supports_grid => {
+            let per_eye = (desired_slices / 2).max(1);
+            if per_eye >= 4 {
+                (SliceLayoutMode::PerEyeTileGrid, 2, 2)
+            } else if per_eye >= 2 {
+                (SliceLayoutMode::PerEyeTileGrid, 1, 2)
+            } else {
+                (SliceLayoutMode::EyeSplit2, 1, 1)
+            }
+        }
+        requested => {
+            if supports_split_eye {
+                warn!(
+                    "[slice-stream] Client does not support layout {:?} (flags=0x{flags:x}); falling back to EyeSplit2",
+                    requested
+                );
+                (SliceLayoutMode::EyeSplit2, 1, 1)
+            } else if supports_h_strips {
+                warn!(
+                    "[slice-stream] Client does not support layout {:?} (flags=0x{flags:x}); falling back to FullFrameHorizontalStrips",
+                    requested
+                );
+                (SliceLayoutMode::FullFrameHorizontalStrips, 1, desired_slices)
+            } else {
+                warn!(
+                    "[slice-stream] Disabled: client advertised no compatible slice layouts (flags=0x{flags:x})"
+                );
+                return None;
+            }
+        }
+    };
+
+    let overlap_px = if client_caps.supports_overlap_feathering
+        && !matches!(mode, SliceLayoutMode::EyeSplit2)
+    {
+        slice_settings.overlap_px
+    } else {
+        0
+    };
+    let feather_px = if client_caps.supports_overlap_feathering {
+        slice_settings.feather_px.min(overlap_px)
+    } else {
+        0
+    };
+
+    let plan_req = SlicePlanRequest {
+        frame_width,
+        frame_height,
+        mode,
+        cols,
+        rows,
+        align_px,
+        overlap_px,
+        min_encoded_width: DEFAULT_MIN_ENCODED_DIM,
+        min_encoded_height: DEFAULT_MIN_ENCODED_DIM,
+        max_encoded_width: DEFAULT_MAX_ENCODED_DIM,
+        max_encoded_height: DEFAULT_MAX_ENCODED_DIM,
+    };
+
+    let slices = match SlicePlanner::plan(&plan_req) {
+        Ok(slices) => slices,
+        Err(e) => {
+            warn!(
+                "[slice-stream] Disabled: layout planning failed ({e}); falling back to single-stream"
+            );
+            return None;
+        }
+    };
+
+    let color_space = if enable_hdr {
+        SliceColorSpace::Bt2020PqFull
+    } else {
+        SliceColorSpace::Bt709Full
+    };
+    let assembly_policy = match slice_settings.assembly_policy {
+        SliceStreamAssemblyPolicy::StrictAtomic => SliceAssemblyPolicy::StrictAtomic,
+        SliceStreamAssemblyPolicy::PartialCarryover => SliceAssemblyPolicy::PartialCarryover,
+    };
+
+    let cfg = SliceStreamConfig {
+        protocol_version: SLICE_PROTOCOL_VERSION,
+        stream_id_base: VIDEO_SLICE_STREAM_ID_BASE,
+        slice_count: slices.len() as u8,
+        color_space,
+        feather_px,
+        assembly_policy,
+        slices,
+    };
+
+    if let Err(e) = cfg.validate() {
+        warn!("[slice-stream] Disabled: invalid negotiated config ({e})");
+        return None;
+    }
+
+    info!(
+        "[slice-stream] Negotiated {} slices (mode={:?}, frame={}x{}, align={}px, overlap={}px, feather={}px, codec={:?}, stream_ids={}..{})",
+        cfg.slice_count,
+        mode,
+        frame_width,
+        frame_height,
+        align_px,
+        overlap_px,
+        feather_px,
+        codec,
+        cfg.stream_id_base,
+        cfg.stream_id_base + u16::from(cfg.slice_count)
+    );
+
+    Some(cfg)
 }
 
 fn align32(value: f32) -> u32 {
@@ -267,6 +707,21 @@ pub fn compute_restart_settings_hash(
     // Misc
     settings.connection.minimum_idr_interval_ms.hash(&mut h);
     settings.video.bitrate.image_corruption_fix.hash(&mut h);
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        if let Switch::Enabled(slice_cfg) = &settings.video.slice_stream {
+            true.hash(&mut h);
+            (slice_cfg.layout_mode as u8).hash(&mut h);
+            slice_cfg.slice_count.hash(&mut h);
+            slice_cfg.overlap_px.hash(&mut h);
+            slice_cfg.feather_px.hash(&mut h);
+            (slice_cfg.assembly_policy as u8).hash(&mut h);
+            slice_cfg.adaptive_bitrate_alpha.to_bits().hash(&mut h);
+            slice_cfg.urgent_bitrate_cooldown_ms.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+    }
     // Debug groups
     dbg.server_impl.hash(&mut h);
     dbg.client_impl.hash(&mut h);
@@ -296,6 +751,7 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
 
     let mut wired_connection = None;
     let mut active_usb_ncm_source_hostname: Option<String> = None;
+    let mut usb_ncm_arbiter = UsbNcmArbiter::default();
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         let (enable_usb_ncm, discovery_config) = {
@@ -319,9 +775,15 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             active_usb_ncm_source_hostname = None;
         }
 
-        let discovered_clients =
+        let host_usb_ncm = if enable_usb_ncm && wired_enabled {
+            query_host_usb_ncm_adapters()
+        } else {
+            HostUsbNcmSnapshot::default()
+        };
+
+        let discovered_clients: HashMap<String, DiscoveredClient> =
             if (enable_usb_ncm && wired_enabled) || matches!(discovery_config, Switch::Enabled(_)) {
-                match welcome_socket.recv_all() {
+                match welcome_socket.recv_all(&host_usb_ncm) {
                     Ok(clients) => clients,
                     Err(e) => {
                         warn!("mDNS listening error: {e:?}");
@@ -342,10 +804,12 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             if wired_disconnected {
                 let mut usb_ncm_targets = Vec::new();
                 let mut usb_ncm_addr_to_source = HashMap::new();
+                let mut client_usb_ncm_pending = false;
+                let mut client_advertises_usb_ncm = false;
                 {
                     let session_manager_lock = SESSION_MANAGER.read();
                     let client_list = session_manager_lock.client_list();
-                    for (source_hostname, endpoints) in &discovered_clients {
+                    for (source_hostname, client) in &discovered_clients {
                         let source_active = client_list
                             .get(source_hostname)
                             .is_some_and(|c| c.connection_state != ConnectionState::Disconnected);
@@ -353,7 +817,10 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                             continue;
                         }
 
-                        for ep in endpoints.iter().filter(|ep| ep.is_usb_ncm) {
+                        client_usb_ncm_pending |= client.usb_ncm_pending;
+                        client_advertises_usb_ncm |= client.advertises_usb_ncm;
+
+                        for ep in client.endpoints.iter().filter(|ep| ep.is_usb_ncm) {
                             usb_ncm_targets.push((ep.addr, WIRED_CLIENT_HOSTNAME.to_owned()));
                             usb_ncm_addr_to_source
                                 .entry(alvr_sockets::canonicalize_socket_addr(ep.addr))
@@ -366,16 +833,53 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                     && let Ok(connected_addr) = try_connect(
                         Arc::clone(&ctx),
                         Arc::clone(&lifecycle_state),
-                        usb_ncm_targets,
+                        usb_ncm_targets.clone(),
                     )
                 {
                     active_usb_ncm_source_hostname =
                         usb_ncm_addr_to_source.get(&connected_addr).cloned();
+                    usb_ncm_arbiter.reset();
                     thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                     continue;
                 }
+
+                match usb_ncm_arbiter.evaluate(
+                    Instant::now(),
+                    UsbNcmSignals {
+                        client_usb_ncm_pending,
+                        client_advertises_usb_ncm,
+                        host_usb_ncm_present: host_usb_ncm.has_present_adapter,
+                        has_usb_ncm_endpoints: !usb_ncm_targets.is_empty(),
+                    },
+                ) {
+                    WirelessDeferDecision::DeferWireless {
+                        reason,
+                        started_wait,
+                    } => {
+                        if started_wait {
+                            info!(
+                                "Holding Wi-Fi fallback for up to {}s while waiting on {}",
+                                reason.grace_duration().as_secs(),
+                                reason.description()
+                            );
+                        }
+                        thread::sleep(USB_NCM_WAIT_POLL_INTERVAL);
+                        continue;
+                    }
+                    WirelessDeferDecision::TimedOutFallback { reason, waited } => {
+                        warn!(
+                            "USB NCM did not become ready after {:.1}s ({}); allowing Wi-Fi fallback",
+                            waited.as_secs_f32(),
+                            reason.description()
+                        );
+                    }
+                    WirelessDeferDecision::AllowWireless => (),
+                }
+            } else {
+                usb_ncm_arbiter.reset();
             }
         } else {
+            usb_ncm_arbiter.reset();
             let mut wired_client_targets = Vec::new();
             if wired_disconnected {
                 // Make sure the wired connection is created once and kept alive
@@ -471,14 +975,18 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
         if let Switch::Enabled(config) = discovery_config {
             dbg_connection!("discovery_loop: Discovering clients");
 
-            for (client_hostname, endpoints) in discovered_clients {
+            for (client_hostname, client) in discovered_clients {
                 if active_usb_ncm_source_hostname.as_deref() == Some(client_hostname.as_str()) {
                     continue;
                 }
 
-                let candidate_targets: Vec<(SocketAddr, String)> = endpoints
+                let candidate_targets: Vec<(SocketAddr, String)> =
+                    filter_wireless_candidate_endpoints(
+                        client.endpoints,
+                        enable_usb_ncm,
+                        wired_enabled,
+                    )
                     .into_iter()
-                    .filter(|ep| enable_usb_ncm || !ep.is_usb_ncm)
                     .map(|ep| (ep.addr, client_hostname.clone()))
                     .collect();
 
@@ -896,6 +1404,16 @@ fn connection_pipeline(
             0
         };
 
+    #[cfg(feature = "slice-stream-gpl")]
+    let negotiated_slice_stream = negotiate_slice_stream_config(
+        &initial_settings,
+        &streaming_caps,
+        transcoding_view_resolution,
+        foveated_encoding,
+        codec,
+        enable_hdr,
+    );
+
     dbg_connection!("connection_pipeline: send streaming config");
     let stream_config_packet = StreamConfigPacket::new(
         session_manager_lock.session(),
@@ -908,7 +1426,10 @@ fn connection_pipeline(
             enable_hdr,
             ext_str: String::new(),
         }
-        .with_ext(NegotiatedStreamingConfigExt {}),
+        .with_ext(NegotiatedStreamingConfigExt {
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_stream: negotiated_slice_stream.clone(),
+        }),
     )
     .to_con()?;
 
@@ -1000,6 +1521,213 @@ fn connection_pipeline(
             }
         }
     });
+
+    // ---------- SLICE VIDEO & TELEMETRY STREAMS ----------
+
+    #[cfg(feature = "slice-stream-gpl")]
+    let (slice_send_threads, slice_telemetry_thread) = {
+        *ctx.slice_stream_config.lock() = negotiated_slice_stream.clone();
+        ctx.slice_decoder_config_sent_mask
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::reconcile_slice_decoder_configs(
+            &mut ctx.slice_decoder_configs.lock(),
+            negotiated_slice_stream.as_ref(),
+            codec,
+        );
+        ctx.slice_video_senders.lock().clear();
+
+        if let Some(ref slice_cfg) = negotiated_slice_stream {
+            let slice_count = slice_cfg.slice_count;
+            ctx.slice_corrupted_mask.store(
+                active_mask_for_count(slice_count),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+
+            let urgent_cooldown_us = initial_settings
+                .video
+                .slice_stream
+                .as_option()
+                .map_or(DEFAULT_URGENT_BITRATE_COOLDOWN_US, |s| {
+                    s.urgent_bitrate_cooldown_ms.saturating_mul(1_000)
+                });
+            *ctx.slice_telemetry_joiner.lock() = Some(SliceTelemetryJoiner::new(
+                slice_count,
+                TelemetryConfig {
+                    urgent_bitrate_cooldown_us: urgent_cooldown_us,
+                    ..Default::default()
+                },
+            ));
+
+            let mut send_threads = Vec::with_capacity(usize::from(slice_count));
+            let mut senders = Vec::with_capacity(usize::from(slice_count));
+            for s in 0..slice_count {
+                let stream_id = slice_cfg.stream_id_base + u16::from(s);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<SliceVideoPacket>(
+                    initial_settings.connection.max_queued_server_video_frames,
+                );
+                senders.push(tx);
+
+                let ctx_clone = Arc::clone(&ctx);
+                let streaming_clone = Arc::clone(&streaming);
+                let mut slice_sender =
+                    socket.request_stream(stream_id, preferred_transports.video);
+                send_threads.push(thread::spawn(move || {
+                    while streaming_clone.value() {
+                        let SliceVideoPacket {
+                            mut header,
+                            mut global_view_params,
+                            foveation_center_shifts,
+                            payload,
+                        } = match rx.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                            Ok(packet) => packet,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        };
+
+                        ctx_clone
+                            .tracking_manager
+                            .read()
+                            .unrecenter_view_params(&mut global_view_params);
+                        header.frame_meta = Some(SliceFrameMeta {
+                            global_view_params: [
+                                to_slice_view_params(&global_view_params[0]),
+                                to_slice_view_params(&global_view_params[1]),
+                            ],
+                            foveation_center_shifts,
+                        });
+
+                        slice_sender
+                            .send_header_with_payload(&header, &payload)
+                            .ok();
+                    }
+                }));
+            }
+            *ctx.slice_video_senders.lock() = senders;
+
+            let ctx_clone = Arc::clone(&ctx);
+            let streaming_clone = Arc::clone(&streaming);
+            let mut telemetry_receiver = socket.subscribe_to_stream::<SliceClientFrameMetrics>(
+                VIDEO_SLICE_TELEMETRY_STREAM_ID,
+                preferred_transports.statistics,
+                MAX_UNREAD_PACKETS,
+            );
+            let telemetry_thread = thread::spawn(move || {
+                let emit_telemetry_events = matches!(
+                    std::env::var("ALVR_SLICE_TELEMETRY_EVENTS").as_deref(),
+                    Ok("1" | "true" | "TRUE")
+                );
+                let mut vsync_pacer = alvr_slice_stream::SliceVsyncPacer::new(
+                    alvr_slice_stream::VsyncPacerConfig::for_refresh_rate(fps),
+                );
+                let mut csv_writer = std::env::var("ALVR_SLICE_TELEMETRY_CSV")
+                    .ok()
+                    .filter(|p| !p.trim().is_empty())
+                    .and_then(|path| {
+                        match std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&path)
+                        {
+                            Ok(file) => {
+                                let mut w = std::io::BufWriter::new(file);
+                                let _ = std::io::Write::write_all(
+                                    &mut w,
+                                    SliceFrameTelemetry::csv_header().as_bytes(),
+                                );
+                                let _ = std::io::Write::write_all(&mut w, b"\n");
+                                info!("[slice-stream] Writing telemetry CSV to {path}");
+                                Some(w)
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[slice-stream] Failed to open ALVR_SLICE_TELEMETRY_CSV={path}: {e}"
+                                );
+                                None
+                            }
+                        }
+                    });
+
+                while streaming_clone.value() {
+                    let data = match telemetry_receiver.recv(STREAMING_RECV_TIMEOUT) {
+                        Ok(pkt) => pkt,
+                        Err(ConnectionError::TryAgain(_)) => continue,
+                        Err(ConnectionError::Other(_)) => break,
+                    };
+                    let Ok(client_metrics) = data.get_header() else {
+                        break;
+                    };
+
+                    let now_us =
+                        u64::try_from(ctx_clone.slice_session_epoch.elapsed().as_micros())
+                            .unwrap_or(u64::MAX);
+                    let joined = ctx_clone
+                        .slice_telemetry_joiner
+                        .lock()
+                        .as_mut()
+                        .and_then(|joiner| joiner.join_client_metrics(&client_metrics, now_us));
+
+                    if let Some(telem) = joined {
+                        let settings = crate::settings();
+                        {
+                            let mut bm = ctx_clone.bitrate_manager.lock();
+                            bm.report_frame_latencies(
+                                &settings.video.bitrate.mode,
+                                Duration::from_nanos(telem.target_timestamp_ns),
+                                Duration::from_micros(u64::from(
+                                    telem.congestion_adjusted_network_us,
+                                )),
+                                Duration::from_micros(u64::from(
+                                    telem.effective_decoder_latency_us,
+                                )),
+                            );
+                            if telem.urgent_bitrate_update {
+                                bm.request_urgent_update();
+                            }
+                        }
+
+                        let expected_mask = active_mask_for_count(telem.slice_count);
+                        let pacer_decision = vsync_pacer.observe(
+                            alvr_slice_stream::VsyncPacerSample {
+                                assembler_queue_us: telem.assembler_queue_us,
+                                vsync_queue_us: telem.vsync_queue_us,
+                                dec_skew_us: telem.dec_skew_us,
+                                excess_rx_spread_us: telem.excess_rx_spread_us,
+                                frame_dropped_or_late: telem.carried_over_mask != 0
+                                    || (telem.decoded_mask & expected_mask) != expected_mask,
+                            },
+                        );
+                        if pacer_decision.phase_shift_us != 0
+                            && let Some(stats) = &mut *ctx_clone.statistics_manager.write()
+                        {
+                            stats.apply_vsync_phase_shift_us(pacer_decision.phase_shift_us);
+                        }
+
+                        if let Some(writer) = csv_writer.as_mut() {
+                            let row = telem.to_csv_row();
+                            let _ = std::io::Write::write_all(writer, row.as_bytes());
+                            let _ = std::io::Write::write_all(writer, b"\n");
+                        }
+
+                        if emit_telemetry_events && alvr_events::has_subscribers() {
+                            alvr_events::send_event(EventType::SliceFrameTelemetry(telem));
+                        }
+                    }
+                }
+
+                if let Some(writer) = csv_writer.as_mut() {
+                    let _ = std::io::Write::flush(writer);
+                }
+            });
+
+            (send_threads, Some(telemetry_thread))
+        } else {
+            ctx.slice_corrupted_mask
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            *ctx.slice_telemetry_joiner.lock() = None;
+            (Vec::new(), None)
+        }
+    };
 
     // Audio streams (common for all platforms)
     let mut microphone_receiver =
@@ -1225,12 +1953,18 @@ fn connection_pipeline(
                         .ok();
 
                     let settings = crate::settings();
-                    ctx.bitrate_manager.lock().report_frame_latencies(
-                        &settings.video.bitrate.mode,
-                        timestamp,
-                        reported.network_latency,
-                        decoder_latency,
-                    );
+                    #[cfg(feature = "slice-stream-gpl")]
+                    let feed_stock_bitrate = ctx.slice_stream_config.lock().is_none();
+                    #[cfg(not(feature = "slice-stream-gpl"))]
+                    let feed_stock_bitrate = true;
+                    if feed_stock_bitrate {
+                        ctx.bitrate_manager.lock().report_frame_latencies(
+                            &settings.video.bitrate.mode,
+                            timestamp,
+                            reported.network_latency,
+                            decoder_latency,
+                        );
+                    }
                 }
             }
         }
@@ -1241,6 +1975,10 @@ fn connection_pipeline(
     let control_sender = Arc::new(Mutex::new(
         socket.request_stream(CONTROL, SocketTransport::Tcp),
     ));
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        *ctx.slice_control_sender.lock() = Some(Arc::clone(&control_sender));
+    }
 
     let real_time_update_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
@@ -1365,6 +2103,37 @@ fn connection_pipeline(
                         }
                     }
                     ClientControlPacket::RequestIdr => {
+                        #[cfg(feature = "slice-stream-gpl")]
+                        if let Some(slice_cfg) = ctx.slice_stream_config.lock().clone() {
+                            let slice_count =
+                                usize::from(slice_cfg.slice_count).min(MAX_SLICES);
+                            let configs_to_send: Vec<(usize, alvr_packets::DecoderInitializationConfig)> = {
+                                let guard = ctx.slice_decoder_configs.lock();
+                                guard[..slice_count]
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, c)| c.clone().map(|cfg| (i, cfg)))
+                                    .collect()
+                            };
+                            for (i, cfg) in configs_to_send {
+                                if control_sender
+                                    .lock()
+                                    .send_header(&ServerControlPacket::DecoderConfig(cfg))
+                                    .is_ok()
+                                {
+                                    ctx.slice_decoder_config_sent_mask
+                                        .fetch_or(1u32 << i, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            let mask = active_mask_for_count(slice_cfg.slice_count);
+                            ctx.slice_corrupted_mask
+                                .fetch_or(mask, std::sync::atomic::Ordering::SeqCst);
+                            ctx.events_sender
+                                .send(ServerCoreEvent::RequestSliceIDR(mask))
+                                .ok();
+                            disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
+                            continue;
+                        }
                         if let Some(config) = ctx.decoder_config.lock().clone() {
                             control_sender
                                 .lock()
@@ -1456,7 +2225,77 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::ProximityState(headset_is_worn))
                             .ok();
                     }
-                    ClientControlPacket::Reserved(_) | ClientControlPacket::ReservedBuffer(_) => (),
+                    ClientControlPacket::Reserved(_) => (),
+                    ClientControlPacket::ReservedBuffer(buf) => {
+                        #[cfg(feature = "slice-stream-gpl")]
+                        if buf.len() >= 4 && buf[..4] == SLICE_CONTROL_MAGIC {
+                            match SliceControlMessage::decode(&buf) {
+                                Ok(SliceControlMessage::RequestSliceIdr {
+                                    slice_mask,
+                                    reason,
+                                    last_good_timestamp_ns,
+                                }) => {
+                                    if let Some(slice_cfg) = ctx.slice_stream_config.lock().clone()
+                                    {
+                                        let effective_mask = slice_mask
+                                            & active_mask_for_count(slice_cfg.slice_count);
+                                        if effective_mask != 0 {
+                                            info!(
+                                                "[slice-stream] Received RequestSliceIdr mask=0x{effective_mask:x} reason={reason:?} last_good_ts={last_good_timestamp_ns}"
+                                            );
+                                            let slice_count =
+                                                usize::from(slice_cfg.slice_count).min(MAX_SLICES);
+                                            let configs_to_send: Vec<(usize, alvr_packets::DecoderInitializationConfig)> = {
+                                                let guard = ctx.slice_decoder_configs.lock();
+                                                (0..slice_count)
+                                                    .filter(|&i| (effective_mask & (1u32 << i)) != 0)
+                                                    .filter_map(|i| guard[i].clone().map(|cfg| (i, cfg)))
+                                                    .collect()
+                                            };
+                                            for (i, cfg) in configs_to_send {
+                                                if control_sender
+                                                    .lock()
+                                                    .send_header(
+                                                        &ServerControlPacket::DecoderConfig(cfg),
+                                                    )
+                                                    .is_ok()
+                                                {
+                                                    ctx.slice_decoder_config_sent_mask.fetch_or(
+                                                        1u32 << i,
+                                                        std::sync::atomic::Ordering::SeqCst,
+                                                    );
+                                                }
+                                            }
+                                            ctx.slice_corrupted_mask.fetch_or(
+                                                effective_mask,
+                                                std::sync::atomic::Ordering::SeqCst,
+                                            );
+                                            ctx.events_sender
+                                                .send(ServerCoreEvent::RequestSliceIDR(
+                                                    effective_mask,
+                                                ))
+                                                .ok();
+                                        }
+                                    }
+                                }
+                                Ok(SliceControlMessage::SliceTelemetryAck {
+                                    received_slice_mask,
+                                    last_frame_timestamp_ns,
+                                }) => {
+                                    debug!(
+                                        "[slice-stream] SliceTelemetryAck mask=0x{received_slice_mask:x} ts={last_frame_timestamp_ns}"
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[slice-stream] Failed to decode SLCE control message: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "slice-stream-gpl"))]
+                        let _ = buf;
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
@@ -1558,9 +2397,43 @@ fn connection_pipeline(
                 use_10bit_encoder: enable_10_bits_encoding,
                 encoding_gamma,
                 enable_hdr,
+                #[cfg(feature = "slice-stream-gpl")]
+                slice_stream: negotiated_slice_stream.clone(),
             },
         ))
         .ok();
+
+    #[cfg(feature = "slice-stream-gpl")]
+    if let Some(ref slice_cfg) = negotiated_slice_stream {
+        let slice_count = usize::from(slice_cfg.slice_count).min(MAX_SLICES);
+        let cached_to_replay: Vec<(usize, alvr_packets::DecoderInitializationConfig)> = {
+            let guard = ctx.slice_decoder_configs.lock();
+            guard[..slice_count]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.clone().map(|cfg| (i, cfg)))
+                .collect()
+        };
+        for (i, cfg) in cached_to_replay {
+            info!(
+                "[slice-stream] Replaying cached DecoderConfig for slice {i} (codec={:?}, bytes={})",
+                cfg.codec,
+                cfg.config_buffer.len()
+            );
+            if control_sender
+                .lock()
+                .send_header(&ServerControlPacket::DecoderConfig(cfg))
+                .is_ok()
+            {
+                ctx.slice_decoder_config_sent_mask
+                    .fetch_or(1u32 << i, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let active_mask = active_mask_for_count(slice_cfg.slice_count);
+        ctx.events_sender
+            .send(ServerCoreEvent::RequestSliceIDR(active_mask))
+            .ok();
+    }
 
     dbg_connection!("connection_pipeline: Threads initialized; unlocking streams");
     alvr_common::wait_rwlock(&disconnect_notif, &mut session_manager_lock);
@@ -1570,6 +2443,17 @@ fn connection_pipeline(
     streaming.set(false);
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        ctx.slice_video_senders.lock().clear();
+        *ctx.slice_control_sender.lock() = None;
+        *ctx.slice_stream_config.lock() = None;
+        *ctx.slice_telemetry_joiner.lock() = None;
+        ctx.slice_decoder_config_sent_mask
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        ctx.slice_corrupted_mask
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
 
     crate::stop_recording(&ctx);
 
@@ -1605,6 +2489,15 @@ fn connection_pipeline(
     // Ensure shutdown of threads
     dbg_connection!("connection_pipeline: Shutdown threads");
     video_send_thread.join().ok();
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        for t in slice_send_threads {
+            t.join().ok();
+        }
+        if let Some(t) = slice_telemetry_thread {
+            t.join().ok();
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     game_audio_thread.join().ok();
     #[cfg(not(target_os = "linux"))]
@@ -1629,4 +2522,406 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod usb_ncm_arbiter_tests {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    #[test]
+    fn wireless_connects_with_zero_delay_when_no_usb_ncm_signals() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            arbiter.evaluate(t0, UsbNcmSignals::default()),
+            WirelessDeferDecision::AllowWireless
+        );
+    }
+
+    #[test]
+    fn client_pending_holds_wifi_for_horizon_os_30s_window_then_falls_back() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let pending = UsbNcmSignals {
+            client_usb_ncm_pending: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            arbiter.evaluate(t0, pending),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::ClientPending,
+                started_wait: true,
+            }
+        );
+        assert_eq!(
+            arbiter.evaluate(t0 + Duration::from_secs(29), pending),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::ClientPending,
+                started_wait: false,
+            }
+        );
+
+        assert_eq!(
+            arbiter.evaluate(t0 + USB_NCM_CLIENT_PENDING_GRACE, pending),
+            WirelessDeferDecision::TimedOutFallback {
+                reason: UsbNcmWaitReason::ClientPending,
+                waited: USB_NCM_CLIENT_PENDING_GRACE,
+            }
+        );
+        // Subsequent ticks stay in fallback without re-triggering timeout logs.
+        assert_eq!(
+            arbiter.evaluate(t0 + Duration::from_secs(35), pending),
+            WirelessDeferDecision::AllowWireless
+        );
+    }
+
+    #[test]
+    fn unplugging_during_wait_immediately_releases_wifi() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            arbiter.evaluate(
+                t0,
+                UsbNcmSignals {
+                    client_usb_ncm_pending: true,
+                    ..Default::default()
+                }
+            ),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::ClientPending,
+                started_wait: true,
+            }
+        );
+
+        assert_eq!(
+            arbiter.evaluate(t0 + Duration::from_secs(2), UsbNcmSignals::default()),
+            WirelessDeferDecision::AllowWireless
+        );
+    }
+
+    #[test]
+    fn client_pending_to_ready_handoff_grants_host_adapter_bringup_window() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+
+        // User takes 25s to approve Horizon OS USB NCM consent dialog.
+        arbiter.evaluate(
+            t0,
+            UsbNcmSignals {
+                client_usb_ncm_pending: true,
+                ..Default::default()
+            },
+        );
+        // At t=25s, Quest clears ncm_pending and advertises ncm_addrs while Windows enumerates UsbNcm.
+        let t_consent = t0 + Duration::from_secs(25);
+        let ready_handoff = UsbNcmSignals {
+            client_advertises_usb_ncm: true,
+            host_usb_ncm_present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            arbiter.evaluate(t_consent, ready_handoff),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: false,
+            }
+        );
+        // Still held at t=33s (past original 30s deadline) while host UsbNcm finishes DAD/mDNS.
+        assert_eq!(
+            arbiter.evaluate(t_consent + Duration::from_secs(8), ready_handoff),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: false,
+            }
+        );
+        // Falls back cleanly if host adapter never becomes reachable after 12s handoff window.
+        assert_eq!(
+            arbiter.evaluate(t_consent + USB_NCM_HOST_ADAPTER_GRACE, ready_handoff),
+            WirelessDeferDecision::TimedOutFallback {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                waited: Duration::from_secs(37),
+            }
+        );
+    }
+
+    #[test]
+    fn transient_ncm_endpoint_failure_holds_wifi_instead_of_immediate_fallback() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let transient_fail = UsbNcmSignals {
+            has_usb_ncm_endpoints: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            arbiter.evaluate(t0, transient_fail),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: true,
+            }
+        );
+        assert_eq!(
+            arbiter.evaluate(t0 + Duration::from_secs(5), transient_fail),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: false,
+            }
+        );
+        assert_eq!(
+            arbiter.evaluate(t0 + USB_NCM_HOST_ADAPTER_GRACE, transient_fail),
+            WirelessDeferDecision::TimedOutFallback {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                waited: USB_NCM_HOST_ADAPTER_GRACE,
+            }
+        );
+    }
+
+    #[test]
+    fn host_timeout_rearms_when_client_starts_new_ncm_request() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let host_only = UsbNcmSignals {
+            host_usb_ncm_present: true,
+            ..Default::default()
+        };
+
+        arbiter.evaluate(t0, host_only);
+        assert!(matches!(
+            arbiter.evaluate(t0 + USB_NCM_HOST_ADAPTER_GRACE, host_only),
+            WirelessDeferDecision::TimedOutFallback { .. }
+        ));
+
+        let t_rearm = t0 + Duration::from_secs(15);
+        assert_eq!(
+            arbiter.evaluate(
+                t_rearm,
+                UsbNcmSignals {
+                    client_usb_ncm_pending: true,
+                    host_usb_ncm_present: true,
+                    ..Default::default()
+                }
+            ),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::ClientPending,
+                started_wait: true,
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_drop_then_host_adapter_wake_rearms_and_still_times_out_bounded() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let host_present = UsbNcmSignals {
+            host_usb_ncm_present: true,
+            ..Default::default()
+        };
+
+        // Headset sleeps >12s with host UsbNcm still visible -> times out into fallback.
+        arbiter.evaluate(t0, host_present);
+        assert!(matches!(
+            arbiter.evaluate(t0 + USB_NCM_HOST_ADAPTER_GRACE, host_present),
+            WirelessDeferDecision::TimedOutFallback { .. }
+        ));
+
+        // Deep sleep suspends USB gadget (host adapter disappears) -> Idle / AllowWireless.
+        let t_deep_sleep = t0 + Duration::from_secs(20);
+        assert_eq!(
+            arbiter.evaluate(t_deep_sleep, UsbNcmSignals::default()),
+            WirelessDeferDecision::AllowWireless
+        );
+
+        // Headset wakes -> Windows re-enumerates UsbNcm (false -> true) -> re-arms 12s hold!
+        let t_wake = t0 + Duration::from_secs(30);
+        assert_eq!(
+            arbiter.evaluate(t_wake, host_present),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: true,
+            }
+        );
+        // Bounded: if it fails to connect again after 12s, falls back cleanly (no infinite hold).
+        assert_eq!(
+            arbiter.evaluate(t_wake + USB_NCM_HOST_ADAPTER_GRACE, host_present),
+            WirelessDeferDecision::TimedOutFallback {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                waited: USB_NCM_HOST_ADAPTER_GRACE,
+            }
+        );
+        assert_eq!(
+            arbiter.evaluate(t_wake + Duration::from_secs(15), host_present),
+            WirelessDeferDecision::AllowWireless
+        );
+    }
+
+    #[test]
+    fn timed_out_client_pending_rearms_on_fresh_wake_rising_edge() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let both = UsbNcmSignals {
+            client_usb_ncm_pending: true,
+            host_usb_ncm_present: true,
+            ..Default::default()
+        };
+        let host_only = UsbNcmSignals {
+            host_usb_ncm_present: true,
+            ..Default::default()
+        };
+
+        // First pending request times out after 30s.
+        arbiter.evaluate(t0, both);
+        assert!(matches!(
+            arbiter.evaluate(t0 + USB_NCM_CLIENT_PENDING_GRACE, both),
+            WirelessDeferDecision::TimedOutFallback {
+                reason: UsbNcmWaitReason::ClientPending,
+                ..
+            }
+        ));
+
+        // Client clears pending while host adapter stays present (still timed out / AllowWireless).
+        let t_clear = t0 + Duration::from_secs(32);
+        assert_eq!(
+            arbiter.evaluate(t_clear, host_only),
+            WirelessDeferDecision::AllowWireless
+        );
+
+        // Headset wakes and starts a fresh Horizon OS NCM request (false -> true) -> re-arms 30s!
+        let t_wake = t0 + Duration::from_secs(40);
+        assert_eq!(
+            arbiter.evaluate(t_wake, both),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::ClientPending,
+                started_wait: true,
+            }
+        );
+    }
+
+    #[test]
+    fn timed_out_rearms_on_fresh_ncm_endpoints_and_advertised_ncm_rising_edges() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let host_only = UsbNcmSignals {
+            host_usb_ncm_present: true,
+            ..Default::default()
+        };
+
+        arbiter.evaluate(t0, host_only);
+        assert!(matches!(
+            arbiter.evaluate(t0 + USB_NCM_HOST_ADAPTER_GRACE, host_only),
+            WirelessDeferDecision::TimedOutFallback { .. }
+        ));
+
+        // Fresh NCM IPv6 link-local endpoint appears (false -> true) with transient DAD failure.
+        let t_ep_wake = t0 + Duration::from_secs(20);
+        let with_ep = UsbNcmSignals {
+            host_usb_ncm_present: true,
+            has_usb_ncm_endpoints: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            arbiter.evaluate(t_ep_wake, with_ep),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: true,
+            }
+        );
+
+        // Even if that times out, a fresh `client_advertises_usb_ncm` rising edge re-arms once.
+        assert!(matches!(
+            arbiter.evaluate(t_ep_wake + USB_NCM_HOST_ADAPTER_GRACE, with_ep),
+            WirelessDeferDecision::TimedOutFallback { .. }
+        ));
+        let t_adv_wake = t_ep_wake + Duration::from_secs(15);
+        assert_eq!(
+            arbiter.evaluate(
+                t_adv_wake,
+                UsbNcmSignals {
+                    host_usb_ncm_present: true,
+                    has_usb_ncm_endpoints: true,
+                    client_advertises_usb_ncm: true,
+                    ..Default::default()
+                }
+            ),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: true,
+            }
+        );
+    }
+
+    #[test]
+    fn host_adapter_rising_edge_while_still_timed_out_on_other_signal_rearms() {
+        let mut arbiter = UsbNcmArbiter::default();
+        let t0 = Instant::now();
+        let adv_only = UsbNcmSignals {
+            client_advertises_usb_ncm: true,
+            ..Default::default()
+        };
+
+        // Timed out while client advertised ncm_addrs but host UsbNcm had not enumerated yet.
+        arbiter.evaluate(t0, adv_only);
+        assert!(matches!(
+            arbiter.evaluate(t0 + USB_NCM_HOST_ADAPTER_GRACE, adv_only),
+            WirelessDeferDecision::TimedOutFallback { .. }
+        ));
+
+        // Windows finally enumerates UsbNcm (host_usb_ncm_present: false -> true) -> re-arms!
+        let t_host_up = t0 + Duration::from_secs(15);
+        assert_eq!(
+            arbiter.evaluate(
+                t_host_up,
+                UsbNcmSignals {
+                    client_advertises_usb_ncm: true,
+                    host_usb_ncm_present: true,
+                    ..Default::default()
+                }
+            ),
+            WirelessDeferDecision::DeferWireless {
+                reason: UsbNcmWaitReason::HostBringingUp,
+                started_wait: true,
+            }
+        );
+    }
+
+    #[test]
+    fn wireless_discovery_excludes_usb_ncm_endpoints_when_wired_client_is_enabled() {
+        let ncm_ep = DiscoveredEndpoint {
+            addr: SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse::<Ipv6Addr>().unwrap(),
+                9944,
+                0,
+                17,
+            )),
+            is_usb_ncm: true,
+        };
+        let wifi_ep = DiscoveredEndpoint {
+            addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 31, 10), 9944)),
+            is_usb_ncm: false,
+        };
+
+        let when_wired_enabled =
+            filter_wireless_candidate_endpoints(vec![ncm_ep.clone(), wifi_ep.clone()], true, true);
+        assert_eq!(when_wired_enabled, vec![wifi_ep.clone()]);
+
+        let when_wired_disabled =
+            filter_wireless_candidate_endpoints(vec![ncm_ep.clone(), wifi_ep.clone()], true, false);
+        assert_eq!(when_wired_disabled, vec![ncm_ep, wifi_ep.clone()]);
+
+        let when_ncm_disabled = filter_wireless_candidate_endpoints(
+            vec![
+                DiscoveredEndpoint {
+                    addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(169, 254, 1, 2), 9944)),
+                    is_usb_ncm: true,
+                },
+                wifi_ep.clone(),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(when_ncm_disabled, vec![wifi_ep]);
+    }
 }

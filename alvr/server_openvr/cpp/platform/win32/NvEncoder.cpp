@@ -345,6 +345,15 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
 
     m_nEncoderBuffer = m_encodeConfig.frameIntervalP + m_encodeConfig.rcParams.lookaheadDepth + m_nExtraOutputDelay;
     m_nOutputDelay = m_nEncoderBuffer - 1;
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_minSliceRingBuffers > 1 && m_nOutputDelay == 0
+        && static_cast<int32_t>(m_minSliceRingBuffers) > m_nEncoderBuffer)
+    {
+        // Allocate N double-buffered registered input/output slots while preserving zero output delay
+        // so Phase 1 can direct-copy frame t+1 into slot (t+1)%N while Phase 2 encodes slot t%N.
+        m_nEncoderBuffer = static_cast<int32_t>(m_minSliceRingBuffers);
+    }
+#endif
 
     if (!m_bOutputInVideoMemory)
     {
@@ -492,6 +501,200 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
         NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
     }
 }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+void NvEncoder::EncodeFrameSplit(
+    std::vector<std::vector<uint8_t>>& vPacket,
+    NV_ENC_PIC_PARAMS* pPicParams,
+    std::mutex* submitMutex
+) {
+    vPacket.clear();
+    if (!IsHWEncoderInitialized()) {
+        NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
+    }
+
+    const int bfrIdx = m_iToSend % m_nEncoderBuffer;
+    NVENCSTATUS nvStatus = NV_ENC_SUCCESS;
+
+    {
+        std::unique_lock<std::mutex> lock;
+        if (submitMutex) {
+            lock = std::unique_lock<std::mutex>(*submitMutex);
+        }
+        MapResources(bfrIdx);
+        nvStatus = DoEncode(
+            m_vMappedInputBuffers[bfrIdx], m_vBitstreamOutputBuffer[bfrIdx], pPicParams
+        );
+        if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT) {
+            m_iToSend++;
+        } else {
+            if (m_vMappedInputBuffers[bfrIdx]) {
+                m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx]);
+                m_vMappedInputBuffers[bfrIdx] = nullptr;
+            }
+            NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+        }
+    }
+
+    unsigned i = 0;
+    const int iEnd = m_iToSend - m_nOutputDelay;
+    for (; m_iGot < iEnd; m_iGot++) {
+        const int gotIdx = m_iGot % m_nEncoderBuffer;
+        WaitForCompletionEvent(gotIdx);
+
+        NV_ENC_LOCK_BITSTREAM lockBitstreamData = { NV_ENC_LOCK_BITSTREAM_VER };
+        lockBitstreamData.outputBitstream = m_vBitstreamOutputBuffer[gotIdx];
+        lockBitstreamData.doNotWait = false;
+        NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
+
+        uint8_t* pData = (uint8_t*)lockBitstreamData.bitstreamBufferPtr;
+        if (vPacket.size() < i + 1) {
+            vPacket.push_back(std::vector<uint8_t>());
+        }
+        vPacket[i].clear();
+
+        if ((m_initializeParams.encodeGUID == NV_ENC_CODEC_AV1_GUID) && (m_bUseIVFContainer)) {
+            if (m_bWriteIVFFileHeader) {
+                m_IVFUtils.WriteFileHeader(
+                    vPacket[i],
+                    MAKE_FOURCC('A', 'V', '0', '1'),
+                    m_initializeParams.encodeWidth,
+                    m_initializeParams.encodeHeight,
+                    m_initializeParams.frameRateNum,
+                    m_initializeParams.frameRateDen,
+                    0xFFFF
+                );
+                m_bWriteIVFFileHeader = false;
+            }
+
+            m_IVFUtils.WriteFrameHeader(
+                vPacket[i],
+                lockBitstreamData.bitstreamSizeInBytes,
+                lockBitstreamData.outputTimeStamp
+            );
+        }
+        vPacket[i].insert(
+            vPacket[i].end(), &pData[0], &pData[lockBitstreamData.bitstreamSizeInBytes]
+        );
+        i++;
+
+        NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(m_hEncoder, lockBitstreamData.outputBitstream));
+
+        if (m_vMappedInputBuffers[gotIdx]
+            || (m_bMotionEstimationOnly && m_vMappedRefBuffers[gotIdx])) {
+            std::unique_lock<std::mutex> lock;
+            if (submitMutex) {
+                lock = std::unique_lock<std::mutex>(*submitMutex);
+            }
+            if (m_vMappedInputBuffers[gotIdx]) {
+                NVENC_API_CALL(
+                    m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[gotIdx])
+                );
+                m_vMappedInputBuffers[gotIdx] = nullptr;
+            }
+            if (m_bMotionEstimationOnly && m_vMappedRefBuffers[gotIdx]) {
+                NVENC_API_CALL(
+                    m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedRefBuffers[gotIdx])
+                );
+                m_vMappedRefBuffers[gotIdx] = nullptr;
+            }
+        }
+    }
+}
+
+void NvEncoder::EncodeFrameSplitSlot(
+    std::vector<std::vector<uint8_t>>& vPacket,
+    NV_ENC_PIC_PARAMS* pPicParams,
+    std::mutex* submitMutex,
+    uint32_t slotIndex
+) {
+    if (m_nOutputDelay != 0) {
+        EncodeFrameSplit(vPacket, pPicParams, submitMutex);
+        return;
+    }
+
+    vPacket.clear();
+    if (!IsHWEncoderInitialized()) {
+        NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
+    }
+
+    const uint32_t bfrIdx = slotIndex % static_cast<uint32_t>(m_nEncoderBuffer);
+    NVENCSTATUS nvStatus = NV_ENC_SUCCESS;
+
+    {
+        std::unique_lock<std::mutex> lock;
+        if (submitMutex) {
+            lock = std::unique_lock<std::mutex>(*submitMutex);
+        }
+        MapResources(bfrIdx);
+
+        NV_ENC_PIC_PARAMS picParams = {};
+        if (pPicParams) {
+            picParams = *pPicParams;
+        }
+        picParams.version = NV_ENC_PIC_PARAMS_VER;
+        picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        picParams.inputBuffer = m_vMappedInputBuffers[bfrIdx];
+        picParams.bufferFmt = GetPixelFormat();
+        picParams.inputWidth = GetEncodeWidth();
+        picParams.inputHeight = GetEncodeHeight();
+        picParams.outputBitstream = m_vBitstreamOutputBuffer[bfrIdx];
+        picParams.completionEvent = GetCompletionEvent(bfrIdx);
+
+        nvStatus = m_nvenc.nvEncEncodePicture(m_hEncoder, &picParams);
+        if (nvStatus != NV_ENC_SUCCESS && nvStatus != NV_ENC_ERR_NEED_MORE_INPUT) {
+            if (m_vMappedInputBuffers[bfrIdx]) {
+                m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx]);
+                m_vMappedInputBuffers[bfrIdx] = nullptr;
+            }
+            NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+        }
+    }
+
+    WaitForCompletionEvent(static_cast<int>(bfrIdx));
+
+    NV_ENC_LOCK_BITSTREAM lockBitstreamData = { NV_ENC_LOCK_BITSTREAM_VER };
+    lockBitstreamData.outputBitstream = m_vBitstreamOutputBuffer[bfrIdx];
+    lockBitstreamData.doNotWait = false;
+    NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
+
+    uint8_t* pData = reinterpret_cast<uint8_t*>(lockBitstreamData.bitstreamBufferPtr);
+    vPacket.emplace_back();
+    if ((m_initializeParams.encodeGUID == NV_ENC_CODEC_AV1_GUID) && (m_bUseIVFContainer)) {
+        if (m_bWriteIVFFileHeader) {
+            m_IVFUtils.WriteFileHeader(
+                vPacket[0],
+                MAKE_FOURCC('A', 'V', '0', '1'),
+                m_initializeParams.encodeWidth,
+                m_initializeParams.encodeHeight,
+                m_initializeParams.frameRateNum,
+                m_initializeParams.frameRateDen,
+                0xFFFF
+            );
+            m_bWriteIVFFileHeader = false;
+        }
+        m_IVFUtils.WriteFrameHeader(
+            vPacket[0],
+            lockBitstreamData.bitstreamSizeInBytes,
+            lockBitstreamData.outputTimeStamp
+        );
+    }
+    vPacket[0].insert(vPacket[0].end(), &pData[0], &pData[lockBitstreamData.bitstreamSizeInBytes]);
+
+    NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(m_hEncoder, lockBitstreamData.outputBitstream));
+
+    if (m_vMappedInputBuffers[bfrIdx]) {
+        std::unique_lock<std::mutex> lock;
+        if (submitMutex) {
+            lock = std::unique_lock<std::mutex>(*submitMutex);
+        }
+        NVENC_API_CALL(
+            m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx])
+        );
+        m_vMappedInputBuffers[bfrIdx] = nullptr;
+    }
+}
+#endif
 
 void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData)
 {

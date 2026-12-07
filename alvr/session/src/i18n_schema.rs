@@ -584,6 +584,38 @@ const ZH_CN_ENTRIES: &[(&str, EntryL10n)] = &[
     ("video.preferred_codec", EntryL10n::name_help("首选编解码器", "HEVC 可提供更好的画质，但可能会增加编码延迟")),
     ("video.preferred_codec.H264", EntryL10n::name("H.264")),
     ("video.preferred_fps", EntryL10n::name("首选帧率")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream", EntryL10n {
+        display_name: Some("并行切片串流 (GPL)"),
+        help: Some("将每帧画面划分为多个并行切片，使编码、网络传输与头显硬件解码流水线重叠，从而显著降低端到端延迟；网络丢包时仅对受损切片触发局部 IDR 恢复，避免全帧关键帧码率尖峰。若 PC 显卡编码器或头显硬件解码器无法分配足够的并发会话，将自动回退到传统单流模式。"),
+        notice: Some("更改并行切片串流配置需要重启 SteamVR 生效。启用此功能编译的组合发行版链接了 GPL-3.0-or-later 许可的 alvr-slice-stream 子模块（整体遵循 GPL-3.0-or-later 协议）。"),
+    }),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.adaptive_bitrate_alpha", EntryL10n::name_help("自适应码率复杂度权重", "将各切片实时码流复杂度（EMA 指数滑动平均）混入码率分配。\n• 0.0（推荐默认）：严格按注视点压缩后 (post-FFR) 的像素面积分配，最稳定且不会重复叠加注视点权重。\n• 0.15–0.30：向画面更复杂的切片动态倾斜码率，并配合 5% 重配滞回阈值避免编码器卡顿。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.assembly_policy", EntryL10n::name_help("帧重组策略", "控制客户端在呈现截止时间前遇到切片缺失时的处理方式。\n• 严格原子（推荐）：仅当同一时间戳的全部切片均解码完成时才提交渲染，彻底杜绝跨帧撕裂（超时时回退至 OpenXR 重投影）。\n• 部分沿用：单切片丢包或局部 IDR 恢复期间继续刷新正常切片，同时保留恢复中切片的上一帧像素。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.assembly_policy.PartialCarryover", EntryL10n::name_help("部分沿用", "在单切片丢包或局部 IDR 恢复期间，继续刷新其他正常切片并暂留受损切片的上一帧画面；可减轻画面冻结感，但恢复瞬间可能存在轻微的切片间运动错位。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.assembly_policy.StrictAtomic", EntryL10n::name_help("严格原子", "推荐选项。仅当同一时间戳的全部切片解码齐备时才呈现新帧，彻底杜绝跨帧撕裂；若错过呈现截止时间则回退到 OpenXR 异步重投影。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.feather_px", EntryL10n::name_help("重叠羽化宽度", "内部切片重叠带内的平滑混合 (smoothstep) 过渡宽度。\n• 0 px：在中点直接硬裁剪，不执行混合。\n• 推荐值：16 px 重叠时设为 12 px，在两侧各遮蔽 2 px 编解码边缘保护带，实现肉眼无接缝过渡。\n数值超过“内部重叠带宽”时会自动钳位。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.layout_mode", EntryL10n::name_help("切片布局模式", "跨并行编码器与解码器的画面空间划分策略。\n• 左右眼双分屏：按左右眼分为 2 个切片，零重叠与零混合开销、眼内无接缝（推荐首选）。\n• 全帧水平条带：跨双眼的水平分带，适合单编码引擎显卡让切片 0 边传输/解码、切片 1 边编码。\n• 单眼水平条带：左右眼各自水平切分（如 4 切片），并行度更高。\n• 单眼二维网格：每眼按二维网格划分（最高 8 切片），适合高分辨率双 NVENC 平台。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.layout_mode.EyeSplit2", EntryL10n::name_help("左右眼双分屏", "沿立体中缝将画面划分为左眼与右眼共 2 个切片，无需重叠像素或羽化混合开销，且单眼内部完全无接缝。推荐在 Quest 2/3 及双 NVENC 显卡上优先使用。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.layout_mode.FullFrameHorizontalStrips", EntryL10n::name_help("全帧水平条带", "将整幅左右眼并排帧按水平条带切分，适合单编码引擎显卡使切片 0 提前发送和解码、与切片 1 编码重叠；通过重叠羽化消除水平接缝。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.layout_mode.PerEyeHorizontalStrips", EntryL10n::name_help("单眼水平条带", "将左右眼各自独立划分为水平条带（2 × 行数，如 Quest 3 / XR2 Gen2 搭配双 NVENC 时使用 4 切片）；并行度更高，但占用更多并发编解码会话。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.layout_mode.PerEyeTileGrid", EntryL10n::name_help("单眼二维网格", "每眼按二维分块网格划分（最高 8 切片），适合超高分辨率串流且显卡与头显均支持高并发硬件编解码会话的场景。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.overlap_px", EntryL10n::name_help("内部重叠带宽", "相邻内部切片共享的重叠像素总宽度（偶数像素，默认 16 px；外框边界与左右眼立体中缝始终为 0 px），用于消除 4:2:0 色度子采样与宏块边缘伪影。“左右眼双分屏”模式下不使用此项；增大此值会略微增加总编码像素量。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.slice_count", EntryL10n::name_help("切片数量", "请求的并发切片数量（有效范围 2–8），每个切片对应 1 个 PC 显卡编码会话与 1 个头显硬件解码会话。\n常见头显并发参考：Quest 2/3 的 H.264/HEVC 通常为 2–4 路，Quest 3 (XR2 Gen2) 的 AV1 最多 2 路。超出显卡或头显硬件上限时会自动钳位或回退为单流。")),
+    #[cfg(feature = "slice-stream-gpl")]
+    ("video.slice_stream.urgent_bitrate_cooldown_ms", EntryL10n::name_help("拥塞降码率冷却时间", "当 Wi-Fi 拥塞导致尾切片到达离散度 (excess_rx_spread) 激增并触发紧急自适应降码率时，两次紧急触发之间的最小冷却间隔。\n推荐 250–300 ms（默认 250 ms），等待无线队列排空以避免连续级联降码率；设为 0 ms 可关闭冷却抑制。")),
     ("video.transcoding_view_resolution", EntryL10n::name_help("转码视图分辨率", "用于编解码的分辨率，对应单眼视图。")),
     ("video.transcoding_view_resolution.Absolute", EntryL10n::name("绝对分辨率")),
     ("video.transcoding_view_resolution.Absolute.height", EntryL10n::name("高度")),

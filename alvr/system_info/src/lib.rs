@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt::{Display, Formatter},
     net::IpAddr,
+    time::Duration,
 };
+
+pub const USB_NCM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsbNcmNetworkInfo {
@@ -20,8 +23,113 @@ pub struct UsbNcmNetworkInfo {
     pub bandwidth_kbps: Option<u32>,
 }
 
+impl UsbNcmNetworkInfo {
+    /// Returns true only when the `TRANSPORT_USB` network has at least one usable address and,
+    /// if any IPv6 link-local (`fe80::/10`) address is present, a non-zero `scope_id`.
+    pub fn is_ready(&self) -> bool {
+        if self.addrs.is_empty() {
+            return false;
+        }
+        let has_ipv6_link_local = self.addrs.iter().any(|ip| match ip {
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+            IpAddr::V4(_) => false,
+        });
+        !has_ipv6_link_local || self.scope_id != 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsbNcmState {
+    Inactive,
+    Pending {
+        elapsed: Duration,
+        ncm_link_present: bool,
+    },
+    Ready(UsbNcmNetworkInfo),
+}
+
+pub fn usb_speed_tier(bandwidth_kbps: Option<u32>) -> &'static str {
+    match bandwidth_kbps {
+        Some(bw) if bw > 480_000 => "USB3",
+        Some(bw) if bw > 0 => "USB2",
+        _ => "unknown",
+    }
+}
+
+/// Evaluates the client USB NCM lifecycle state according to Meta Horizon OS Direct USB Networking:
+/// - `TRANSPORT_USB` is `Ready` only when `addrs` is non-empty and IPv6 link-local has `scope_id != 0`.
+/// - A partial `TRANSPORT_USB` link (empty `addrs` or missing `scope_id`) reports `Pending { ncm_link_present: true }`.
+/// - When no `TRANSPORT_USB` network exists yet, an active request stays `Pending` while a USB data
+///   host is attached and `elapsed < USB_NCM_REQUEST_TIMEOUT` (30s).
+/// - Once `elapsed >= USB_NCM_REQUEST_TIMEOUT`, returns `(Inactive, true)` so the caller drops the
+///   auto-unregistered callback ref without calling `unregisterNetworkCallback()`.
+pub fn evaluate_usb_ncm_state(
+    network_info: Option<UsbNcmNetworkInfo>,
+    request_elapsed: Option<Duration>,
+    usb_attached: bool,
+    usb_ncm_function_active: bool,
+) -> (UsbNcmState, bool) {
+    if let Some(info) = network_info {
+        if info.is_ready() {
+            return (UsbNcmState::Ready(info), false);
+        }
+        return (
+            UsbNcmState::Pending {
+                elapsed: request_elapsed.unwrap_or(Duration::ZERO),
+                ncm_link_present: true,
+            },
+            false,
+        );
+    }
+
+    if let Some(elapsed) = request_elapsed {
+        if elapsed >= USB_NCM_REQUEST_TIMEOUT {
+            return (UsbNcmState::Inactive, true);
+        }
+        if usb_attached || usb_ncm_function_active {
+            return (
+                UsbNcmState::Pending {
+                    elapsed,
+                    ncm_link_present: usb_ncm_function_active,
+                },
+                false,
+            );
+        }
+    }
+
+    (UsbNcmState::Inactive, false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbNcmResumeAction {
+    /// Callback is already registered and `TRANSPORT_USB` is still ready (brief sleep survival).
+    KeepAlive,
+    /// Callback exists but `TRANSPORT_USB` disappeared or degraded during deep sleep; unregister
+    /// the stale callback and register a fresh 30s `TRANSPORT_USB` request.
+    RefreshStaleCallback,
+    /// No callback currently held; register a fresh 30s `TRANSPORT_USB` request.
+    RegisterFresh,
+}
+
+/// Decides how `request_usb_ncm()` handles a `resume()` transition.
+pub fn decide_usb_ncm_resume_action(
+    has_callback: bool,
+    network_info: Option<&UsbNcmNetworkInfo>,
+) -> UsbNcmResumeAction {
+    if !has_callback {
+        UsbNcmResumeAction::RegisterFresh
+    } else if network_info.is_some_and(UsbNcmNetworkInfo::is_ready) {
+        UsbNcmResumeAction::KeepAlive
+    } else {
+        UsbNcmResumeAction::RefreshStaleCallback
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn request_usb_ncm() {}
+
+#[cfg(not(target_os = "android"))]
+pub fn pause_usb_ncm() {}
 
 #[cfg(not(target_os = "android"))]
 pub fn release_usb_ncm() {}
@@ -29,6 +137,11 @@ pub fn release_usb_ncm() {}
 #[cfg(not(target_os = "android"))]
 pub fn usb_ncm_network_info() -> Option<UsbNcmNetworkInfo> {
     None
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn usb_ncm_state() -> UsbNcmState {
+    UsbNcmState::Inactive
 }
 
 #[cfg(not(target_os = "android"))]
@@ -225,4 +338,140 @@ pub enum ClientFlavor {
     Store,
     Github,
     Custom(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn sample_info(addrs: Vec<IpAddr>, scope_id: u32, bandwidth_kbps: Option<u32>) -> UsbNcmNetworkInfo {
+        UsbNcmNetworkInfo {
+            net_handle: 42,
+            interface_name: "usb0".to_owned(),
+            scope_id,
+            addrs,
+            bandwidth_kbps,
+        }
+    }
+
+    #[test]
+    fn test_usb_ncm_ready_requires_addrs_and_ipv6_scope_id() {
+        let link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4));
+        let ipv4 = IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2));
+
+        assert!(!sample_info(vec![], 5, None).is_ready());
+        assert!(!sample_info(vec![link_local], 0, None).is_ready());
+        assert!(!sample_info(vec![ipv4, link_local], 0, None).is_ready());
+        assert!(sample_info(vec![link_local], 7, Some(5_000_000)).is_ready());
+        assert!(sample_info(vec![ipv4], 0, Some(480_000)).is_ready());
+    }
+
+    #[test]
+    fn test_evaluate_usb_ncm_state_transitions_and_timeout() {
+        let link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd));
+
+        // Wireless / wall charger: active request but no USB data host -> Inactive immediately.
+        assert_eq!(
+            evaluate_usb_ncm_state(None, Some(Duration::from_secs(1)), false, false),
+            (UsbNcmState::Inactive, false)
+        );
+
+        // USB data host attached, no TRANSPORT_USB yet -> Pending.
+        assert_eq!(
+            evaluate_usb_ncm_state(None, Some(Duration::from_millis(500)), true, false),
+            (
+                UsbNcmState::Pending {
+                    elapsed: Duration::from_millis(500),
+                    ncm_link_present: false,
+                },
+                false
+            )
+        );
+
+        // USB NCM gadget active before ConnectivityManager exposes addrs -> Pending with link present.
+        assert_eq!(
+            evaluate_usb_ncm_state(None, Some(Duration::from_secs(2)), true, true),
+            (
+                UsbNcmState::Pending {
+                    elapsed: Duration::from_secs(2),
+                    ncm_link_present: true,
+                },
+                false
+            )
+        );
+
+        // Partial TRANSPORT_USB (link-local IPv6 without scope_id yet) -> Pending with link present.
+        let partial = sample_info(vec![link_local], 0, None);
+        assert_eq!(
+            evaluate_usb_ncm_state(Some(partial), Some(Duration::from_secs(3)), true, true),
+            (
+                UsbNcmState::Pending {
+                    elapsed: Duration::from_secs(3),
+                    ncm_link_present: true,
+                },
+                false
+            )
+        );
+
+        // Full TRANSPORT_USB with valid scope_id -> Ready.
+        let ready = sample_info(vec![link_local], 9, Some(5_000_000));
+        assert_eq!(
+            evaluate_usb_ncm_state(Some(ready.clone()), Some(Duration::from_secs(4)), true, true),
+            (UsbNcmState::Ready(ready), false)
+        );
+
+        // 30s Meta onUnavailable timeout -> Inactive + clear stale callback without unregistering.
+        assert_eq!(
+            evaluate_usb_ncm_state(None, Some(USB_NCM_REQUEST_TIMEOUT), true, false),
+            (UsbNcmState::Inactive, true)
+        );
+
+        // After callback cleared (request_elapsed = None) and still no TRANSPORT_USB -> Inactive.
+        assert_eq!(
+            evaluate_usb_ncm_state(None, None, true, false),
+            (UsbNcmState::Inactive, false)
+        );
+    }
+
+    #[test]
+    fn test_usb_speed_tier() {
+        assert_eq!(usb_speed_tier(Some(5_000_000)), "USB3");
+        assert_eq!(usb_speed_tier(Some(480_000)), "USB2");
+        assert_eq!(usb_speed_tier(Some(0)), "unknown");
+        assert_eq!(usb_speed_tier(None), "unknown");
+    }
+
+    #[test]
+    fn test_decide_usb_ncm_resume_action_sleep_keep_alive_vs_deep_sleep_refresh() {
+        let link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd));
+        let ready = sample_info(vec![link_local], 9, Some(5_000_000));
+        let partial = sample_info(vec![link_local], 0, None);
+
+        // First resume or after app exit / 30s expiry: no callback -> register fresh.
+        assert_eq!(
+            decide_usb_ncm_resume_action(false, None),
+            UsbNcmResumeAction::RegisterFresh
+        );
+        assert_eq!(
+            decide_usb_ncm_resume_action(false, Some(&ready)),
+            UsbNcmResumeAction::RegisterFresh
+        );
+
+        // Brief sleep survival: callback still held and TRANSPORT_USB still ready -> keep alive.
+        assert_eq!(
+            decide_usb_ncm_resume_action(true, Some(&ready)),
+            UsbNcmResumeAction::KeepAlive
+        );
+
+        // Deep sleep / revoked TRANSPORT_USB: callback held but network gone or not ready -> refresh.
+        assert_eq!(
+            decide_usb_ncm_resume_action(true, None),
+            UsbNcmResumeAction::RefreshStaleCallback
+        );
+        assert_eq!(
+            decide_usb_ncm_resume_action(true, Some(&partial)),
+            UsbNcmResumeAction::RefreshStaleCallback
+        );
+    }
 }

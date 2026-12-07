@@ -6,6 +6,11 @@ use alvr_client_core::{
     ClientCoreContext, VideoFrameMetadata,
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_client_core::{
+    alvr_slice_stream::{SliceColorSpace, SliceIdrRequestReason, SliceStreamConfig},
+    video_decoder::{SliceDecoderEvent, SliceDecoderPoolConfig, SliceDecoderPoolSource},
+};
 use alvr_common::{
     AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
@@ -47,10 +52,20 @@ pub struct ParsedStreamConfig {
     pub buffering_history_weight: f32,
     pub decoder_options: Vec<(String, MediacodecProperty)>,
     pub interaction_sources: InteractionSourcesConfig,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_config: Option<SliceStreamConfig>,
 }
 
 impl ParsedStreamConfig {
     pub fn new(config: &ClientStreamConfig) -> Self {
+        #[cfg(feature = "slice-stream-gpl")]
+        let slice_config = config
+            .negotiated_config
+            .ext()
+            .ok()
+            .and_then(|ext| ext.slice_stream)
+            .filter(|cfg| cfg.validate().is_ok());
+
         Self {
             view_resolution: config.negotiated_config.view_resolution,
             refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
@@ -76,6 +91,8 @@ impl ParsedStreamConfig {
             buffering_history_weight: config.settings.video.buffering_history_weight,
             decoder_options: config.settings.video.mediacodec_extra_options.clone(),
             interaction_sources: InteractionSourcesConfig::new(config),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_config,
         }
     }
 }
@@ -94,6 +111,8 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_decoder_pool: Option<SliceDecoderPoolSource>,
     use_custom_reprojection: bool,
 }
 
@@ -161,7 +180,8 @@ impl StreamContext {
             ),
         ];
 
-        let renderer = StreamRenderer::new(
+        #[allow(unused_mut)]
+        let mut renderer = StreamRenderer::new(
             gfx_ctx,
             config.view_resolution,
             target_view_resolution,
@@ -189,6 +209,11 @@ impl StreamContext {
             config.encoding_gamma,
             config.upscaling.clone(),
         );
+
+        #[cfg(feature = "slice-stream-gpl")]
+        if config.slice_config.is_some() {
+            renderer.enable_slice_rendering();
+        }
 
         {
             let int_ctx = interaction_ctx.read();
@@ -233,6 +258,8 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoder: None,
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_decoder_pool: None,
         };
 
         this.update_reference_space();
@@ -323,6 +350,96 @@ impl StreamContext {
         }
     }
 
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn maybe_initialize_slice_decoder(
+        &mut self,
+        slice_id: u8,
+        codec: CodecType,
+        config_nal: Vec<u8>,
+        encoded_width: u32,
+        encoded_height: u32,
+        color_space: SliceColorSpace,
+    ) {
+        let Some(slice_cfg) = self.config.slice_config.clone() else {
+            return;
+        };
+
+        if self.slice_decoder_pool.is_none() {
+            let frame_interval =
+                Duration::from_secs_f32(1.0 / self.config.refresh_rate_hint.max(1.0));
+            let pool_cfg = SliceDecoderPoolConfig {
+                codec,
+                slice_config: slice_cfg,
+                force_software_decoder: self.config.force_software_decoder,
+                max_buffering_frames: self.config.max_buffering_frames,
+                buffering_history_weight: self.config.buffering_history_weight,
+                options: self.config.decoder_options.clone(),
+                frame_interval,
+            };
+
+            let ctx = Arc::clone(&self.core_context);
+            match video_decoder::create_slice_decoder_pool(pool_cfg, move |event| match event {
+                SliceDecoderEvent::SliceDecoded {
+                    timestamp,
+                    slice_id,
+                    frame_completed,
+                } => {
+                    ctx.report_slice_decoded(timestamp, slice_id, frame_completed);
+                }
+                SliceDecoderEvent::SliceError {
+                    slice_id,
+                    is_malformed,
+                    detail,
+                } => {
+                    error!("[slice-stream] slice {slice_id} decode error: {detail}");
+                    if is_malformed {
+                        ctx.request_slice_idr(
+                            1u32 << slice_id,
+                            SliceIdrRequestReason::DecoderMalformed,
+                            0,
+                        );
+                    }
+                }
+                SliceDecoderEvent::FatalError(err) => {
+                    ctx.report_fatal_decoder_error(&err);
+                }
+            }) {
+                Ok(pool) => self.slice_decoder_pool = Some(pool),
+                Err(e) => {
+                    self.core_context
+                        .report_fatal_decoder_error(&format!("slice decoder pool init failed: {e}"));
+                    return;
+                }
+            }
+        }
+
+        if let Some(pool) = &mut self.slice_decoder_pool {
+            match pool.initialize_slice(
+                slice_id,
+                codec,
+                config_nal,
+                encoded_width,
+                encoded_height,
+                color_space,
+            ) {
+                Ok(Some(mut sink)) => {
+                    self.core_context.set_slice_decoder_input_callback(
+                        slice_id,
+                        Box::new(move |timestamp, buffer| -> bool {
+                            sink.push_nal(timestamp, buffer)
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.core_context.report_fatal_decoder_error(&format!(
+                        "slice {slice_id} decoder init failed: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
@@ -337,12 +454,88 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let frame_result = self
-            .decoder
-            .as_mut()
-            .and_then(|(_, source)| source.wait_for_frame(frame_poll_deadline));
 
-        let (timestamp, frame_metadata, buffer_ptr) =
+        #[cfg(feature = "slice-stream-gpl")]
+        let slice_frame_result = if self.config.slice_config.is_some() {
+            Some(
+                self.slice_decoder_pool
+                    .as_mut()
+                    .and_then(|pool| pool.wait_for_assembled_frame(frame_poll_deadline)),
+            )
+        } else {
+            None
+        };
+
+        #[cfg(feature = "slice-stream-gpl")]
+        let (timestamp, frame_metadata, buffer_ptr, has_new_frame, slice_frame_to_render) =
+            if let Some(maybe_assembled) = slice_frame_result {
+                if let Some(assembled) = maybe_assembled {
+                    if let Some(metadata) = self.core_context.report_slice_compositor_start(
+                        assembled.timestamp,
+                        assembled.decoded_mask,
+                        assembled.carried_over_mask,
+                    ) {
+                        self.last_good_video_frame_metadata = VideoFrameMetadata {
+                            foveation_center_shifts: metadata
+                                .foveation_center_shifts
+                                .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                            ..metadata
+                        };
+                    }
+                    (
+                        assembled.timestamp,
+                        self.last_good_video_frame_metadata,
+                        ptr::null_mut(),
+                        true,
+                        Some(assembled),
+                    )
+                } else {
+                    (
+                        vsync_time,
+                        self.last_good_video_frame_metadata,
+                        ptr::null_mut(),
+                        false,
+                        None,
+                    )
+                }
+            } else {
+                let frame_result = self
+                    .decoder
+                    .as_mut()
+                    .and_then(|(_, source)| source.wait_for_frame(frame_poll_deadline));
+                if let Some((timestamp, buffer_ptr)) = frame_result {
+                    if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
+                        self.last_good_video_frame_metadata = VideoFrameMetadata {
+                            foveation_center_shifts: metadata
+                                .foveation_center_shifts
+                                .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                            ..metadata
+                        };
+                    }
+                    (
+                        timestamp,
+                        self.last_good_video_frame_metadata,
+                        buffer_ptr,
+                        !buffer_ptr.is_null(),
+                        None,
+                    )
+                } else {
+                    (
+                        vsync_time,
+                        self.last_good_video_frame_metadata,
+                        ptr::null_mut(),
+                        false,
+                        None,
+                    )
+                }
+            };
+
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        let (timestamp, frame_metadata, buffer_ptr, has_new_frame) = {
+            let frame_result = self
+                .decoder
+                .as_mut()
+                .and_then(|(_, source)| source.wait_for_frame(frame_poll_deadline));
             if let Some((timestamp, buffer_ptr)) = frame_result {
                 if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
                     self.last_good_video_frame_metadata = VideoFrameMetadata {
@@ -354,14 +547,21 @@ impl StreamContext {
                 }
 
                 // Keep displaying new images even when their metadata is unavailable.
-                (timestamp, self.last_good_video_frame_metadata, buffer_ptr)
+                (
+                    timestamp,
+                    self.last_good_video_frame_metadata,
+                    buffer_ptr,
+                    !buffer_ptr.is_null(),
+                )
             } else {
                 (
                     vsync_time,
                     self.last_good_video_frame_metadata,
                     ptr::null_mut(),
+                    false,
                 )
-            };
+            }
+        };
         let view_params = frame_metadata.view_params;
 
         let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
@@ -419,30 +619,57 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
+        let stream_view_params = [
+            StreamViewParams {
+                swapchain_index: left_swapchain_idx,
+                input_view_params: input_view_params[0],
+                output_view_params: output_view_params[0],
+            },
+            StreamViewParams {
+                swapchain_index: right_swapchain_idx,
+                input_view_params: input_view_params[1],
+                output_view_params: output_view_params[1],
+            },
+        ];
+        let foveation_shifts = frame_metadata
+            .foveation_center_shifts
+            .map(|centers| centers.map(Vec2::from_array));
+
+        #[cfg(feature = "slice-stream-gpl")]
+        if let Some(slice_cfg) = &self.config.slice_config {
+            let (surfaces, partial_carryover) = match &slice_frame_to_render {
+                Some(assembled) => (assembled.surfaces.as_slice(), assembled.is_carryover_partial),
+                None => (&[][..], false),
+            };
+            self.renderer.render_slices(
+                surfaces,
+                slice_cfg,
+                partial_carryover,
+                stream_view_params,
+                self.config.passthrough.as_ref(),
+                foveation_shifts,
+            );
+        } else {
+            self.renderer.render(
+                buffer_ptr,
+                stream_view_params,
+                self.config.passthrough.as_ref(),
+                foveation_shifts,
+            );
+        }
+
+        #[cfg(not(feature = "slice-stream-gpl"))]
         self.renderer.render(
             buffer_ptr,
-            [
-                StreamViewParams {
-                    swapchain_index: left_swapchain_idx,
-                    input_view_params: input_view_params[0],
-                    output_view_params: output_view_params[0],
-                },
-                StreamViewParams {
-                    swapchain_index: right_swapchain_idx,
-                    input_view_params: input_view_params[1],
-                    output_view_params: output_view_params[1],
-                },
-            ],
+            stream_view_params,
             self.config.passthrough.as_ref(),
-            frame_metadata
-                .foveation_center_shifts
-                .map(|centers| centers.map(Vec2::from_array)),
+            foveation_shifts,
         );
 
         self.swapchains[0].release_image().unwrap();
         self.swapchains[1].release_image().unwrap();
 
-        if !buffer_ptr.is_null()
+        if has_new_frame
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
         {
             self.core_context.report_submit(

@@ -224,6 +224,11 @@ void Hmd::StartStreaming() {
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
 
     if (m_streamComponentsInitialized) {
+#if defined(_WIN32) || defined(__APPLE__)
+        if (m_encoder) {
+            m_encoder->OnStreamStart();
+        }
+#endif
         return;
     }
 

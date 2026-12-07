@@ -8,6 +8,14 @@ mod stream;
 
 use crate::stream::ParsedStreamConfig;
 use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_client_core::alvr_slice_stream::{
+    MAX_SLICES, SLICE_PROTOCOL_VERSION, SliceClientCapabilities,
+    protocol::{
+        LAYOUT_FLAG_HORIZONTAL_STRIPS, LAYOUT_FLAG_SPLIT_EYE, LAYOUT_FLAG_TILE_GRID_2D,
+        LAYOUT_FLAG_VERTICAL_STRIPS,
+    },
+};
 use alvr_common::{
     Fov, HAND_LEFT_ID, Pose, debug, error,
     glam::{Quat, UVec2, Vec3},
@@ -186,6 +194,43 @@ fn create_session(
             .create_session(xr_system, &graphics::session_create_info(graphics_context))
             .unwrap()
     }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn platform_slice_capabilities(platform: Platform) -> Option<SliceClientCapabilities> {
+    let (max_concurrent_decoders, max_concurrent_av1_decoders) = match platform {
+        Platform::Quest1 => (1, 0),
+        Platform::Quest2
+        | Platform::QuestPro
+        | Platform::PicoNeo3
+        | Platform::Pico4
+        | Platform::Pico4Pro
+        | Platform::Pico4Enterprise
+        | Platform::PicoG3
+        | Platform::Focus3
+        | Platform::FocusVision
+        | Platform::XRElite => (4, 0),
+        Platform::Quest3
+        | Platform::Quest3S
+        | Platform::Pico4Ultra
+        | Platform::PlayForDreamMR
+        | Platform::SamsungGalaxyXR => (4, 2),
+        _ => (2, 0),
+    };
+
+    Some(SliceClientCapabilities {
+        protocol_version: SLICE_PROTOCOL_VERSION,
+        max_concurrent_decoders,
+        max_concurrent_av1_decoders,
+        max_slices: MAX_SLICES as u8,
+        supported_layouts: LAYOUT_FLAG_SPLIT_EYE
+            | LAYOUT_FLAG_HORIZONTAL_STRIPS
+            | LAYOUT_FLAG_VERTICAL_STRIPS
+            | LAYOUT_FLAG_TILE_GRID_2D,
+        supports_overlap_feathering: true,
+        supports_per_slice_idr: true,
+        supports_crop_rect: true,
+    })
 }
 
 pub fn entry_point() {
@@ -374,6 +419,8 @@ pub fn entry_point() {
             prefer_10bit: false,
             preferred_encoding_gamma: 1.0,
             prefer_hdr: false,
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_capabilities: platform_slice_capabilities(platform),
         };
 
         let permissions = {
@@ -585,6 +632,26 @@ pub fn entry_point() {
                     ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                         if let Some(stream) = &mut stream_context {
                             stream.maybe_initialize_decoder(codec, config_nal);
+                        }
+                    }
+                    #[cfg(feature = "slice-stream-gpl")]
+                    ClientCoreEvent::SliceDecoderConfig {
+                        slice_id,
+                        codec,
+                        config_nal,
+                        encoded_width,
+                        encoded_height,
+                        color_space,
+                    } => {
+                        if let Some(stream) = &mut stream_context {
+                            stream.maybe_initialize_slice_decoder(
+                                slice_id,
+                                codec,
+                                config_nal,
+                                encoded_width,
+                                encoded_height,
+                                color_space,
+                            );
                         }
                     }
                     ClientCoreEvent::RealTimeConfig(config) => {

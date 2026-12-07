@@ -1,4 +1,6 @@
 use super::VideoDecoderConfig;
+#[cfg(feature = "slice-stream-gpl")]
+use super::{AssembledSliceFrame, SliceDecoderEvent, SliceDecoderPoolConfig};
 use alvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
@@ -6,7 +8,18 @@ use alvr_common::{
     parking_lot::{Condvar, Mutex},
     warn,
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_common::parking_lot::RwLock;
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_graphics::DecodedSliceSurface;
 use alvr_session::{CodecType, MediacodecPropType};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_session::MediacodecProperty;
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_slice_stream::{
+    AssemblerConfig, BufferExtent, ColorStandard, CropRect, SliceColorSpace, SliceFrameAssembler,
+    assembler::{DEFAULT_MAX_READER_IMAGES, DEFAULT_WINDOW_SLOTS},
+};
 use ndk::{
     hardware_buffer::HardwareBufferUsage,
     media::{
@@ -17,6 +30,8 @@ use ndk::{
         },
     },
 };
+#[cfg(feature = "slice-stream-gpl")]
+use ndk::{media::media_codec::AsyncNotifyCallback, media_error::MediaError};
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -26,6 +41,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+#[cfg(feature = "slice-stream-gpl")]
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const MAX_BUFFERING_FRAMES: usize = 10;
 const INPUT_BUFFER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(4);
@@ -46,6 +63,8 @@ type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 
 pub struct VideoDecoderSink {
     inner: Arc<Mutex<Option<SharedMediaCodec>>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_async: Option<Arc<SliceAsyncInput>>,
 }
 
 unsafe impl Send for VideoDecoderSink {}
@@ -53,6 +72,11 @@ unsafe impl Send for VideoDecoderSink {}
 impl VideoDecoderSink {
     // Block until an input buffer is available or timeout is reached. Returns false if timeout.
     pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8]) -> Result<bool> {
+        #[cfg(feature = "slice-stream-gpl")]
+        if let Some(async_input) = &self.slice_async {
+            return async_input.push_frame_nal(timestamp, data);
+        }
+
         let Some(decoder) = self.inner.lock().as_ref().map(Arc::clone) else {
             // This might happen only during destruction
             return Ok(false);
@@ -452,6 +476,8 @@ pub fn video_decoder_split(
 
     let sink = VideoDecoderSink {
         inner: decoder_sink,
+        #[cfg(feature = "slice-stream-gpl")]
+        slice_async: None,
     };
     let source = VideoDecoderSource {
         running,
@@ -464,4 +490,1032 @@ pub fn video_decoder_split(
     };
 
     Ok((sink, source))
+}
+
+// Adapted from WiVRn (client/decoder/android/android_decoder.cpp):
+// Pass realistic 10 ms microsecond PTS steps to AMediaCodec (so vendor VPU clock/low-latency
+// heuristics see ~100 Hz pacing instead of 11-second gaps from raw nanosecond timestamps) and
+// resolve the exact 64-bit OpenXR target_timestamp_ns when AImageReader delivers the buffer.
+#[cfg(feature = "slice-stream-gpl")]
+const SLICE_PTS_STEP_US: u64 = 10_000;
+#[cfg(feature = "slice-stream-gpl")]
+const SLICE_PTS_STEP_NS: u64 = SLICE_PTS_STEP_US * 1_000;
+#[cfg(feature = "slice-stream-gpl")]
+const SLICE_PTS_ROUNDING_NS: u64 = SLICE_PTS_STEP_NS / 2;
+#[cfg(feature = "slice-stream-gpl")]
+const MAX_PENDING_SLICE_TIMESTAMPS: usize = 64;
+
+#[cfg(feature = "slice-stream-gpl")]
+fn monotonic_ns(epoch: Instant) -> u64 {
+    Instant::now()
+        .saturating_duration_since(epoch)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn resolve_pending_timestamp(pending: &Mutex<VecDeque<(u64, u64)>>, seq: u64) -> Option<u64> {
+    let mut queue = pending.lock();
+    while let Some(&(front_seq, _)) = queue.front() {
+        if front_seq < seq {
+            queue.pop_front();
+        } else {
+            break;
+        }
+    }
+    if let Some(&(front_seq, ts_ns)) = queue.front()
+        && front_seq == seq
+    {
+        queue.pop_front();
+        Some(ts_ns)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+struct SliceAsyncInput {
+    slice_id: u8,
+    running: Arc<RelaxedAtomic>,
+    codec: Arc<RwLock<Option<SharedMediaCodec>>>,
+    available_inputs: Arc<Mutex<VecDeque<usize>>>,
+    input_available_cv: Arc<Condvar>,
+    pending_timestamps: Arc<Mutex<VecDeque<(u64, u64)>>>,
+    next_seq: AtomicU64,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl SliceAsyncInput {
+    fn wake_all(&self) {
+        let _guard = self.available_inputs.lock();
+        self.input_available_cv.notify_all();
+    }
+
+    // Adapted from WiVRn (client/decoder/android/android_decoder.cpp):
+    // consumes an input buffer index pre-notified by on_input_available without polling
+    // dequeueInputBuffer, eliminating input/output lock contention on AMediaCodec.
+    fn push_frame_nal(&self, timestamp: Duration, data: &[u8]) -> Result<bool> {
+        if !self.running.value() {
+            return Ok(false);
+        }
+
+        let index = {
+            let mut queue = self.available_inputs.lock();
+            if queue.is_empty() {
+                let deadline = Instant::now() + INPUT_BUFFER_DEQUEUE_TIMEOUT;
+                while queue.is_empty() && self.running.value() {
+                    if self
+                        .input_available_cv
+                        .wait_until(&mut queue, deadline)
+                        .timed_out()
+                    {
+                        break;
+                    }
+                }
+            }
+            if !self.running.value() {
+                return Ok(false);
+            }
+            match queue.pop_front() {
+                Some(idx) => idx,
+                None => return Ok(false),
+            }
+        };
+
+        let codec_guard = self.codec.read();
+        let Some(decoder) = codec_guard.as_ref() else {
+            return Ok(false);
+        };
+
+        let Some(buf) = decoder.input_buffer(index) else {
+            warn!(
+                "[slice-stream] slice {} input_buffer({index}) returned None",
+                self.slice_id
+            );
+            return Ok(false);
+        };
+        if data.len() > buf.len() {
+            error!(
+                "[slice-stream] slice {} NAL size {} exceeds input buffer capacity {}; dropping",
+                self.slice_id,
+                data.len(),
+                buf.len()
+            );
+            let mut queue = self.available_inputs.lock();
+            queue.push_front(index);
+            self.input_available_cv.notify_one();
+            return Ok(false);
+        }
+
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), buf.as_mut_ptr().cast(), data.len());
+        }
+
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let pts_us = seq.saturating_mul(SLICE_PTS_STEP_US);
+        let ts_ns = timestamp.as_nanos().min(u128::from(u64::MAX)) as u64;
+        {
+            let mut pending = self.pending_timestamps.lock();
+            while pending.len() >= MAX_PENDING_SLICE_TIMESTAMPS {
+                pending.pop_front();
+            }
+            pending.push_back((seq, ts_ns));
+        }
+
+        if let Err(e) = decoder.queue_input_buffer_by_index(index, 0, data.len(), pts_us, 0) {
+            let mut pending = self.pending_timestamps.lock();
+            if pending.back().is_some_and(|&(s, _)| s == seq) {
+                pending.pop_back();
+            }
+            bail!(
+                "[slice-stream] slice {} queue_input_buffer_by_index failed: {e}",
+                self.slice_id
+            );
+        }
+
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+enum SliceWorkerJob {
+    ReleaseOutput(usize),
+    Shutdown,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+struct DecodedSliceImage {
+    slice_id: u8,
+    _image: Image,
+    hardware_buffer: *mut c_void,
+    buffer_extent: BufferExtent,
+    crop_rect: CropRect,
+    color_standard: ColorStandard,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+unsafe impl Send for DecodedSliceImage {}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[derive(Clone, Copy)]
+struct SliceOutputFormatMeta {
+    format_crop: Option<CropRect>,
+    color_standard: ColorStandard,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+struct SliceDecoderSlot {
+    csd_0: Vec<u8>,
+    running: Arc<RelaxedAtomic>,
+    async_input: Arc<SliceAsyncInput>,
+    worker_jobs: Arc<Mutex<VecDeque<SliceWorkerJob>>>,
+    worker_cv: Arc<Condvar>,
+    dequeue_thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl SliceDecoderSlot {
+    fn shutdown(&mut self) {
+        self.running.set(false);
+        self.async_input.wake_all();
+        {
+            let mut jobs = self.worker_jobs.lock();
+            jobs.push_back(SliceWorkerJob::Shutdown);
+        }
+        self.worker_cv.notify_all();
+        if let Some(handle) = self.dequeue_thread.take() {
+            handle.join().ok();
+        }
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn is_software_decoder_name(name: &str) -> bool {
+    name.starts_with("OMX.google") || name.starts_with("c2.android")
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn default_color_standard(color_space: SliceColorSpace) -> ColorStandard {
+    if color_space.is_hdr() {
+        ColorStandard::Bt2020
+    } else {
+        ColorStandard::Bt709
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn apply_slice_color_format_keys(format: &mut MediaFormat, color_space: SliceColorSpace) {
+    // Android MediaFormat standard constants (MediaFormat.java):
+    // COLOR_STANDARD_BT709 = 1, COLOR_STANDARD_BT2020 = 6
+    // COLOR_RANGE_FULL = 1, COLOR_RANGE_LIMITED = 2
+    // COLOR_TRANSFER_SDR_VIDEO = 3, COLOR_TRANSFER_ST2084 = 6
+    let (color_standard, color_transfer) = if color_space.is_hdr() {
+        (6, 6)
+    } else {
+        (1, 3)
+    };
+    let color_range = if color_space.is_full_range() { 1 } else { 2 };
+
+    format.set_i32("color-standard", color_standard);
+    format.set_i32("color-range", color_range);
+    format.set_i32("color-transfer", color_transfer);
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn parse_output_format_meta(
+    fmt: &MediaFormat,
+    expected_color_space: SliceColorSpace,
+) -> (SliceOutputFormatMeta, Option<i32>, Option<i32>) {
+    let format_crop = fmt.rect("crop").and_then(|(l, t, r, b)| {
+        if l >= 0 && t >= 0 && r >= l && b >= t {
+            Some(CropRect::from_inclusive(l as u32, t as u32, r as u32, b as u32))
+        } else {
+            None
+        }
+    });
+    let raw_std = fmt.i32("color-standard");
+    let raw_range = fmt.i32("color-range");
+    // Android MediaFormat: COLOR_STANDARD_BT601_PAL = 2, COLOR_STANDARD_BT601_NTSC = 4
+    let color_standard = match raw_std {
+        Some(2 | 4) => ColorStandard::Bt601,
+        Some(6) => ColorStandard::Bt2020,
+        Some(1) => ColorStandard::Bt709,
+        _ => default_color_standard(expected_color_space),
+    };
+    (
+        SliceOutputFormatMeta {
+            format_crop,
+            color_standard,
+        },
+        raw_std,
+        raw_range,
+    )
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+struct SliceMediaFormatParams<'a> {
+    slice_id: u8,
+    codec: CodecType,
+    width: u32,
+    height: u32,
+    csd_0: &'a [u8],
+    color_space: SliceColorSpace,
+    operating_rate_hz: i32,
+    options: &'a [(String, MediacodecProperty)],
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn build_slice_media_format(
+    params: &SliceMediaFormatParams<'_>,
+    include_low_latency: bool,
+) -> MediaFormat {
+    let mut format = MediaFormat::new();
+    format.set_str("mime", mime_for_codec(params.codec));
+    format.set_i32("width", params.width as i32);
+    format.set_i32("height", params.height as i32);
+    if !params.csd_0.is_empty() {
+        format.set_buffer("csd-0", params.csd_0);
+    }
+    apply_slice_color_format_keys(&mut format, params.color_space);
+
+    // Apply low-latency defaults BEFORE user `options` so user settings can always override.
+    if include_low_latency {
+        format.set_i32("low-latency", 1);
+    }
+    format.set_i32("priority", 0);
+    format.set_i32("operating-rate", params.operating_rate_hz);
+    format.set_i32("vendor.qti-ext-dec-low-latency.enable", 1);
+    format.set_i32("vendor.low-latency.enable", 1);
+    format.set_i32("vendor.rtc-ext-dec-low-latency.enable", 1);
+    format.set_i32("max-bframes", 0);
+
+    for (key, prop) in params.options {
+        let maybe_error = match prop.ty {
+            MediacodecPropType::Float => prop
+                .value
+                .parse()
+                .map(|value| format.set_f32(key, value))
+                .to_any(),
+            MediacodecPropType::Int32 => prop
+                .value
+                .parse()
+                .map(|value| format.set_i32(key, value))
+                .to_any(),
+            MediacodecPropType::Int64 => prop
+                .value
+                .parse()
+                .map(|value| format.set_i64(key, value))
+                .to_any(),
+            MediacodecPropType::String => {
+                format.set_str(key, &prop.value);
+                Ok(())
+            }
+        };
+        if let Err(e) = maybe_error {
+            error!(
+                "[slice-stream] slice {} failed to set MediaFormat {key}={}: {e}",
+                params.slice_id, prop.value
+            );
+        }
+    }
+
+    format
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn create_slice_mediacodec_instance(
+    slice_id: u8,
+    codec_type: CodecType,
+    force_software: bool,
+) -> Result<(MediaCodec, String)> {
+    let decoder = if force_software {
+        let sw_codec_name = match codec_type {
+            CodecType::H264 => "OMX.google.h264.decoder",
+            CodecType::Hevc => "OMX.google.hevc.decoder",
+            CodecType::AV1 => bail!("AV1 is not supported for software decoding"),
+        };
+        MediaCodec::from_codec_name(sw_codec_name)
+            .ok_or_else(|| anyhow!("no such software codec: {sw_codec_name}"))?
+    } else {
+        let mime = mime_for_codec(codec_type);
+        let hw = MediaCodec::from_decoder_type(mime)
+            .ok_or_else(|| anyhow!("unable to find hardware decoder for mime type: {mime}"))?;
+        let codec_name = hw.name().unwrap_or_else(|_| "<unknown>".to_owned());
+        if is_software_decoder_name(&codec_name) {
+            bail!(
+                "[slice-stream] slice {slice_id} resolved to software decoder '{codec_name}' while force_software_decoder=false; refusing mixed HW/SW pool"
+            );
+        }
+        hw
+    };
+
+    let codec_name = decoder.name().unwrap_or_else(|_| "<unknown>".to_owned());
+    Ok((decoder, codec_name))
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn setup_slice_mediacodec_async(
+    params: &SliceMediaFormatParams<'_>,
+    force_software: bool,
+    image_reader: &ImageReader,
+    make_callback: impl Fn() -> AsyncNotifyCallback,
+) -> Result<(MediaCodec, String, MediaFormat)> {
+    let slice_id = params.slice_id;
+    let user_set_low_latency = params.options.iter().any(|(k, _)| k == "low-latency");
+    let attempts: &[bool] = if user_set_low_latency {
+        &[true]
+    } else {
+        &[true, false]
+    };
+
+    let mut last_err = None;
+    for (attempt_idx, &include_low_latency) in attempts.iter().enumerate() {
+        let format = build_slice_media_format(params, include_low_latency);
+        let (mut decoder, codec_name) =
+            create_slice_mediacodec_instance(slice_id, params.codec, force_software)?;
+
+        decoder
+            .set_async_notify_callback(Some(make_callback()))
+            .with_context(|| {
+                format!("failed to set async callback for slice {slice_id} decoder ({codec_name})")
+            })?;
+
+        match decoder.configure(
+            &format,
+            Some(&image_reader.window()?),
+            MediaCodecDirection::Decoder,
+        ) {
+            Ok(()) => {
+                decoder.start().with_context(|| {
+                    format!("failed to start slice {slice_id} decoder ({codec_name})")
+                })?;
+                return Ok((decoder, codec_name, format));
+            }
+            Err(e) => {
+                let err = anyhow!(e).context(format!(
+                    "failed to configure slice {slice_id} decoder ({codec_name})"
+                ));
+                if attempt_idx + 1 < attempts.len() {
+                    warn!(
+                        "[slice-stream] slice {slice_id} configure with low-latency=1 failed ({err:#}); retrying without low-latency key"
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to configure slice {slice_id} decoder")))
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub struct SliceDecoderPoolSource {
+    config: SliceDecoderPoolConfig,
+    epoch: Instant,
+    running: Arc<RelaxedAtomic>,
+    assembler: Arc<Mutex<SliceFrameAssembler<DecodedSliceImage>>>,
+    frame_ready_notifier: Arc<Condvar>,
+    first_frame_logged: Arc<AtomicBool>,
+    event_callback: Arc<dyn Fn(SliceDecoderEvent) + Send + Sync + 'static>,
+    slots: Vec<Option<SliceDecoderSlot>>,
+    buffering_running_average: f32,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+unsafe impl Send for SliceDecoderPoolSource {}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl SliceDecoderPoolSource {
+    pub fn new(
+        config: SliceDecoderPoolConfig,
+        event_callback: impl Fn(SliceDecoderEvent) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let slice_count = config.slice_config.slice_count;
+        let timeout_ns = ((config.frame_interval.as_nanos() as u64).saturating_mul(6) / 10)
+            .clamp(4_000_000, 12_000_000);
+        let assembler_cfg = AssemblerConfig {
+            slice_count,
+            window_slots: DEFAULT_WINDOW_SLOTS,
+            max_reader_images: DEFAULT_MAX_READER_IMAGES,
+            timeout_ns,
+            policy: config.slice_config.assembly_policy,
+            carryover_grace_frames: 2,
+        };
+        let assembler = SliceFrameAssembler::new(assembler_cfg)
+            .map_err(|e| anyhow!("invalid slice frame assembler config: {e}"))?;
+
+        let mut slots = Vec::with_capacity(usize::from(slice_count));
+        slots.resize_with(usize::from(slice_count), || None);
+
+        info!(
+            "[slice-stream] decoder pool created: slices={} policy={:?} window={} max_images={} timeout_ms={:.2}",
+            slice_count,
+            config.slice_config.assembly_policy,
+            DEFAULT_WINDOW_SLOTS,
+            DEFAULT_MAX_READER_IMAGES,
+            timeout_ns as f64 / 1_000_000.0,
+        );
+
+        Ok(Self {
+            config,
+            epoch: Instant::now(),
+            running: Arc::new(RelaxedAtomic::new(true)),
+            assembler: Arc::new(Mutex::new(assembler)),
+            frame_ready_notifier: Arc::new(Condvar::new()),
+            first_frame_logged: Arc::new(AtomicBool::new(false)),
+            event_callback: Arc::new(event_callback),
+            slots,
+            buffering_running_average: 0.0,
+        })
+    }
+
+    pub fn initialize_slice(
+        &mut self,
+        slice_id: u8,
+        codec: CodecType,
+        csd_0: Vec<u8>,
+        encoded_width: u32,
+        encoded_height: u32,
+        color_space: SliceColorSpace,
+    ) -> Result<Option<VideoDecoderSink>> {
+        let idx = usize::from(slice_id);
+        let Some(slot_entry) = self.slots.get_mut(idx) else {
+            bail!("slice_id {slice_id} out of range for pool of {}", self.slots.len());
+        };
+
+        if let Some(existing) = slot_entry
+            && existing.csd_0 == csd_0
+        {
+            return Ok(None);
+        }
+
+        if let Some(mut old_slot) = slot_entry.take() {
+            self.assembler.lock().clear();
+            old_slot.shutdown();
+        }
+
+        let (valid_w, valid_h, fallback_enc_w, fallback_enc_h) = self
+            .config
+            .slice_config
+            .slices
+            .get(idx)
+            .map(|d| {
+                (
+                    d.frame_rect.width,
+                    d.frame_rect.height,
+                    d.encoded_width,
+                    d.encoded_height,
+                )
+            })
+            .unwrap_or((encoded_width, encoded_height, encoded_width, encoded_height));
+
+        let target_enc_w = if encoded_width > 0 {
+            encoded_width
+        } else {
+            fallback_enc_w
+        }
+        .max(16);
+        let target_enc_h = if encoded_height > 0 {
+            encoded_height
+        } else {
+            fallback_enc_h
+        }
+        .max(16);
+
+        let slot_running = Arc::new(RelaxedAtomic::new(true));
+        let codec_lock = Arc::new(RwLock::new(None::<SharedMediaCodec>));
+        let available_inputs = Arc::new(Mutex::new(VecDeque::<usize>::new()));
+        let input_available_cv = Arc::new(Condvar::new());
+        let pending_timestamps = Arc::new(Mutex::new(VecDeque::<(u64, u64)>::new()));
+        let async_input = Arc::new(SliceAsyncInput {
+            slice_id,
+            running: Arc::clone(&slot_running),
+            codec: Arc::clone(&codec_lock),
+            available_inputs: Arc::clone(&available_inputs),
+            input_available_cv: Arc::clone(&input_available_cv),
+            pending_timestamps: Arc::clone(&pending_timestamps),
+            next_seq: AtomicU64::new(0),
+        });
+        let worker_jobs = Arc::new(Mutex::new(VecDeque::<SliceWorkerJob>::new()));
+        let worker_cv = Arc::new(Condvar::new());
+        let init_ready = Arc::new(Mutex::new(false));
+        let decoder_ready_notifier = Arc::new(Condvar::new());
+        let init_error = Arc::new(Mutex::new(None::<String>));
+        let operating_rate_hz = (1.0 / self.config.frame_interval.as_secs_f32().max(1e-4))
+            .ceil()
+            .clamp(60.0, 1000.0) as i32;
+
+        let thread_name = format!("slice-dec-{slice_id}");
+        let worker_closure = {
+            let pool_running = Arc::clone(&self.running);
+            let slot_running = Arc::clone(&slot_running);
+            let codec_lock = Arc::clone(&codec_lock);
+            let available_inputs = Arc::clone(&available_inputs);
+            let input_available_cv = Arc::clone(&input_available_cv);
+            let pending_timestamps = Arc::clone(&pending_timestamps);
+            let worker_jobs = Arc::clone(&worker_jobs);
+            let worker_cv = Arc::clone(&worker_cv);
+            let init_ready = Arc::clone(&init_ready);
+            let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
+            let init_error = Arc::clone(&init_error);
+            let assembler = Arc::clone(&self.assembler);
+            let frame_ready_notifier = Arc::clone(&self.frame_ready_notifier);
+            let first_frame_logged = Arc::clone(&self.first_frame_logged);
+            let event_callback = Arc::clone(&self.event_callback);
+            let options = self.config.options.clone();
+            let force_software = self.config.force_software_decoder;
+            let slice_count = self.config.slice_config.slice_count;
+            let epoch = self.epoch;
+            let csd_0_clone = csd_0.clone();
+
+            move || {
+                let signal_ready = || {
+                    *init_ready.lock() = true;
+                    decoder_ready_notifier.notify_one();
+                };
+
+                let mut image_reader = match ImageReader::new_with_usage(
+                    target_enc_w as i32,
+                    target_enc_h as i32,
+                    ImageFormat::PRIVATE,
+                    HardwareBufferUsage::GPU_SAMPLED_IMAGE,
+                    DEFAULT_MAX_READER_IMAGES as i32,
+                ) {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        let msg = format!(
+                            "[slice-stream] slice {slice_id} ImageReader init failed: {e}"
+                        );
+                        error!("{msg}");
+                        *init_error.lock() = Some(msg.clone());
+                        slot_running.set(false);
+                        signal_ready();
+                        event_callback(SliceDecoderEvent::FatalError(msg));
+                        return;
+                    }
+                };
+
+                let format_meta = Arc::new(Mutex::new(SliceOutputFormatMeta {
+                    format_crop: None,
+                    color_standard: default_color_standard(color_space),
+                }));
+
+                let listener_res = image_reader.set_image_listener(Box::new({
+                    let pool_running = Arc::clone(&pool_running);
+                    let slot_running = Arc::clone(&slot_running);
+                    let assembler = Arc::clone(&assembler);
+                    let frame_ready_notifier = Arc::clone(&frame_ready_notifier);
+                    let first_frame_logged = Arc::clone(&first_frame_logged);
+                    let format_meta = Arc::clone(&format_meta);
+                    let pending_timestamps = Arc::clone(&pending_timestamps);
+                    let event_callback = Arc::downgrade(&event_callback);
+                    move |reader| {
+                        if !pool_running.value() || !slot_running.value() {
+                            return;
+                        }
+
+                        // Drain all available images from AImageReader immediately so no decoded
+                        // slice lingers across frames inside the BufferQueue.
+                        for _ in 0..DEFAULT_MAX_READER_IMAGES {
+                            if !pool_running.value() || !slot_running.value() {
+                                break;
+                            }
+
+                            match reader.acquire_next_image() {
+                                Ok(AcquireResult::Image(image)) => {
+                                    let fake_ts_ns = match image.timestamp() {
+                                        Ok(ts) if ts >= 0 => ts as u64,
+                                        Ok(_) | Err(_) => continue,
+                                    };
+                                    let decode_seq = fake_ts_ns.saturating_add(SLICE_PTS_ROUNDING_NS)
+                                        / SLICE_PTS_STEP_NS;
+                                    let Some(ts_ns) =
+                                        resolve_pending_timestamp(&pending_timestamps, decode_seq)
+                                    else {
+                                        warn!(
+                                            "[slice-stream] slice {slice_id} unmatched decode_seq={decode_seq} (raw_ts={fake_ts_ns}); dropping image"
+                                        );
+                                        continue;
+                                    };
+
+                                    let Ok(hw_buf) = image.hardware_buffer() else {
+                                        continue;
+                                    };
+                                    let desc = hw_buf.describe();
+                                    let buffer_extent = BufferExtent::new(desc.width, desc.height);
+                                    let aimage_crop = image.crop_rect().ok().and_then(|r| {
+                                        if r.left >= 0
+                                            && r.top >= 0
+                                            && r.right > r.left
+                                            && r.bottom > r.top
+                                        {
+                                            Some(CropRect::new(
+                                                r.left as u32,
+                                                r.top as u32,
+                                                r.right as u32,
+                                                r.bottom as u32,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    let meta = *format_meta.lock();
+                                    let crop_rect = CropRect::resolve_with_fallback(
+                                        aimage_crop,
+                                        meta.format_crop,
+                                        valid_w,
+                                        valid_h,
+                                        buffer_extent,
+                                    );
+                                    let hardware_buffer = hw_buf.as_ptr().cast();
+                                    let decoded = DecodedSliceImage {
+                                        slice_id,
+                                        _image: image,
+                                        hardware_buffer,
+                                        buffer_extent,
+                                        crop_rect,
+                                        color_standard: meta.color_standard,
+                                    };
+
+                                    let now_ns = monotonic_ns(epoch);
+                                    let frame_completed = {
+                                        let mut guard = assembler.lock();
+                                        let outcome =
+                                            guard.push_slice(slice_id, ts_ns, now_ns, decoded);
+                                        outcome.completed_timestamp_ns.is_some()
+                                    };
+
+                                    if frame_completed {
+                                        frame_ready_notifier.notify_one();
+                                        if !first_frame_logged.swap(true, Ordering::Relaxed) {
+                                            info!(
+                                                "[slice-stream] first assembled frame ts={ts_ns} slices={slice_count} crop={crop_rect:?} buf={buffer_extent:?} color={:?}",
+                                                meta.color_standard,
+                                            );
+                                        }
+                                    }
+
+                                    if let Some(cb) = event_callback.upgrade() {
+                                        cb(SliceDecoderEvent::SliceDecoded {
+                                            timestamp: Duration::from_nanos(ts_ns),
+                                            slice_id,
+                                            frame_completed,
+                                        });
+                                    }
+                                }
+                                Ok(AcquireResult::NoBufferAvailable) => break,
+                                Ok(AcquireResult::MaxImagesAcquired) => {
+                                    error!(
+                                        "[slice-stream] slice {slice_id} ImageReader MaxImagesAcquired; pruning assembler window"
+                                    );
+                                    let now_ns = monotonic_ns(epoch);
+                                    assembler.lock().prune_expired(now_ns);
+                                    break;
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "[slice-stream] slice {slice_id} ImageReader error: {e}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }));
+
+                if let Err(e) = listener_res
+                    .and_then(|()| image_reader.set_buffer_removed_listener(Box::new(|_, _| ())))
+                {
+                    let msg = format!(
+                        "[slice-stream] slice {slice_id} ImageReader listener setup failed: {e}"
+                    );
+                    error!("{msg}");
+                    *init_error.lock() = Some(msg.clone());
+                    slot_running.set(false);
+                    signal_ready();
+                    event_callback(SliceDecoderEvent::FatalError(msg));
+                    return;
+                }
+
+                let error_counter = Arc::new(AtomicU32::new(0));
+                let make_callback = || AsyncNotifyCallback {
+                    on_input_available: Some(Box::new({
+                        let pool_running = Arc::clone(&pool_running);
+                        let slot_running = Arc::clone(&slot_running);
+                        let available_inputs = Arc::clone(&available_inputs);
+                        let input_available_cv = Arc::clone(&input_available_cv);
+                        move |index| {
+                            if !pool_running.value() || !slot_running.value() {
+                                return;
+                            }
+                            available_inputs.lock().push_back(index);
+                            input_available_cv.notify_one();
+                        }
+                    })),
+                    on_output_available: Some(Box::new({
+                        let pool_running = Arc::clone(&pool_running);
+                        let slot_running = Arc::clone(&slot_running);
+                        let worker_jobs = Arc::clone(&worker_jobs);
+                        let worker_cv = Arc::clone(&worker_cv);
+                        let error_counter = Arc::clone(&error_counter);
+                        move |index, _info| {
+                            if !pool_running.value() || !slot_running.value() {
+                                return;
+                            }
+                            error_counter.store(0, Ordering::Relaxed);
+                            worker_jobs
+                                .lock()
+                                .push_back(SliceWorkerJob::ReleaseOutput(index));
+                            worker_cv.notify_one();
+                        }
+                    })),
+                    on_format_changed: Some(Box::new({
+                        let format_meta = Arc::clone(&format_meta);
+                        move |out_fmt| {
+                            let (meta, raw_std, raw_range) =
+                                parse_output_format_meta(out_fmt, color_space);
+                            *format_meta.lock() = meta;
+                            info!(
+                                "[slice-stream] slice {slice_id} output format changed: crop={:?} color_std={:?} raw_std={raw_std:?} raw_range={raw_range:?}",
+                                meta.format_crop, meta.color_standard,
+                            );
+                        }
+                    })),
+                    on_error: Some(Box::new({
+                        let pool_running = Arc::clone(&pool_running);
+                        let slot_running = Arc::clone(&slot_running);
+                        let error_counter = Arc::clone(&error_counter);
+                        let event_callback = Arc::downgrade(&event_callback);
+                        move |err, action_code, detail| {
+                            if !pool_running.value() || !slot_running.value() {
+                                return;
+                            }
+                            let detail_str = detail.to_string_lossy();
+                            let is_malformed = matches!(err, MediaError::ErrorMalformed)
+                                || detail_str.contains("MALFORMED")
+                                || detail_str.contains("-1007");
+                            let recoverable = action_code.is_recoverable();
+                            let transient = action_code.is_transient();
+                            let fatal = !recoverable && !transient;
+                            let msg = format!(
+                                "{err:?} (recoverable={recoverable}, transient={transient}): {detail_str}"
+                            );
+                            error!(
+                                "[slice-stream] slice {slice_id} async codec error (malformed={is_malformed}, fatal={fatal}): {msg}"
+                            );
+                            if let Some(cb) = event_callback.upgrade() {
+                                cb(SliceDecoderEvent::SliceError {
+                                    slice_id,
+                                    is_malformed,
+                                    detail: msg.clone(),
+                                });
+                                let count = error_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                if fatal || count > 10 {
+                                    cb(SliceDecoderEvent::FatalError(format!(
+                                        "slice {slice_id} fatal/excessive decoder error (count={count}): {msg}"
+                                    )));
+                                }
+                            }
+                        }
+                    })),
+                };
+
+                let format_params = SliceMediaFormatParams {
+                    slice_id,
+                    codec,
+                    width: target_enc_w,
+                    height: target_enc_h,
+                    csd_0: &csd_0_clone,
+                    color_space,
+                    operating_rate_hz,
+                    options: &options,
+                };
+                let (decoder, codec_name, format) = match setup_slice_mediacodec_async(
+                    &format_params,
+                    force_software,
+                    &image_reader,
+                    make_callback,
+                ) {
+                    Ok(triple) => triple,
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        error!("{msg}");
+                        *init_error.lock() = Some(msg.clone());
+                        slot_running.set(false);
+                        signal_ready();
+                        event_callback(SliceDecoderEvent::FatalError(msg));
+                        return;
+                    }
+                };
+
+                info!(
+                    "[slice-stream] slice {slice_id} async decoder initialized: codec={codec_name} enc={target_enc_w}x{target_enc_h} valid={valid_w}x{valid_h} color={color_space:?} format={format}"
+                );
+
+                let decoder = Arc::new(FakeThreadSafe(decoder));
+                *codec_lock.write() = Some(Arc::clone(&decoder));
+                signal_ready();
+
+                // Adapted from WiVRn (client/decoder/android/android_decoder.cpp):
+                // Offload AMediaCodec_releaseOutputBuffer(idx, true) off the NDK callback thread
+                // onto this per-slice worker to eliminate 1 ms polling jitter and releaseAtTime hold.
+                while pool_running.value() && slot_running.value() {
+                    let job = {
+                        let mut jobs = worker_jobs.lock();
+                        while jobs.is_empty() && pool_running.value() && slot_running.value() {
+                            worker_cv.wait(&mut jobs);
+                        }
+                        jobs.pop_front()
+                    };
+
+                    match job {
+                        Some(SliceWorkerJob::ReleaseOutput(index)) => {
+                            let codec_guard = codec_lock.read();
+                            if let Some(active_decoder) = codec_guard.as_ref()
+                                && let Err(e) =
+                                    active_decoder.release_output_buffer_by_index(index, true)
+                            {
+                                error!(
+                                    "[slice-stream] slice {slice_id} async release error (idx={index}): {e}"
+                                );
+                            }
+                        }
+                        Some(SliceWorkerJob::Shutdown) | None => break,
+                    }
+                }
+
+                // Wait for any active push_frame_nal read lock before stopping/deleting MediaCodec.
+                let _ = codec_lock.write().take();
+                let _ = decoder.stop();
+                drop(decoder);
+                drop(image_reader);
+            }
+        };
+
+        let dequeue_thread = thread::Builder::new()
+            .name(thread_name)
+            .spawn(worker_closure)
+            .with_context(|| format!("failed to spawn slice {slice_id} decoder worker thread"))?;
+
+        {
+            let mut ready = init_ready.lock();
+            while !*ready && slot_running.value() {
+                decoder_ready_notifier.wait(&mut ready);
+            }
+        }
+
+        if let Some(err_msg) = init_error.lock().take() {
+            let _ = dequeue_thread.join();
+            bail!("{err_msg}");
+        }
+
+        let sink = VideoDecoderSink {
+            inner: Arc::new(Mutex::new(None)),
+            slice_async: Some(Arc::clone(&async_input)),
+        };
+        *slot_entry = Some(SliceDecoderSlot {
+            csd_0,
+            running: slot_running,
+            async_input,
+            worker_jobs,
+            worker_cv,
+            dequeue_thread: Some(dequeue_thread),
+        });
+
+        Ok(Some(sink))
+    }
+
+    pub fn wait_for_assembled_frame(&mut self, deadline: Instant) -> Option<AssembledSliceFrame> {
+        let mut guard = self.assembler.lock();
+        // Release previous render frame's AImages back to their AImageReaders first.
+        guard.release_active_frame();
+
+        // Wait until at least one complete frame is ready or deadline expires.
+        while guard.ready_frame_count() == 0 && self.running.value() {
+            if self
+                .frame_ready_notifier
+                .wait_until(&mut guard, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+
+        if !self.running.value() {
+            return None;
+        }
+
+        // Sample ready backlog BEFORE pinning so `buffering_running_average` tracks real queue
+        // depth (matching stock `VideoDecoderSource::dequeue_frame` semantics).
+        let ready_count = guard.ready_frame_count();
+        self.buffering_running_average = self.buffering_running_average
+            * self.config.buffering_history_weight
+            + ready_count as f32 * (1.0 - self.config.buffering_history_weight);
+
+        let cur_ns = monotonic_ns(self.epoch);
+        let pinned = if ready_count > 1
+            || (ready_count == 1
+                && self.buffering_running_average > self.config.max_buffering_frames)
+        {
+            // Drain excess backlog immediately to the newest complete frame, dropping all older
+            // slots and returning their AImages to their AImageReaders.
+            guard.try_pin_latest_ready(cur_ns).is_some()
+        } else {
+            guard.try_pin_ready(cur_ns).is_some()
+        };
+
+        if !pinned {
+            return None;
+        }
+
+        let frame = guard.active_frame()?;
+        let timestamp = Duration::from_nanos(frame.timestamp_ns);
+        let decoded_mask = frame.present_mask;
+        let carried_over_mask = if frame.is_carryover_partial {
+            frame.missing_mask()
+        } else {
+            0
+        };
+        let is_carryover_partial = frame.is_carryover_partial;
+
+        let mut surfaces = Vec::with_capacity(frame.slices.len());
+        for slice in frame.slices.iter().flatten() {
+            surfaces.push(DecodedSliceSurface {
+                slice_id: slice.slice_id,
+                hardware_buffer: slice.hardware_buffer,
+                buffer_extent: slice.buffer_extent,
+                crop_rect: slice.crop_rect,
+                color_standard: slice.color_standard,
+            });
+        }
+
+        Some(AssembledSliceFrame {
+            timestamp,
+            surfaces,
+            decoded_mask,
+            carried_over_mask,
+            is_carryover_partial,
+        })
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl Drop for SliceDecoderPoolSource {
+    fn drop(&mut self) {
+        // Strict teardown order:
+        // 1. Stop accepting new images and wake any waiting render thread.
+        self.running.set(false);
+        self.frame_ready_notifier.notify_all();
+        // 2. Release active_frame and all window slots (returns all AImages to AImageReaders
+        //    BEFORE stopping any AMediaCodec).
+        self.assembler.lock().clear();
+        // 3. Stop and join all per-slice MediaCodec + ImageReader worker threads.
+        for slot in self.slots.iter_mut().flatten() {
+            slot.shutdown();
+        }
+        // 4. Final sweep in case an AImage callback raced with step 1.
+        self.assembler.lock().clear();
+    }
 }

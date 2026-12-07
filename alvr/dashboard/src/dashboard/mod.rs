@@ -217,6 +217,8 @@ impl eframe::App for Dashboard {
                 | EventType::Tracking(_)
                 | EventType::Buttons(_)
                 | EventType::Haptics(_) => (),
+                #[cfg(feature = "slice-stream-gpl")]
+                EventType::SliceFrameTelemetry(_) => (),
             }
         }
 

@@ -3,6 +3,8 @@ mod staging;
 mod stream;
 
 pub use lobby::*;
+#[cfg(feature = "slice-stream-gpl")]
+pub use staging::DecodedSliceSurface;
 pub use stream::*;
 
 use alvr_common::{

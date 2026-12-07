@@ -10,6 +10,12 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 trace-performance = ["profiling/profile-with-tracy"]
+slice-stream-gpl = [
+    "alvr_packets/slice-stream-gpl",
+    "alvr_session/slice-stream-gpl",
+    "alvr_events/slice-stream-gpl",
+    "dep:alvr_slice_stream",
+]
 
 [dependencies]
 alvr_adb.workspace = true
@@ -21,6 +27,7 @@ alvr_packets.workspace = true
 alvr_server_io.workspace = true
 alvr_session.workspace = true
 alvr_sockets.workspace = true
+alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream", optional = true }
 
 ash = "0.38"
 axum = { version = "0.8", features = ["ws"] }
@@ -43,3 +50,11 @@ tower-http = { version = "0.6", features = ["cors", "set-header"] }
 serde = "1"
 serde_json = "1"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }

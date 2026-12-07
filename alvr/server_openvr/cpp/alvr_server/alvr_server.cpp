@@ -391,6 +391,21 @@ void RequestIDR() {
 #endif
 }
 
+#ifdef ALVR_SLICE_STREAM_GPL
+void RequestSliceIDR(uint32_t slice_mask) {
+    Info("[slice-stream] RequestSliceIDR mask=0x%x", slice_mask);
+#ifdef _WIN32
+    if (g_driver_provider.hmd && g_driver_provider.hmd->m_encoder) {
+        g_driver_provider.hmd->m_encoder->InsertSliceIDR(slice_mask);
+    }
+#elif __linux__
+    if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
+        g_driver_provider.hmd->m_directModeComponent->RequestSliceIdr(slice_mask);
+    }
+#endif
+}
+#endif
+
 void SetTracking(
     unsigned long long targetTimestampNs,
     float controllerPoseTimeOffsetS,

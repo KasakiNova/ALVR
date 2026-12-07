@@ -233,6 +233,8 @@ pub extern "C" fn alvr_initialize(capabilities: AlvrClientCapabilities) {
         prefer_10bit: capabilities.prefer_10bit,
         preferred_encoding_gamma: capabilities.preferred_encoding_gamma,
         prefer_hdr: capabilities.prefer_hdr,
+        #[cfg(feature = "slice-stream-gpl")]
+        slice_capabilities: None,
     };
 
     *CLIENT_CORE_CONTEXT.lock() = Some(ClientCoreContext::new(capabilities, vec![]));
@@ -317,6 +319,8 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                     },
                 }
             }
+            #[cfg(feature = "slice-stream-gpl")]
+            ClientCoreEvent::SliceDecoderConfig { .. } => return false,
             ClientCoreEvent::RealTimeConfig(_) => AlvrEvent::RealTimeConfig {},
         };
 

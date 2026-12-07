@@ -7,6 +7,12 @@ CEncoder::CEncoder()
 }
 
 CEncoder::~CEncoder() {
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_slicePool) {
+        m_slicePool->Shutdown();
+        m_slicePool.reset();
+    }
+#endif
     if (m_videoEncoder) {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
@@ -18,6 +24,18 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     m_FrameRender->Startup();
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    const auto& sliceCfg = Settings_Instance()->m_sliceConfig;
+    if (sliceCfg.enabled && sliceCfg.slice_count > 1) {
+        auto pool = std::make_unique<alvr_slice_stream::Win32SliceEncoderPool>();
+        if (pool->Initialize(d3dRender, sliceCfg, encoderWidth, encoderHeight)) {
+            m_slicePool = std::move(pool);
+            return;
+        }
+        Warn("[slice-stream] Win32SliceEncoderPool unavailable; falling back to stock VideoEncoder.");
+    }
+#endif
 
     Exception vplException;
     Exception vceException;
@@ -129,12 +147,21 @@ void CEncoder::Run() {
             break;
 
         if (m_FrameRender->GetTexture()) {
-            m_videoEncoder->Transmit(
-                m_FrameRender->GetTexture().Get(),
-                m_presentationTime,
-                m_targetTimestampNs,
-                m_scheduler.CheckIDRInsertion()
-            );
+#ifdef ALVR_SLICE_STREAM_GPL
+            if (m_slicePool && m_slicePool->IsInitialized()) {
+                m_slicePool->SubmitFrame(
+                    m_FrameRender->GetTexture().Get(), m_presentationTime, m_targetTimestampNs
+                );
+            } else
+#endif
+            if (m_videoEncoder) {
+                m_videoEncoder->Transmit(
+                    m_FrameRender->GetTexture().Get(),
+                    m_presentationTime,
+                    m_targetTimestampNs,
+                    m_scheduler.CheckIDRInsertion()
+                );
+            }
         }
 
         m_encodeFinished.Set();
@@ -145,6 +172,12 @@ void CEncoder::Stop() {
     m_bExiting = true;
     m_newFrameReady.Set();
     Join();
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_slicePool) {
+        m_slicePool->Shutdown();
+        m_slicePool.reset();
+    }
+#endif
     m_FrameRender.reset();
 }
 
@@ -153,8 +186,39 @@ void CEncoder::NewFrameReady() {
     m_newFrameReady.Set();
 }
 
-void CEncoder::WaitForEncode() { m_encodeFinished.Wait(); }
+void CEncoder::WaitForEncode() {
+    m_encodeFinished.Wait();
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_slicePool && m_slicePool->IsInitialized()) {
+        m_slicePool->WaitForNextSlotReady();
+    }
+#endif
+}
 
-void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
+void CEncoder::OnStreamStart() {
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_slicePool && m_slicePool->IsInitialized()) {
+        m_slicePool->OnStreamStart();
+    }
+#endif
+    m_scheduler.OnStreamStart();
+}
 
-void CEncoder::InsertIDR() { m_scheduler.InsertIDR(); }
+void CEncoder::InsertIDR() {
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_slicePool && m_slicePool->IsInitialized()) {
+        m_slicePool->InsertIDR();
+    }
+#endif
+    m_scheduler.InsertIDR();
+}
+
+#ifdef ALVR_SLICE_STREAM_GPL
+void CEncoder::InsertSliceIDR(uint32_t sliceMask) {
+    if (m_slicePool && m_slicePool->IsInitialized()) {
+        m_slicePool->InsertSliceIDR(sliceMask);
+    } else if (sliceMask != 0) {
+        m_scheduler.InsertIDR();
+    }
+}
+#endif

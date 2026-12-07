@@ -8,6 +8,12 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+slice-stream-gpl = [
+    "alvr_client_core/slice-stream-gpl",
+    "alvr_graphics/slice-stream-gpl",
+]
+
 [dependencies]
 alvr_common.workspace = true
 alvr_client_core.workspace = true

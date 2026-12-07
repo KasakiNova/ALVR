@@ -4,6 +4,9 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
+#ifdef ALVR_SLICE_STREAM_GPL
+#include <algorithm>
+#endif
 
 VideoEncoderNVENC::VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int width, int height)
     : m_pD3DRender(pD3DRender)
@@ -56,6 +59,11 @@ void VideoEncoderNVENC::Initialize() {
         m_renderHeight,
         m_bitrateInMBits * 1'000'000L
     );
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_sliceRingSlots > 1) {
+        m_NvNecoder->SetMinSliceRingBuffers(m_sliceRingSlots);
+    }
+#endif
     try {
         m_NvNecoder->CreateEncoder(&initializeParams);
     } catch (NVENCException e) {
@@ -66,6 +74,40 @@ void VideoEncoderNVENC::Initialize() {
         }
         throw MakeException("NvEnc CreateEncoder failed. Code=%d %hs", e.getErrorCode(), e.what());
     }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_sliceRingSlots > 1) {
+        // Pre-clear registered NVENC input textures once so right/bottom macroblock alignment
+        // padding strips never carry uninitialized VRAM contents.
+        const uint32_t bufCount = m_NvNecoder->GetEncoderBufferCount();
+        for (uint32_t s = 0; s < bufCount; ++s) {
+            ID3D11Texture2D* tex
+                = reinterpret_cast<ID3D11Texture2D*>(m_NvNecoder->GetInputFramePtr(s));
+            if (!tex) {
+                continue;
+            }
+            D3D11_TEXTURE2D_DESC desc = {};
+            tex->GetDesc(&desc);
+            if ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0 && desc.Format != DXGI_FORMAT_NV12
+                && desc.Format != DXGI_FORMAT_P010) {
+                Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+                if (SUCCEEDED(m_pD3DRender->GetDevice()->CreateRenderTargetView(
+                        tex, nullptr, rtv.GetAddressOf()
+                    ))) {
+                    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    m_pD3DRender->GetContext()->ClearRenderTargetView(rtv.Get(), black);
+                }
+            }
+        }
+    }
+    if (!m_NvNecoder->IsAsyncEncodeEnabled()) {
+        Warn(
+            "[slice-stream] NVENC async encode mode unavailable (%dx%d); slice waits may serialize.",
+            m_renderWidth,
+            m_renderHeight
+        );
+    }
+#endif
 
     Debug("CNvEncoder is successfully initialized.\n");
 }
@@ -158,6 +200,166 @@ void VideoEncoderNVENC::Transmit(
         ParseFrameNals(m_codec, buf, len, targetTimestampNs, insertIDR);
     }
 }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+namespace {
+
+bool AreCopyCompatibleDxgiFormats(DXGI_FORMAT a, DXGI_FORMAT b) {
+    if (a == b) {
+        return true;
+    }
+    auto is_rgba8_family = [](DXGI_FORMAT fmt) {
+        return fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            || fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    };
+    auto is_bgra8_family = [](DXGI_FORMAT fmt) {
+        return fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            || fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    };
+    return (is_rgba8_family(a) && is_rgba8_family(b))
+        || (is_bgra8_family(a) && is_bgra8_family(b));
+}
+
+} // namespace
+
+ID3D11Texture2D*
+VideoEncoderNVENC::AcquireDirectSliceInputTexture(uint32_t slotIndex, DXGI_FORMAT srcFormat) {
+    if (!m_NvNecoder || m_sliceRingSlots < 2 || !m_NvNecoder->IsZeroOutputDelay()
+        || m_NvNecoder->GetEncoderBufferCount() < m_sliceRingSlots) {
+        return nullptr;
+    }
+
+    ID3D11Texture2D* tex
+        = reinterpret_cast<ID3D11Texture2D*>(m_NvNecoder->GetInputFramePtr(slotIndex));
+    if (!tex) {
+        return nullptr;
+    }
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    tex->GetDesc(&desc);
+    if (!AreCopyCompatibleDxgiFormats(desc.Format, srcFormat)
+        || desc.Width != static_cast<UINT>(m_renderWidth)
+        || desc.Height != static_cast<UINT>(m_renderHeight)) {
+        return nullptr;
+    }
+    return tex;
+}
+
+void VideoEncoderNVENC::EmitSlicePackets(
+    std::vector<std::vector<uint8_t>>& vPacket, const alvr_slice_stream::SliceEncodeRequest& req
+) {
+    const uint64_t done_us = GetTimestampUs();
+    const uint32_t offset_us = (done_us >= req.submit_time_us)
+        ? static_cast<uint32_t>(done_us - req.submit_time_us)
+        : 0u;
+
+    for (std::vector<uint8_t>& packet : vPacket) {
+        uint8_t* buf = packet.data();
+        int len = static_cast<int>(packet.size());
+
+        if (m_codec == ALVR_CODEC_AV1) {
+            const uint8_t ivf_magic[4] = { 0x44, 0x4B, 0x49, 0x46 };
+            if (len >= 4 && !memcmp(buf, ivf_magic, 4)) {
+                buf += 32;
+                len -= 32;
+            }
+            if (len <= 12) {
+                continue;
+            }
+            buf += 12;
+            len -= 12;
+        }
+
+        if (len <= 0) {
+            continue;
+        }
+
+        ParseSliceFrameNals(
+            req.slice_id,
+            req.slice_count,
+            req.frame_index,
+            req.encoded_width,
+            req.encoded_height,
+            m_codec,
+            buf,
+            len,
+            req.target_timestamp_ns,
+            req.insert_idr,
+            offset_us
+        );
+    }
+}
+
+void VideoEncoderNVENC::TransmitDirectSliceInput(const alvr_slice_stream::SliceEncodeRequest& req) {
+    if (req.reconfigure_bitrate && req.target_bps > 0) {
+        const int fps = std::max(1, static_cast<int>(req.framerate));
+        m_bitrateInMBits = std::max(1, static_cast<int>(req.target_bps / 1'000'000ULL));
+        NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
+        NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
+        initializeParams.encodeConfig = &encodeConfig;
+        FillEncodeConfig(initializeParams, fps, m_renderWidth, m_renderHeight, req.target_bps);
+        NV_ENC_RECONFIGURE_PARAMS reconfigureParams = { NV_ENC_RECONFIGURE_PARAMS_VER };
+        reconfigureParams.reInitEncodeParams = initializeParams;
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        m_NvNecoder->Reconfigure(&reconfigureParams);
+    }
+
+    std::vector<std::vector<uint8_t>> vPacket;
+    NV_ENC_PIC_PARAMS picParams = {};
+    if (req.insert_idr) {
+        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+    }
+
+    m_NvNecoder->EncodeFrameSplitSlot(vPacket, &picParams, req.d3d_submit_mutex, req.slot_index);
+    EmitSlicePackets(vPacket, req);
+}
+
+void VideoEncoderNVENC::TransmitSlice(
+    ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+) {
+    if (req.reconfigure_bitrate && req.target_bps > 0) {
+        const int fps = std::max(1, static_cast<int>(req.framerate));
+        m_bitrateInMBits = std::max(1, static_cast<int>(req.target_bps / 1'000'000ULL));
+        NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
+        NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
+        initializeParams.encodeConfig = &encodeConfig;
+        FillEncodeConfig(
+            initializeParams, fps, m_renderWidth, m_renderHeight, req.target_bps
+        );
+        NV_ENC_RECONFIGURE_PARAMS reconfigureParams = { NV_ENC_RECONFIGURE_PARAMS_VER };
+        reconfigureParams.reInitEncodeParams = initializeParams;
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        m_NvNecoder->Reconfigure(&reconfigureParams);
+    }
+
+    std::vector<std::vector<uint8_t>> vPacket;
+    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
+    ID3D11Texture2D* pInputTexture
+        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
+
+    {
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+    }
+
+    NV_ENC_PIC_PARAMS picParams = {};
+    if (req.insert_idr) {
+        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+    }
+
+    m_NvNecoder->EncodeFrameSplit(vPacket, &picParams, req.d3d_submit_mutex);
+    EmitSlicePackets(vPacket, req);
+}
+#endif
 
 void VideoEncoderNVENC::FillEncodeConfig(
     NV_ENC_INITIALIZE_PARAMS& initializeParams,
@@ -381,6 +583,13 @@ void VideoEncoderNVENC::FillEncodeConfig(
     encodeConfig.rcParams.multiPass
         = static_cast<NV_ENC_MULTI_PASS>(Settings_Instance()->m_nvencMultiPass);
     encodeConfig.rcParams.lowDelayKeyFrameScale = 1;
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_sliceRingSlots > 1) {
+        // Guarantee zero lookahead / zero frame-reorder queue delay in sliced mode.
+        encodeConfig.rcParams.enableLookahead = 0;
+        encodeConfig.rcParams.lookaheadDepth = 0;
+    }
+#endif
 
     if (Settings_Instance()->m_nvencLowDelayKeyFrameScale != -1) {
         encodeConfig.rcParams.lowDelayKeyFrameScale

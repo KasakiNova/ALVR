@@ -22,6 +22,8 @@ pub struct HistoryFrame {
     frame_present: Instant,
     frame_composed: Instant,
     frame_encoded: Instant,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_first_enc_latency: Option<Duration>,
     video_packet_bytes: usize,
     total_pipeline_latency: Duration,
 }
@@ -35,6 +37,8 @@ impl Default for HistoryFrame {
             frame_present: now,
             frame_composed: now,
             frame_encoded: now,
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_first_enc_latency: None,
             video_packet_bytes: 0,
             total_pipeline_latency: Duration::ZERO,
         }
@@ -168,6 +172,57 @@ impl StatisticsManager {
         }
     }
 
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn frame_stage_timings_us(&self, target_timestamp: Duration) -> (u32, u32) {
+        if let Some(frame) = self
+            .history_buffer
+            .iter()
+            .find(|frame| frame.target_timestamp == target_timestamp)
+        {
+            let game_time_us = u32::try_from(
+                frame
+                    .frame_present
+                    .saturating_duration_since(frame.tracking_received)
+                    .as_micros(),
+            )
+            .unwrap_or(u32::MAX);
+            let server_compositor_us = u32::try_from(
+                frame
+                    .frame_composed
+                    .saturating_duration_since(frame.frame_present)
+                    .as_micros(),
+            )
+            .unwrap_or(u32::MAX);
+            (game_time_us, server_compositor_us)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_frame_encoded(
+        &mut self,
+        target_timestamp: Duration,
+        total_bytes: usize,
+        first_slice_enc_latency: Duration,
+        total_enc_latency: Duration,
+    ) {
+        self.video_packets_total += 1;
+        self.video_packets_partial_sum += 1;
+        self.video_bytes_total += total_bytes;
+        self.video_bytes_partial_sum += total_bytes;
+
+        if let Some(frame) = self
+            .history_buffer
+            .iter_mut()
+            .find(|frame| frame.target_timestamp == target_timestamp)
+        {
+            frame.frame_encoded = frame.frame_composed + total_enc_latency;
+            frame.slice_first_enc_latency = Some(first_slice_enc_latency);
+            frame.video_packet_bytes = total_bytes;
+        }
+    }
+
     pub fn report_battery(&mut self, device_id: u64, gauge_value: f32, is_plugged: bool) {
         *self.battery_gauges.entry(device_id).or_default() = BatteryData {
             gauge_value,
@@ -204,6 +259,14 @@ impl StatisticsManager {
                 .frame_encoded
                 .saturating_duration_since(frame.frame_composed);
 
+            // In sliced mode, client `video_decode` (`client_full_dec_span_us`) already spans
+            // server encode tail while slices 1..N finish encoding; subtract non-overlapping
+            // `slice_first_enc_latency` so causal network_latency & throughput_bps are not clamped to 0.
+            #[cfg(feature = "slice-stream-gpl")]
+            let causal_encoder_latency = frame.slice_first_enc_latency.unwrap_or(encoder_latency);
+            #[cfg(not(feature = "slice-stream-gpl"))]
+            let causal_encoder_latency = encoder_latency;
+
             // The network latency cannot be estiamed directly. It is what's left of the total
             // latency after subtracting all other latency intervals. In particular it contains the
             // transport latency of the tracking packet and the interval between the first video
@@ -213,7 +276,7 @@ impl StatisticsManager {
             let network_latency = frame.total_pipeline_latency.saturating_sub(
                 game_time_latency
                     + server_compositor_latency
-                    + encoder_latency
+                    + causal_encoder_latency
                     + client_stats.video_decode
                     + client_stats.video_decoder_queue
                     + client_stats.rendering
@@ -274,7 +337,7 @@ impl StatisticsManager {
                     total_pipeline_latency_s: client_stats.total_pipeline_latency.as_secs_f32(),
                     game_time_s: game_time_latency.as_secs_f32(),
                     server_compositor_s: server_compositor_latency.as_secs_f32(),
-                    encoder_s: encoder_latency.as_secs_f32(),
+                    encoder_s: causal_encoder_latency.as_secs_f32(),
                     network_s: network_latency.as_secs_f32(),
                     decoder_s: client_stats.video_decode.as_secs_f32(),
                     decoder_queue_s: client_stats.video_decoder_queue.as_secs_f32(),
@@ -325,5 +388,19 @@ impl StatisticsManager {
         }
 
         (self.last_vsync_time + self.frame_interval).saturating_duration_since(now)
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn apply_vsync_phase_shift_us(&mut self, delta_us: i32) {
+        let clamped = delta_us.clamp(-300, 300);
+        if clamped > 0 {
+            self.last_vsync_time += Duration::from_micros(clamped as u64);
+        } else if clamped < 0 {
+            let d = Duration::from_micros((-clamped) as u64);
+            self.last_vsync_time = self
+                .last_vsync_time
+                .checked_sub(d)
+                .unwrap_or(self.last_vsync_time);
+        }
     }
 }

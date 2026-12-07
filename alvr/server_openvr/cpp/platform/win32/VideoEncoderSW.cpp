@@ -265,6 +265,135 @@ void VideoEncoderSW::Transmit(
     m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
 }
 
+#ifdef ALVR_SLICE_STREAM_GPL
+void VideoEncoderSW::TransmitSlice(
+    ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+) {
+    if (req.reconfigure_bitrate && req.target_bps > 0) {
+        m_codecContext->bit_rate = static_cast<int64_t>(req.target_bps);
+        m_codecContext->rc_max_rate = static_cast<int64_t>(req.target_bps);
+        m_codecContext->rc_buffer_size = static_cast<int>(
+            req.target_bps / std::max(1.0f, req.framerate) * 1.1f
+        );
+    }
+
+    HRESULT hr = S_OK;
+    {
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        if (!m_stagingTex) {
+            hr = SetupStagingTexture(pTexture);
+            if (FAILED(hr)) {
+                Error("Failed to setup SW slice staging texture: %p %ls", hr, GetErrorStr(hr).c_str());
+                return;
+            }
+        }
+        hr = CopyTexture(pTexture);
+        if (FAILED(hr)) {
+            Error("Failed to copy SW slice texture to staging: %p %ls", hr, GetErrorStr(hr).c_str());
+            return;
+        }
+    }
+
+    auto unmap_staging = [&]() {
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
+    };
+
+    AVPixelFormat inputFormat = AV_PIX_FMT_RGBA;
+    if (Settings_Instance()->m_enableHdr) {
+        inputFormat
+            = Settings_Instance()->m_use10bitEncoder ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
+    }
+
+    if (!m_scalerContext) {
+        m_scalerContext = sws_getContext(
+            m_stagingTexDesc.Width,
+            m_stagingTexDesc.Height,
+            inputFormat,
+            m_codecContext->width,
+            m_codecContext->height,
+            m_codecContext->pix_fmt,
+            SWS_BILINEAR,
+            NULL,
+            NULL,
+            NULL
+        );
+        if (!m_scalerContext) {
+            Error("Couldn't initialize SWScaler for slice.");
+            unmap_staging();
+            return;
+        }
+    }
+
+    m_transferredFrame->width = m_stagingTexDesc.Width;
+    m_transferredFrame->height = m_stagingTexDesc.Height;
+    m_transferredFrame->data[0] = reinterpret_cast<uint8_t*>(m_stagingTexMap.pData);
+    m_transferredFrame->linesize[0] = m_stagingTexMap.RowPitch;
+    m_transferredFrame->format = inputFormat;
+    m_transferredFrame->pts = req.target_timestamp_ns;
+
+    if (sws_scale(
+            m_scalerContext,
+            m_transferredFrame->data,
+            m_transferredFrame->linesize,
+            0,
+            m_transferredFrame->height,
+            m_encoderFrame->data,
+            m_encoderFrame->linesize
+        )
+        == 0) {
+        Error("SWScale failed for slice.");
+        unmap_staging();
+        return;
+    }
+
+    unmap_staging();
+
+    m_encoderFrame->pict_type = req.insert_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    m_encoderFrame->pts = req.target_timestamp_ns;
+
+    int err = avcodec_send_frame(m_codecContext, m_encoderFrame);
+    if (err < 0) {
+        Error("SW slice avcodec_send_frame failed: %d", err);
+        return;
+    }
+
+    while (true) {
+        AVPacket* packet = av_packet_alloc();
+        err = avcodec_receive_packet(m_codecContext, packet);
+        if (err != 0) {
+            av_packet_free(&packet);
+            break;
+        }
+        const uint64_t done_us = GetTimestampUs();
+        const uint32_t offset_us = (done_us >= req.submit_time_us)
+            ? static_cast<uint32_t>(done_us - req.submit_time_us)
+            : 0u;
+        const bool isIdr = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+        ParseSliceFrameNals(
+            req.slice_id,
+            req.slice_count,
+            req.frame_index,
+            req.encoded_width,
+            req.encoded_height,
+            m_codec,
+            packet->data,
+            packet->size,
+            static_cast<unsigned long long>(packet->pts),
+            isIdr,
+            offset_us
+        );
+        av_packet_free(&packet);
+    }
+}
+#endif
+
 HRESULT VideoEncoderSW::SetupStagingTexture(ID3D11Texture2D* pTexture) {
     D3D11_TEXTURE2D_DESC desc;
     pTexture->GetDesc(&desc);

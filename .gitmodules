@@ -2,3 +2,6 @@
 	path = openvr
 	url = https://github.com/ValveSoftware/openvr.git
 	shallow = true
+[submodule "alvr-modules"]
+	path = alvr-modules
+	url = https://github.com/KasakiNova/alvr-other-modules.git

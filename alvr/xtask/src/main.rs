@@ -50,6 +50,7 @@ FLAGS:
     --release           Optimized build with less debug checks. For build subcommands
     --profiling         Enable Profiling
     --gpl               Bundle GPL libraries (FFmpeg). Only for Windows
+    --slice-stream-gpl  Enable optional GPL-3.0-or-later parallel slice streaming submodule
     --nightly           Append nightly tag to versions. For bump subcommand
     --no-rebuild        Do not rebuild the streamer with run-streamer
     --ci                Do some CI related tweaks. Depends on the other flags and subcommand
@@ -178,6 +179,7 @@ fn main() {
         };
         let profiling = args.contains("--profiling");
         let gpl = args.contains("--gpl");
+        let slice_stream_gpl = args.contains("--slice-stream-gpl");
         let is_nightly = args.contains("--nightly");
         let no_rebuild = args.contains("--no-rebuild");
         let for_ci = args.contains("--ci");
@@ -228,21 +230,42 @@ fn main() {
                         );
                     }
                 }
-                "build-streamer" => {
-                    build::build_streamer(profile, gpl, None, false, profiling, keep_config)
-                }
+                "build-streamer" => build::build_streamer(
+                    profile,
+                    gpl,
+                    slice_stream_gpl,
+                    None,
+                    false,
+                    profiling,
+                    keep_config,
+                ),
                 "build-launcher" => build::build_launcher(profile, false),
-                "build-server-lib" => build::build_server_lib(profile, None, false),
-                "build-client" => build::build_android_client(profile),
-                "build-client-lib" => {
-                    build::build_android_client_core_lib(profile, link_stdcpp, all_targets)
+                "build-server-lib" => {
+                    build::build_server_lib(profile, slice_stream_gpl, None, false)
                 }
-                "build-client-xr-lib" => {
-                    build::build_android_client_openxr_lib(profile, link_stdcpp)
-                }
+                "build-client" => build::build_android_client(profile, slice_stream_gpl),
+                "build-client-lib" => build::build_android_client_core_lib(
+                    profile,
+                    link_stdcpp,
+                    all_targets,
+                    slice_stream_gpl,
+                ),
+                "build-client-xr-lib" => build::build_android_client_openxr_lib(
+                    profile,
+                    link_stdcpp,
+                    slice_stream_gpl,
+                ),
                 "run-streamer" => {
                     if !no_rebuild {
-                        build::build_streamer(profile, gpl, None, false, profiling, keep_config);
+                        build::build_streamer(
+                            profile,
+                            gpl,
+                            slice_stream_gpl,
+                            None,
+                            false,
+                            profiling,
+                            keep_config,
+                        );
                     }
                     run_streamer();
                 }
@@ -252,12 +275,21 @@ fn main() {
                     }
                     run_launcher();
                 }
-                "package-streamer" => {
-                    packaging::package_streamer(platform, for_ci, !no_nvidia, gpl, root)
-                }
+                "package-streamer" => packaging::package_streamer(
+                    platform,
+                    for_ci,
+                    !no_nvidia,
+                    gpl,
+                    slice_stream_gpl,
+                    root,
+                ),
                 "package-launcher" => packaging::package_launcher(),
-                "package-client" => packaging::package_client_openxr(package_flavor, for_ci),
-                "package-client-lib" => packaging::package_client_lib(link_stdcpp, all_targets),
+                "package-client" => {
+                    packaging::package_client_openxr(package_flavor, for_ci, slice_stream_gpl)
+                }
+                "package-client-lib" => {
+                    packaging::package_client_lib(link_stdcpp, all_targets, slice_stream_gpl)
+                }
                 "format" => format::format(),
                 "check-format" => format::check_format(),
                 "clean" => clean(),

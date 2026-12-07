@@ -2,6 +2,9 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
+#ifdef ALVR_SLICE_STREAM_GPL
+#include <algorithm>
+#endif
 
 #define VPLVERSION(major, minor) (major << 16 | minor)
 #define MAJOR_API_VERSION_REQUIRED 2
@@ -151,6 +154,103 @@ void VideoEncoderVPL::Transmit(
     }
 }
 
+#ifdef ALVR_SLICE_STREAM_GPL
+void VideoEncoderVPL::TransmitSlice(
+    ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+) {
+    if (req.reconfigure_bitrate && req.target_bps > 0) {
+        m_vplEncodeParams.mfx.TargetKbps = static_cast<mfxU16>(
+            std::clamp<uint64_t>(req.target_bps / 1000ULL, 1ULL, 65535ULL)
+        );
+        MFXVideoENCODE_Reset(m_vplSession, &m_vplEncodeParams);
+    }
+
+    struct SurfaceGuard {
+        mfxFrameSurface1* surface = nullptr;
+        ~SurfaceGuard() {
+            if (surface) {
+                surface->FrameInterface->Release(surface);
+            }
+        }
+    };
+
+    mfxFrameSurface1* rawSurface = nullptr;
+    {
+        std::unique_lock<std::mutex> lock;
+        if (req.d3d_submit_mutex) {
+            lock = std::unique_lock<std::mutex>(*req.d3d_submit_mutex);
+        }
+        rawSurface = VplImportTexture(pTexture);
+    }
+
+    SurfaceGuard encSurface { rawSurface };
+    if (!encSurface.surface) {
+        return;
+    }
+
+    mfxEncodeCtrl encodeCtrl = {};
+    encodeCtrl.FrameType = req.insert_idr ? MFX_FRAMETYPE_IDR : 0;
+
+    mfxStatus sts = MFX_ERR_NONE;
+    mfxSyncPoint syncp = nullptr;
+    constexpr int MAX_BUSY_RETRIES = 100;
+    int busyRetries = 0;
+
+    do {
+        sts = MFXVideoENCODE_EncodeFrameAsync(
+            m_vplSession, &encodeCtrl, encSurface.surface, &m_vplBitstream, &syncp
+        );
+        if (sts == MFX_WRN_DEVICE_BUSY) {
+            if (++busyRetries >= MAX_BUSY_RETRIES) {
+                VPL_WARN("device busy timeout, dropping slice frame");
+                return;
+            }
+            Sleep(1);
+        }
+    } while (sts == MFX_WRN_DEVICE_BUSY);
+
+    if (sts == MFX_ERR_MORE_DATA) {
+        return;
+    } else if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
+        ERROR_THROW("not enough buffer");
+    } else if (sts == MFX_ERR_DEVICE_LOST) {
+        ERROR_THROW("device lost");
+    } else if (sts < MFX_ERR_NONE) {
+        ERROR_THROW("unknown encoding status %d", sts);
+    }
+
+    if (syncp) {
+        do {
+            sts = MFXVideoCORE_SyncOperation(m_vplSession, syncp, WAIT_100_MILLISECONDS);
+        } while (sts == MFX_WRN_IN_EXECUTION);
+
+        if (sts == MFX_ERR_NONE) {
+            const uint64_t done_us = GetTimestampUs();
+            const uint32_t offset_us = (done_us >= req.submit_time_us)
+                ? static_cast<uint32_t>(done_us - req.submit_time_us)
+                : 0u;
+            ParseSliceFrameNals(
+                req.slice_id,
+                req.slice_count,
+                req.frame_index,
+                req.encoded_width,
+                req.encoded_height,
+                m_codec,
+                reinterpret_cast<uint8_t*>(m_vplBitstream.Data + m_vplBitstream.DataOffset),
+                static_cast<int>(m_vplBitstream.DataLength),
+                req.target_timestamp_ns,
+                req.insert_idr,
+                offset_us
+            );
+            m_vplBitstream.DataOffset = 0;
+            m_vplBitstream.DataLength = 0;
+        } else {
+            VPL_WARN("SyncOperation returned status %d", sts);
+        }
+    }
+}
+#endif
+
 void VideoEncoderVPL::InitTransferTex() {
     D3D11_TEXTURE2D_DESC transferTexDesc = { UINT(m_renderWidth),
                                              UINT(m_renderHeight),
@@ -248,6 +348,25 @@ void VideoEncoderVPL::InitVplEncode() {
     probeExtBuffer(&m_vplExtCodingOption.Header, "CodingOption");
     probeExtBuffer(&m_vplExtCodingOption2.Header, "CodingOption2");
     probeExtBuffer(&m_vplExtCodingOption3.Header, "CodingOption3");
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    m_vplExtVideoSignalInfo = {};
+    m_vplExtVideoSignalInfo.Header.BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO;
+    m_vplExtVideoSignalInfo.Header.BufferSz = sizeof(m_vplExtVideoSignalInfo);
+    m_vplExtVideoSignalInfo.VideoFormat = 5; // Unspecified
+    m_vplExtVideoSignalInfo.VideoFullRange = 1;
+    m_vplExtVideoSignalInfo.ColourDescriptionPresent = 1;
+    if (Settings_Instance()->m_enableHdr) {
+        m_vplExtVideoSignalInfo.ColourPrimaries = 9; // BT.2020
+        m_vplExtVideoSignalInfo.TransferCharacteristics = 13; // sRGB
+        m_vplExtVideoSignalInfo.MatrixCoefficients = 9; // BT.2020 NCL
+    } else {
+        m_vplExtVideoSignalInfo.ColourPrimaries = 1; // BT.709
+        m_vplExtVideoSignalInfo.TransferCharacteristics = 13; // sRGB
+        m_vplExtVideoSignalInfo.MatrixCoefficients = 1; // BT.709
+    }
+    probeExtBuffer(&m_vplExtVideoSignalInfo.Header, "VideoSignalInfo");
+#endif
 
     if (!m_vplExtBuffers.empty()) {
         m_vplEncodeParams.ExtParam = m_vplExtBuffers.data();

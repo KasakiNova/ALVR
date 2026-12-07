@@ -19,6 +19,9 @@
 #include "VideoEncoderSW.h"
 #endif
 #include "alvr_server/IDRScheduler.h"
+#ifdef ALVR_SLICE_STREAM_GPL
+#include "slice_encoder_pool.hpp"
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -65,9 +68,16 @@ public:
 
     void InsertIDR();
 
+#ifdef ALVR_SLICE_STREAM_GPL
+    void InsertSliceIDR(uint32_t sliceMask);
+#endif
+
 private:
     CThreadEvent m_newFrameReady, m_encodeFinished;
     std::shared_ptr<VideoEncoder> m_videoEncoder;
+#ifdef ALVR_SLICE_STREAM_GPL
+    std::unique_ptr<alvr_slice_stream::Win32SliceEncoderPool> m_slicePool;
+#endif
     bool m_bExiting;
     uint64_t m_presentationTime;
     uint64_t m_targetTimestampNs;

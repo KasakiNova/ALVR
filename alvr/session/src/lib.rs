@@ -767,6 +767,65 @@ mod tests {
             panic!("expected Number node for video.max_buffering_frames");
         };
         assert_eq!(suffix.as_deref(), Some(" frames"));
+
+        #[cfg(feature = "slice-stream-gpl")]
+        {
+            for (path, expected_name) in [
+                ("video.slice_stream", "Parallel slice streaming (GPL)"),
+                ("video.slice_stream.layout_mode", "Slice layout mode"),
+                ("video.slice_stream.layout_mode.EyeSplit2", "2-Eye Split"),
+                (
+                    "video.slice_stream.layout_mode.FullFrameHorizontalStrips",
+                    "Full-Frame Horizontal Strips",
+                ),
+                (
+                    "video.slice_stream.layout_mode.PerEyeHorizontalStrips",
+                    "Per-Eye Horizontal Strips",
+                ),
+                (
+                    "video.slice_stream.layout_mode.PerEyeTileGrid",
+                    "Per-Eye Tile Grid",
+                ),
+                ("video.slice_stream.slice_count", "Slice count"),
+                ("video.slice_stream.overlap_px", "Interior overlap band"),
+                ("video.slice_stream.feather_px", "Overlap feather width"),
+                ("video.slice_stream.assembly_policy", "Frame assembly policy"),
+                (
+                    "video.slice_stream.assembly_policy.StrictAtomic",
+                    "Strict Atomic",
+                ),
+                (
+                    "video.slice_stream.assembly_policy.PartialCarryover",
+                    "Partial Carryover",
+                ),
+                (
+                    "video.slice_stream.adaptive_bitrate_alpha",
+                    "Adaptive bitrate complexity blend",
+                ),
+                (
+                    "video.slice_stream.urgent_bitrate_cooldown_ms",
+                    "Congestion backoff cooldown",
+                ),
+            ] {
+                let (strings, _) = find_entry(&schema, path);
+                assert_eq!(
+                    strings.get("display_name").map(String::as_str),
+                    Some(expected_name),
+                    "unexpected En display_name at `{path}`"
+                );
+                assert!(
+                    strings.get("help").is_some_and(|h| !h.trim().is_empty()),
+                    "missing En help at `{path}`"
+                );
+            }
+            let (slice_root_strings, _) = find_entry(&schema, "video.slice_stream");
+            assert!(
+                slice_root_strings
+                    .get("notice")
+                    .is_some_and(|n| !n.trim().is_empty()),
+                "missing En notice at `video.slice_stream`"
+            );
+        }
     }
 
     #[test]
@@ -835,6 +894,40 @@ mod tests {
             ("extra.language", "界面语言"),
             ("extra.language.System", "跟随系统"),
             ("extra.language.SimplifiedChinese", "简体中文"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream", "并行切片串流 (GPL)"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.layout_mode", "切片布局模式"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.layout_mode.EyeSplit2", "左右眼双分屏"),
+            #[cfg(feature = "slice-stream-gpl")]
+            (
+                "video.slice_stream.layout_mode.FullFrameHorizontalStrips",
+                "全帧水平条带",
+            ),
+            #[cfg(feature = "slice-stream-gpl")]
+            (
+                "video.slice_stream.layout_mode.PerEyeHorizontalStrips",
+                "单眼水平条带",
+            ),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.layout_mode.PerEyeTileGrid", "单眼二维网格"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.slice_count", "切片数量"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.overlap_px", "内部重叠带宽"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.feather_px", "重叠羽化宽度"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.assembly_policy", "帧重组策略"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.assembly_policy.StrictAtomic", "严格原子"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.assembly_policy.PartialCarryover", "部分沿用"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.adaptive_bitrate_alpha", "自适应码率复杂度权重"),
+            #[cfg(feature = "slice-stream-gpl")]
+            ("video.slice_stream.urgent_bitrate_cooldown_ms", "拥塞降码率冷却时间"),
         ] {
             let (strings, _) = find_entry(&schema, path);
             assert_eq!(
@@ -886,6 +979,39 @@ mod tests {
                 .get("help")
                 .is_some_and(|h| h.contains("on_connect.sh"))
         );
+
+        #[cfg(feature = "slice-stream-gpl")]
+        {
+            for path in [
+                "video.slice_stream",
+                "video.slice_stream.layout_mode",
+                "video.slice_stream.layout_mode.EyeSplit2",
+                "video.slice_stream.layout_mode.FullFrameHorizontalStrips",
+                "video.slice_stream.layout_mode.PerEyeHorizontalStrips",
+                "video.slice_stream.layout_mode.PerEyeTileGrid",
+                "video.slice_stream.slice_count",
+                "video.slice_stream.overlap_px",
+                "video.slice_stream.feather_px",
+                "video.slice_stream.assembly_policy",
+                "video.slice_stream.assembly_policy.StrictAtomic",
+                "video.slice_stream.assembly_policy.PartialCarryover",
+                "video.slice_stream.adaptive_bitrate_alpha",
+                "video.slice_stream.urgent_bitrate_cooldown_ms",
+            ] {
+                let (strings, _) = find_entry(&schema, path);
+                assert!(
+                    strings.get("help").is_some_and(|h| !h.trim().is_empty()),
+                    "missing ZhCn help at `{path}`"
+                );
+            }
+            let (slice_root_strings, _) = find_entry(&schema, "video.slice_stream");
+            assert!(
+                slice_root_strings
+                    .get("notice")
+                    .is_some_and(|n| !n.trim().is_empty()),
+                "missing ZhCn notice at `video.slice_stream`"
+            );
+        }
     }
 
     #[test]

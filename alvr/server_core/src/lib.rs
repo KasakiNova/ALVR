@@ -24,6 +24,10 @@ use alvr_common::{
     settings_schema::Switch,
     warn,
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_common::info;
+#[cfg(feature = "slice-stream-gpl")]
+use std::sync::atomic::AtomicU32;
 use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
@@ -81,6 +85,8 @@ pub struct ServerNegotiatedStreamingConfig {
     pub use_10bit_encoder: bool,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_stream: Option<alvr_slice_stream::SliceStreamConfig>,
 }
 
 pub enum ServerCoreEvent {
@@ -98,6 +104,8 @@ pub enum ServerCoreEvent {
     },
     Buttons(Vec<ButtonEntry>), // Note: this is after mapping
     RequestIDR,
+    #[cfg(feature = "slice-stream-gpl")]
+    RequestSliceIDR(u32),
     GameRenderLatencyFeedback(Duration), // only used for SteamVR
     ShutdownPending,
     RestartPending,
@@ -166,6 +174,24 @@ pub struct ConnectionContext {
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_stream_config: Mutex<Option<alvr_slice_stream::SliceStreamConfig>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_decoder_configs:
+        Mutex<[Option<DecoderInitializationConfig>; alvr_slice_stream::MAX_SLICES]>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_decoder_config_sent_mask: AtomicU32,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_video_senders: Mutex<Vec<SyncSender<connection::SliceVideoPacket>>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_control_sender:
+        Mutex<Option<Arc<Mutex<StreamSender<alvr_packets::ServerControlPacket>>>>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_corrupted_mask: AtomicU32,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_telemetry_joiner: Mutex<Option<alvr_slice_stream::SliceTelemetryJoiner>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_session_epoch: Instant,
 }
 
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
@@ -300,6 +326,22 @@ impl ServerCoreContext {
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_stream_config: Mutex::new(None),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_decoder_configs: Mutex::new(std::array::from_fn(|_| None)),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_decoder_config_sent_mask: AtomicU32::new(0),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_video_senders: Mutex::new(Vec::new()),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_control_sender: Mutex::new(None),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_corrupted_mask: AtomicU32::new(0),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_telemetry_joiner: Mutex::new(None),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_session_epoch: Instant::now(),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -452,6 +494,220 @@ impl ServerCoreContext {
             config_buffer,
             ext_str: String::new(),
         });
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn set_slice_video_config_nals(
+        &self,
+        slice_id: u8,
+        config_buffer: Vec<u8>,
+        codec: CodecType,
+        encoded_width: u32,
+        encoded_height: u32,
+    ) {
+        let slice_idx = usize::from(slice_id);
+        if slice_idx >= alvr_slice_stream::MAX_SLICES {
+            warn!("[slice-stream] Ignoring DecoderConfig for out-of-range slice_id={slice_id}");
+            return;
+        }
+
+        let color_space = self
+            .connection_context
+            .slice_stream_config
+            .lock()
+            .as_ref()
+            .map_or(alvr_slice_stream::SliceColorSpace::Bt709Full, |cfg| {
+                cfg.color_space
+            });
+
+        let ext_str = alvr_slice_stream::SliceDecoderInitExt {
+            slice_id,
+            encoded_width,
+            encoded_height,
+            color_space,
+        }
+        .to_ext_str()
+        .unwrap_or_default();
+
+        let new_cfg = DecoderInitializationConfig {
+            codec,
+            config_buffer,
+            ext_str,
+        };
+
+        let should_push = {
+            let mut configs = self.connection_context.slice_decoder_configs.lock();
+            update_slice_decoder_config_cache(
+                &mut configs,
+                &self.connection_context.slice_decoder_config_sent_mask,
+                slice_idx,
+                &new_cfg,
+            )
+        };
+
+        if should_push
+            && let Some(control_sender) = self.connection_context.slice_control_sender.lock().clone()
+        {
+            info!(
+                "[slice-stream] Pushing DecoderConfig for slice {slice_id} ({encoded_width}x{encoded_height}, codec={codec:?}, bytes={})",
+                new_cfg.config_buffer.len()
+            );
+            if control_sender
+                .lock()
+                .send_header(&alvr_packets::ServerControlPacket::DecoderConfig(new_cfg))
+                .is_ok()
+            {
+                self.connection_context
+                    .slice_decoder_config_sent_mask
+                    .fetch_or(1u32 << slice_idx, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_video_slice_nal(
+        &self,
+        timestamp: Duration,
+        frame_index: u64,
+        slice_id: u8,
+        slice_count: u8,
+        is_idr: bool,
+        encode_done_offset_us: u32,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        nal_buffer: Vec<u8>,
+    ) {
+        let slice_idx = usize::from(slice_id);
+        let Some(sender) = self
+            .connection_context
+            .slice_video_senders
+            .lock()
+            .get(slice_idx)
+            .cloned()
+        else {
+            return;
+        };
+
+        let bit = 1u32 << slice_idx;
+        if is_idr {
+            self.connection_context
+                .slice_corrupted_mask
+                .fetch_and(!bit, Ordering::SeqCst);
+        }
+
+        let settings = settings();
+        let corrupted =
+            (self.connection_context.slice_corrupted_mask.load(Ordering::SeqCst) & bit) != 0;
+        let buffer_size = nal_buffer.len();
+
+        let is_full_range = self
+            .connection_context
+            .slice_stream_config
+            .lock()
+            .as_ref()
+            .is_none_or(|cfg| cfg.color_space.is_full_range());
+
+        if !corrupted || !settings.connection.avoid_video_glitching {
+            let flags = alvr_slice_stream::SliceVideoPacketHeader::compose_flags(
+                is_idr,
+                true,
+                false,
+                is_full_range,
+            );
+            let header = alvr_slice_stream::SliceVideoPacketHeader {
+                timestamp_ns: timestamp.as_nanos() as u64,
+                frame_index,
+                slice_id,
+                slice_count,
+                flags,
+                reserved: 0,
+                tile_override: None,
+                frame_meta: None,
+                encode_done_offset_us,
+            };
+
+            let send_res = sender.try_send(connection::SliceVideoPacket {
+                header,
+                global_view_params,
+                foveation_center_shifts,
+                payload: nal_buffer,
+            });
+            if matches!(send_res, Err(TrySendError::Full(_))) {
+                self.connection_context
+                    .slice_corrupted_mask
+                    .fetch_or(bit, Ordering::SeqCst);
+                self.connection_context
+                    .events_sender
+                    .send(ServerCoreEvent::RequestSliceIDR(bit))
+                    .ok();
+                warn!(
+                    "[slice-stream] Dropping slice {slice_id} packet (send queue full); requesting IDR mask=0x{bit:x}"
+                );
+            }
+        } else {
+            warn!("[slice-stream] Dropping slice {slice_id} packet: waiting for slice IDR");
+        }
+
+        let target_ts_ns = timestamp.as_nanos() as u64;
+        let now_ns = self
+            .connection_context
+            .slice_session_epoch
+            .elapsed()
+            .as_nanos() as u64;
+        let submit_ns =
+            now_ns.saturating_sub(u64::from(encode_done_offset_us).saturating_mul(1_000));
+        let (game_time_us, server_compositor_us) = self
+            .connection_context
+            .statistics_manager
+            .read()
+            .as_ref()
+            .map_or((0, 0), |stats| stats.frame_stage_timings_us(timestamp));
+
+        let (evicted, completed) = {
+            let mut guard = self.connection_context.slice_telemetry_joiner.lock();
+            if let Some(joiner) = guard.as_mut() {
+                let evicted = if joiner.accumulator().find_record(target_ts_ns).is_none() {
+                    joiner.begin_frame(target_ts_ns, submit_ns, game_time_us, server_compositor_us)
+                } else {
+                    None
+                };
+                let completed = joiner.record_slice_encoded(
+                    target_ts_ns,
+                    slice_id,
+                    now_ns,
+                    u32::try_from(buffer_size).unwrap_or(u32::MAX),
+                    is_idr,
+                );
+                (evicted, completed)
+            } else {
+                (None, None)
+            }
+        };
+
+        for record in [evicted, completed].into_iter().flatten() {
+            if record.total_bytes == 0 {
+                continue;
+            }
+            let ts = Duration::from_nanos(record.target_timestamp_ns);
+            let first_enc_latency =
+                Duration::from_micros(u64::from(record.server_first_slice_enc_us()));
+            let total_enc_latency = Duration::from_micros(u64::from(record.server_total_enc_us()));
+            let total_bytes = record.total_bytes as usize;
+
+            if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+                stats.report_slice_frame_encoded(
+                    ts,
+                    total_bytes,
+                    first_enc_latency,
+                    total_enc_latency,
+                );
+            }
+            self.connection_context
+                .bitrate_manager
+                .lock()
+                .report_frame_encoded(ts, total_enc_latency, total_bytes);
+        }
     }
 
     pub fn send_video_nal(
@@ -672,5 +928,219 @@ impl Drop for ServerCoreContext {
         SESSION_MANAGER.read().flush_session();
 
         self.webserver_runtime.take();
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub(crate) fn reconcile_slice_decoder_configs(
+    configs: &mut [Option<DecoderInitializationConfig>; alvr_slice_stream::MAX_SLICES],
+    negotiated: Option<&alvr_slice_stream::SliceStreamConfig>,
+    codec: CodecType,
+) {
+    let Some(slice_cfg) = negotiated else {
+        *configs = std::array::from_fn(|_| None);
+        return;
+    };
+
+    let slice_count = usize::from(slice_cfg.slice_count).min(alvr_slice_stream::MAX_SLICES);
+    for (idx, slot) in configs.iter_mut().enumerate() {
+        if idx >= slice_count {
+            *slot = None;
+            continue;
+        }
+        let Some(desc) = slice_cfg.slices.get(idx) else {
+            *slot = None;
+            continue;
+        };
+        let matches = slot.as_ref().is_some_and(|cached| {
+            cached.codec == codec
+                && alvr_slice_stream::SliceDecoderInitExt::from_ext_str(&cached.ext_str)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ext| {
+                        ext.slice_id == desc.slice_id
+                            && ext.encoded_width == desc.encoded_width
+                            && ext.encoded_height == desc.encoded_height
+                            && ext.color_space == slice_cfg.color_space
+                    })
+        });
+        if !matches {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub(crate) fn update_slice_decoder_config_cache(
+    configs: &mut [Option<DecoderInitializationConfig>; alvr_slice_stream::MAX_SLICES],
+    sent_mask: &AtomicU32,
+    slice_idx: usize,
+    new_cfg: &DecoderInitializationConfig,
+) -> bool {
+    let bit = 1u32 << slice_idx;
+    let changed = configs[slice_idx].as_ref().is_none_or(|prev| {
+        prev.codec != new_cfg.codec
+            || prev.config_buffer != new_cfg.config_buffer
+            || prev.ext_str != new_cfg.ext_str
+    });
+    configs[slice_idx] = Some(new_cfg.clone());
+    changed || (sent_mask.load(Ordering::SeqCst) & bit) == 0
+}
+
+#[cfg(all(test, feature = "slice-stream-gpl"))]
+mod slice_decoder_config_tests {
+    use super::*;
+    use alvr_slice_stream::{
+        SliceColorSpace, SliceDecoderInitExt, SlicePlanRequest, SlicePlanner, SliceStreamConfig,
+    };
+
+    fn make_eye_split_config(
+        frame_w: u32,
+        frame_h: u32,
+        color_space: SliceColorSpace,
+    ) -> SliceStreamConfig {
+        let slices =
+            SlicePlanner::plan(&SlicePlanRequest::eye_split_2(frame_w, frame_h, 32)).unwrap();
+        SliceStreamConfig {
+            slice_count: slices.len() as u8,
+            color_space,
+            slices,
+            ..Default::default()
+        }
+    }
+
+    fn make_cached_cfg(
+        slice_id: u8,
+        codec: CodecType,
+        w: u32,
+        h: u32,
+        color_space: SliceColorSpace,
+        nals: &[u8],
+    ) -> DecoderInitializationConfig {
+        DecoderInitializationConfig {
+            codec,
+            config_buffer: nals.to_vec(),
+            ext_str: SliceDecoderInitExt {
+                slice_id,
+                encoded_width: w,
+                encoded_height: h,
+                color_space,
+            }
+            .to_ext_str()
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn reconcile_retains_matching_and_invalidates_mismatched_configs() {
+        let cfg = make_eye_split_config(3072, 1504, SliceColorSpace::Bt709Full);
+        let mut cache: [Option<DecoderInitializationConfig>; alvr_slice_stream::MAX_SLICES] =
+            std::array::from_fn(|_| None);
+        cache[0] = Some(make_cached_cfg(
+            0,
+            CodecType::Hevc,
+            1536,
+            1504,
+            SliceColorSpace::Bt709Full,
+            &[0, 0, 0, 1, 0x40],
+        ));
+        cache[1] = Some(make_cached_cfg(
+            1,
+            CodecType::Hevc,
+            1536,
+            1504,
+            SliceColorSpace::Bt709Full,
+            &[0, 0, 0, 1, 0x42],
+        ));
+        // Out-of-range stale slot from a prior 4-slice session must be cleared.
+        cache[2] = Some(make_cached_cfg(
+            2,
+            CodecType::Hevc,
+            1536,
+            768,
+            SliceColorSpace::Bt709Full,
+            &[0, 0, 0, 1, 0x44],
+        ));
+
+        reconcile_slice_decoder_configs(&mut cache, Some(&cfg), CodecType::Hevc);
+        assert!(cache[0].is_some());
+        assert!(cache[1].is_some());
+        assert!(cache[2].is_none());
+
+        // Changing color space or codec must invalidate cached entries.
+        let hdr_cfg = make_eye_split_config(3072, 1504, SliceColorSpace::Bt2020PqFull);
+        reconcile_slice_decoder_configs(&mut cache, Some(&hdr_cfg), CodecType::Hevc);
+        assert!(cache[0].is_none());
+        assert!(cache[1].is_none());
+
+        // Re-populate and verify disabling slice_stream clears cache.
+        cache[0] = Some(make_cached_cfg(
+            0,
+            CodecType::Hevc,
+            1536,
+            1504,
+            SliceColorSpace::Bt709Full,
+            &[0, 0, 0, 1, 0x40],
+        ));
+        reconcile_slice_decoder_configs(&mut cache, None, CodecType::Hevc);
+        assert!(cache.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn sent_mask_forces_push_on_reconnect_even_when_nals_unchanged() {
+        let mut cache: [Option<DecoderInitializationConfig>; alvr_slice_stream::MAX_SLICES] =
+            std::array::from_fn(|_| None);
+        let sent_mask = AtomicU32::new(0);
+        let cfg0 = make_cached_cfg(
+            0,
+            CodecType::Hevc,
+            1536,
+            1504,
+            SliceColorSpace::Bt709Full,
+            &[0, 0, 0, 1, 0x40],
+        );
+
+        // Initial session: first observation must push.
+        assert!(update_slice_decoder_config_cache(
+            &mut cache,
+            &sent_mask,
+            0,
+            &cfg0
+        ));
+        // Simulate send succeeding -> bit 0 set.
+        sent_mask.fetch_or(1 << 0, Ordering::SeqCst);
+        // Same NALs within the same session -> no duplicate push.
+        assert!(!update_slice_decoder_config_cache(
+            &mut cache,
+            &sent_mask,
+            0,
+            &cfg0
+        ));
+
+        // Simulate disconnect + reconnect: sent_mask resets to 0 while cache is retained.
+        sent_mask.store(0, Ordering::SeqCst);
+        assert!(update_slice_decoder_config_cache(
+            &mut cache,
+            &sent_mask,
+            0,
+            &cfg0
+        ));
+
+        // Simulate send succeeding again, then NAL bytes changing -> must push.
+        sent_mask.fetch_or(1 << 0, Ordering::SeqCst);
+        let cfg0_updated = make_cached_cfg(
+            0,
+            CodecType::Hevc,
+            1536,
+            1504,
+            SliceColorSpace::Bt709Full,
+            &[0, 0, 0, 1, 0x42],
+        );
+        assert!(update_slice_decoder_config_cache(
+            &mut cache,
+            &sent_mask,
+            0,
+            &cfg0_updated
+        ));
     }
 }

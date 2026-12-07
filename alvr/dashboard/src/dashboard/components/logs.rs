@@ -46,14 +46,22 @@ impl LogsTab {
                 LogSeverity::Debug => log_colors::DEBUG_LIGHT,
             })
         } else if let Switch::Enabled(config) = &self.raw_events_config {
-            (!config.hide_spammy_events
-                || !matches!(
-                    event.event_type,
-                    EventType::StatisticsSummary(_)
-                        | EventType::GraphStatistics(_)
-                        | EventType::Tracking(_)
-                ))
-            .then_some(log_colors::EVENT_LIGHT)
+            #[cfg(feature = "slice-stream-gpl")]
+            let is_spammy = matches!(
+                event.event_type,
+                EventType::StatisticsSummary(_)
+                    | EventType::GraphStatistics(_)
+                    | EventType::Tracking(_)
+                    | EventType::SliceFrameTelemetry(_)
+            );
+            #[cfg(not(feature = "slice-stream-gpl"))]
+            let is_spammy = matches!(
+                event.event_type,
+                EventType::StatisticsSummary(_)
+                    | EventType::GraphStatistics(_)
+                    | EventType::Tracking(_)
+            );
+            (!config.hide_spammy_events || !is_spammy).then_some(log_colors::EVENT_LIGHT)
         } else {
             None
         };

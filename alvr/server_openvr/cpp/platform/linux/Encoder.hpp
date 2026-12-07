@@ -11,6 +11,9 @@
 #include "alvr_server/IDRScheduler.h"
 #include "alvr_server/Settings.h"
 #include "alvr_server/bindings.h"
+#ifdef ALVR_SLICE_STREAM_GPL
+#include "slice_encoder_pool.hpp"
+#endif
 #include <unistd.h>
 
 namespace alvr {
@@ -105,6 +108,9 @@ class Encoder {
 
     std::unique_ptr<EncodePipeline> encoder;
     std::unique_ptr<VkFrame> frame;
+#ifdef ALVR_SLICE_STREAM_GPL
+    std::unique_ptr<alvr_slice_stream::LinuxSliceEncoderPool> slicePool;
+#endif
     bool encoderMissingLogged = false;
     IDRScheduler idrScheduler;
 
@@ -200,6 +206,22 @@ public:
 
         auto out = renderer.get().getOutput();
 
+#ifdef ALVR_SLICE_STREAM_GPL
+        const auto& sliceCfg = settings->m_sliceConfig;
+        if (sliceCfg.enabled && sliceCfg.slice_count > 1) {
+            auto pool = std::make_unique<alvr_slice_stream::LinuxSliceEncoderPool>();
+            if (pool->Initialize(vkCtx, devicePath, out, sliceCfg)) {
+                slicePool = std::move(pool);
+                encoderMissingLogged = false;
+                idrScheduler.OnStreamStart();
+                return;
+            }
+            Warn(
+                "[slice-stream] LinuxSliceEncoderPool unavailable; falling back to stock EncodePipeline."
+            );
+        }
+#endif
+
         // TODO: Fix Nvidia
 
         frame = std::make_unique<VkFrame>(
@@ -226,6 +248,12 @@ public:
         // it comes back.
         vkCtx.dev.waitIdle();
 
+#ifdef ALVR_SLICE_STREAM_GPL
+        if (slicePool) {
+            slicePool->Shutdown(vkCtx);
+            slicePool.reset();
+        }
+#endif
         encoder.reset();
         frame.reset();
         if (renderer.hasValue()) {
@@ -244,7 +272,12 @@ public:
         render::WarpParams const& warp,
         int const waitFds[2]
     ) {
-        if (!encoder) {
+#ifdef ALVR_SLICE_STREAM_GPL
+        const bool hasActiveEncoder = (slicePool && slicePool->IsInitialized()) || encoder;
+#else
+        const bool hasActiveEncoder = static_cast<bool>(encoder);
+#endif
+        if (!hasActiveEncoder) {
             for (int e = 0; e < 2; ++e) {
                 if (waitFds[e] >= 0) {
                     close(waitFds[e]);
@@ -263,6 +296,13 @@ public:
         renderer.get().render(vkCtx, leftIdx, rightIdx, waitFds);
         ReportComposed(targetTimestampNs, 0);
 
+#ifdef ALVR_SLICE_STREAM_GPL
+        if (slicePool && slicePool->IsInitialized()) {
+            slicePool->SubmitFrame(vkCtx, renderer.get().getOutput(), targetTimestampNs);
+            return;
+        }
+#endif
+
         encoder->SetParams(GetDynamicEncoderParams());
         encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
 
@@ -280,7 +320,24 @@ public:
         );
     }
 
-    void requestIdr() { idrScheduler.InsertIDR(); }
+    void requestIdr() {
+#ifdef ALVR_SLICE_STREAM_GPL
+        if (slicePool && slicePool->IsInitialized()) {
+            slicePool->InsertIDR();
+        }
+#endif
+        idrScheduler.InsertIDR();
+    }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    void requestSliceIdr(uint32_t sliceMask) {
+        if (slicePool && slicePool->IsInitialized()) {
+            slicePool->InsertSliceIDR(sliceMask);
+        } else if (sliceMask != 0) {
+            idrScheduler.InsertIDR();
+        }
+    }
+#endif
 
     // True when engaging the reprojection actually warps pixels with the
     // current pass chain. Also false while the encoder has not been built.
@@ -318,6 +375,12 @@ public:
         // The device dies in this body, but members are destroyed after the
         // body runs. Release the pipeline and the frame first so ~VkFrame
         // does not destroy its semaphore on a dead device.
+#ifdef ALVR_SLICE_STREAM_GPL
+        if (slicePool) {
+            slicePool->Shutdown(vkCtx);
+            slicePool.reset();
+        }
+#endif
         encoder.reset();
         frame.reset();
 

@@ -11,6 +11,11 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [features]
 link-stdcpp-shared = []
 default = ["link-stdcpp-shared"]
+slice-stream-gpl = [
+    "alvr_packets/slice-stream-gpl",
+    "alvr_graphics/slice-stream-gpl",
+    "dep:alvr_slice_stream",
+]
 
 [dependencies]
 alvr_audio.workspace = true
@@ -20,6 +25,7 @@ alvr_packets.workspace = true
 alvr_session.workspace = true
 alvr_sockets.workspace = true
 alvr_system_info.workspace = true
+alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream", optional = true }
 
 app_dirs2 = "2"
 mdns-sd = "0.19"

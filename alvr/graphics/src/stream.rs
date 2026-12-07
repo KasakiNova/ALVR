@@ -1,9 +1,13 @@
 use super::{GraphicsContext, MAX_IMMEDIATE_SIZE, staging::StagingRenderer};
+#[cfg(feature = "slice-stream-gpl")]
+use super::staging::DecodedSliceSurface;
 use alvr_common::{
     AlvrFoveatedEncodingParams, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use alvr_session::{PassthroughMode, UpscalingConfig};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_slice_stream::SliceStreamConfig;
 use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
@@ -281,6 +285,29 @@ impl StreamRenderer {
         }
     }
 
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn enable_slice_rendering(&mut self) {
+        self.staging_renderer.enable_slice_rendering();
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn render_slices(
+        &self,
+        slices: &[DecodedSliceSurface],
+        config: &SliceStreamConfig,
+        partial_carryover: bool,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        foveation_center_shifts: Option<[Vec2; 2]>,
+    ) {
+        if !slices.is_empty() {
+            self.staging_renderer
+                .render_slices(slices, config, partial_carryover);
+        }
+
+        self.render_eyes(view_params, passthrough, foveation_center_shifts);
+    }
+
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
     ///
     /// # Safety
@@ -296,6 +323,16 @@ impl StreamRenderer {
         if !hardware_buffer.is_null() {
             self.staging_renderer.render(hardware_buffer);
         }
+
+        self.render_eyes(view_params, passthrough, foveation_center_shifts);
+    }
+
+    fn render_eyes(
+        &self,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        foveation_center_shifts: Option<[Vec2; 2]>,
+    ) {
 
         if let Some(config) = &self.foveated_encoding
             && self.last_foveation_center_shifts.get() != foveation_center_shifts

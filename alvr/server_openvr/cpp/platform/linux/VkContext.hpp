@@ -7,6 +7,9 @@
 #include <fcntl.h>
 #include <functional>
 #include <iostream>
+#ifdef ALVR_SLICE_STREAM_GPL
+#include <mutex>
+#endif
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -59,6 +62,9 @@ public:
 
 private:
     vk::Queue queue;
+#ifdef ALVR_SLICE_STREAM_GPL
+    std::mutex queueMutex;
+#endif
 
     void sharedInit() {
         auto devProps = physDev.getProperties2();
@@ -200,7 +206,12 @@ public:
         sharedInit();
     }
 
-    void useQueue(std::function<void(vk::Queue&)> fn) { fn(queue); }
+    void useQueue(std::function<void(vk::Queue&)> fn) {
+#ifdef ALVR_SLICE_STREAM_GPL
+        std::lock_guard<std::mutex> lock(queueMutex);
+#endif
+        fn(queue);
+    }
 
     void destroy() {
         dev.destroy();

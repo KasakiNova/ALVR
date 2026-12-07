@@ -1,4 +1,4 @@
-use crate::{Platform, UsbNcmNetworkInfo};
+use crate::{Platform, UsbNcmNetworkInfo, UsbNcmState};
 use alvr_common::{debug, info, parking_lot::Mutex, warn};
 use jni::{
     Env, JavaVM,
@@ -12,13 +12,38 @@ use jni::{
 use std::{
     ffi::CStr,
     net::{IpAddr, Ipv4Addr},
+    sync::OnceLock,
+    time::Instant,
 };
 
 const TRANSPORT_USB: i32 = 8; // NetworkCapabilities.TRANSPORT_USB (API 31+)
 const NET_CAPABILITY_INTERNET: i32 = 12; // NetworkCapabilities.NET_CAPABILITY_INTERNET
 const NET_CAPABILITY_TRUSTED: i32 = 14; // NetworkCapabilities.NET_CAPABILITY_TRUSTED
+const BATTERY_PLUGGED_USB: i32 = 2; // BatteryManager.BATTERY_PLUGGED_USB
 
-static USB_NCM_CALLBACK: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
+#[derive(Default)]
+struct UsbNcmRequestTracker {
+    callback: Option<Global<JObject<'static>>>,
+    requested_at: Option<Instant>,
+    resumed: bool,
+    last_usb_attached: Option<bool>,
+    last_logged_ready_handle: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct UsbAttachmentStatus {
+    connected: bool,
+    ncm_function_active: bool,
+}
+
+static USB_NCM_TRACKER: Mutex<UsbNcmRequestTracker> = Mutex::new(UsbNcmRequestTracker {
+    callback: None,
+    requested_at: None,
+    resumed: false,
+    last_usb_attached: None,
+    last_logged_ready_handle: None,
+});
+static USB_NCM_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
 pub const MICROPHONE_PERMISSION: &str = "android.permission.RECORD_AUDIO";
 
@@ -251,21 +276,112 @@ fn get_api_level_checked() -> Option<i32> {
     .ok()
 }
 
-pub fn request_usb_ncm() {
-    let current_platform = crate::platform(None, None);
-    if !current_platform.is_quest() || current_platform == Platform::Quest1 {
-        return;
-    }
+fn is_usb_ncm_supported() -> bool {
+    *USB_NCM_SUPPORTED.get_or_init(|| {
+        let current_platform = crate::platform(None, None);
+        current_platform.is_quest()
+            && current_platform != Platform::Quest1
+            && get_api_level_checked().is_some_and(|api| api >= 31)
+    })
+}
 
-    if get_api_level_checked().is_none_or(|api| api < 31) {
-        return;
-    }
+fn query_usb_attachment_status() -> UsbAttachmentStatus {
+    let result = vm().attach_current_thread(|env| {
+        let res = (|| -> JniResult<UsbAttachmentStatus> {
+            let ctx = unsafe { JObject::global_kind_from_raw(context()) };
 
-    let mut callback_slot = USB_NCM_CALLBACK.lock();
-    if callback_slot.is_some() {
-        return;
-    }
+            // Primary: sticky android.hardware.usb.action.USB_STATE broadcast reports true USB
+            // data-host attachment (`connected`) and active NCM gadget function (`ncm`), ignoring
+            // wall chargers while handling USB-C PD ports accurately.
+            let usb_action = env.new_string("android.hardware.usb.action.USB_STATE")?;
+            let usb_filter = env.new_object(
+                jni_str!("android/content/IntentFilter"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[(&usb_action).into()],
+            )?;
+            let usb_intent = env
+                .call_method(
+                    &ctx,
+                    jni_str!("registerReceiver"),
+                    jni_sig!(
+                        "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"
+                    ),
+                    &[(&JObject::null()).into(), (&usb_filter).into()],
+                )?
+                .l()?;
 
+            if !usb_intent.is_null() {
+                let connected_key = env.new_string("connected")?;
+                let connected = env
+                    .call_method(
+                        &usb_intent,
+                        jni_str!("getBooleanExtra"),
+                        jni_sig!("(Ljava/lang/String;Z)Z"),
+                        &[(&connected_key).into(), false.into()],
+                    )?
+                    .z()?;
+                let ncm_key = env.new_string("ncm")?;
+                let ncm_function_active = env
+                    .call_method(
+                        &usb_intent,
+                        jni_str!("getBooleanExtra"),
+                        jni_sig!("(Ljava/lang/String;Z)Z"),
+                        &[(&ncm_key).into(), false.into()],
+                    )?
+                    .z()?;
+                return Ok(UsbAttachmentStatus {
+                    connected,
+                    ncm_function_active,
+                });
+            }
+
+            // Fallback when USB_STATE sticky intent is unavailable: check BATTERY_CHANGED for
+            // BATTERY_PLUGGED_USB (2) ONLY — never BATTERY_PLUGGED_AC (1, wall charger).
+            let battery_action = env.new_string("android.intent.action.BATTERY_CHANGED")?;
+            let battery_filter = env.new_object(
+                jni_str!("android/content/IntentFilter"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[(&battery_action).into()],
+            )?;
+            let battery_intent = env
+                .call_method(
+                    &ctx,
+                    jni_str!("registerReceiver"),
+                    jni_sig!(
+                        "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"
+                    ),
+                    &[(&JObject::null()).into(), (&battery_filter).into()],
+                )?
+                .l()?;
+            if battery_intent.is_null() {
+                return Ok(UsbAttachmentStatus::default());
+            }
+
+            let plugged_key = env.new_string("plugged")?;
+            let plugged = env
+                .call_method(
+                    &battery_intent,
+                    jni_str!("getIntExtra"),
+                    jni_sig!("(Ljava/lang/String;I)I"),
+                    &[(&plugged_key).into(), (-1).into()],
+                )?
+                .i()?;
+            Ok(UsbAttachmentStatus {
+                connected: plugged == BATTERY_PLUGGED_USB,
+                ncm_function_active: false,
+            })
+        })();
+
+        if res.is_err() {
+            clear_exception(env);
+        }
+        res
+    });
+
+    result.unwrap_or_default()
+}
+
+fn register_usb_ncm_callback_jni() -> Option<Global<JObject<'static>>> {
     let result = vm().attach_current_thread(|env| {
         let res = (|| -> JniResult<Option<Global<JObject<'static>>>> {
             let connectivity_manager = get_system_service(env, "connectivity")?;
@@ -340,25 +456,21 @@ pub fn request_usb_ncm() {
 
     match result {
         Ok(Some(global_callback)) => {
-            *callback_slot = Some(global_callback);
             info!("Requested Android USB NCM network");
+            Some(global_callback)
         }
         Ok(None) => {
             debug!("ConnectivityManager unavailable; skipping USB NCM request");
+            None
         }
         Err(e) => {
             warn!("Failed to request USB NCM network: {e}");
+            None
         }
     }
 }
 
-pub fn release_usb_ncm() {
-    unregister_usb_ncm_nsd_service();
-
-    let Some(callback) = USB_NCM_CALLBACK.lock().take() else {
-        return;
-    };
-
+fn unregister_usb_ncm_callback_jni(callback: Global<JObject<'static>>) {
     let result = vm().attach_current_thread(|env| {
         let res = (|| -> JniResult<()> {
             let connectivity_manager = get_system_service(env, "connectivity")?;
@@ -388,6 +500,184 @@ pub fn release_usb_ncm() {
     if let Err(e) = result {
         debug!("Failed to unregister USB NCM callback (may already be released): {e}");
     }
+}
+
+pub fn request_usb_ncm() {
+    if !is_usb_ncm_supported() {
+        return;
+    }
+
+    let usb = query_usb_attachment_status();
+    let usb_attached = usb.connected || usb.ncm_function_active;
+    let existing_info = usb_ncm_network_info();
+
+    let (action, stale_callback) = {
+        let mut tracker = USB_NCM_TRACKER.lock();
+        tracker.resumed = true;
+        tracker.last_usb_attached = Some(usb_attached);
+        let action = crate::decide_usb_ncm_resume_action(
+            tracker.callback.is_some(),
+            existing_info.as_ref(),
+        );
+        let stale_cb = match action {
+            crate::UsbNcmResumeAction::KeepAlive => None,
+            crate::UsbNcmResumeAction::RefreshStaleCallback => {
+                tracker.requested_at = None;
+                tracker.last_logged_ready_handle = None;
+                tracker.callback.take()
+            }
+            crate::UsbNcmResumeAction::RegisterFresh => None,
+        };
+        (action, stale_cb)
+    };
+
+    match action {
+        crate::UsbNcmResumeAction::KeepAlive => {
+            if let Some(info) = existing_info {
+                info!(
+                    "USB NCM link survived pause/sleep; reusing active interface={} scope_id={} addrs={:?} tier={}",
+                    info.interface_name,
+                    info.scope_id,
+                    info.addrs,
+                    crate::usb_speed_tier(info.bandwidth_kbps),
+                );
+            }
+            return;
+        }
+        crate::UsbNcmResumeAction::RefreshStaleCallback => {
+            if let Some(cb) = stale_callback {
+                unregister_usb_ncm_callback_jni(cb);
+            }
+            info!(
+                "USB NCM link unavailable after pause/sleep; refreshing Android USB NCM network request"
+            );
+        }
+        crate::UsbNcmResumeAction::RegisterFresh => {}
+    }
+
+    if let Some(global_callback) = register_usb_ncm_callback_jni() {
+        let mut tracker = USB_NCM_TRACKER.lock();
+        if tracker.resumed && tracker.callback.is_none() {
+            tracker.callback = Some(global_callback);
+            tracker.requested_at = Some(Instant::now());
+        } else {
+            drop(tracker);
+            unregister_usb_ncm_callback_jni(global_callback);
+        }
+    }
+}
+
+/// Marks the client paused without unregistering the `NetworkCallback` so brief standby
+/// or taking off the headset keeps `TRANSPORT_USB` alive without re-enumeration.
+pub fn pause_usb_ncm() {
+    let mut tracker = USB_NCM_TRACKER.lock();
+    tracker.resumed = false;
+}
+
+pub fn release_usb_ncm() {
+    unregister_usb_ncm_nsd_service();
+
+    let callback = {
+        let mut tracker = USB_NCM_TRACKER.lock();
+        tracker.resumed = false;
+        tracker.requested_at = None;
+        tracker.last_usb_attached = None;
+        tracker.last_logged_ready_handle = None;
+        tracker.callback.take()
+    };
+
+    if let Some(callback) = callback {
+        unregister_usb_ncm_callback_jni(callback);
+    }
+}
+
+pub fn usb_ncm_state() -> UsbNcmState {
+    if !is_usb_ncm_supported() {
+        return UsbNcmState::Inactive;
+    }
+
+    let usb = query_usb_attachment_status();
+    let usb_attached = usb.connected || usb.ncm_function_active;
+
+    // Detect USB data-host hot-plug rising edge while resumed (unplug -> replug) and
+    // re-request TRANSPORT_USB with a fresh 30s Horizon OS bring-up/consent window.
+    let hotplug_old_cb = {
+        let mut tracker = USB_NCM_TRACKER.lock();
+        if tracker.resumed {
+            let prev = tracker.last_usb_attached;
+            tracker.last_usb_attached = Some(usb_attached);
+            if prev == Some(false) && usb_attached {
+                tracker.requested_at = None;
+                tracker.last_logged_ready_handle = None;
+                Some(tracker.callback.take())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(old_cb) = hotplug_old_cb {
+        if let Some(cb) = old_cb {
+            unregister_usb_ncm_callback_jni(cb);
+        }
+        info!("USB data host hot-plugged while resumed; requesting Android USB NCM network");
+        if let Some(global_callback) = register_usb_ncm_callback_jni() {
+            let mut tracker = USB_NCM_TRACKER.lock();
+            if tracker.resumed && tracker.callback.is_none() {
+                tracker.callback = Some(global_callback);
+                tracker.requested_at = Some(Instant::now());
+            } else {
+                drop(tracker);
+                unregister_usb_ncm_callback_jni(global_callback);
+            }
+        }
+    }
+
+    let network_info = usb_ncm_network_info();
+
+    let mut tracker = USB_NCM_TRACKER.lock();
+    let request_elapsed = tracker.requested_at.map(|t| t.elapsed());
+    let (state, should_clear_expired) = crate::evaluate_usb_ncm_state(
+        network_info,
+        request_elapsed,
+        usb_attached,
+        usb.ncm_function_active,
+    );
+
+    if should_clear_expired {
+        // Per Meta Horizon OS docs, onUnavailable auto-unregisters the callback after 30s;
+        // drop the stale global ref without calling unregisterNetworkCallback().
+        let _ = tracker.callback.take();
+        tracker.requested_at = None;
+        tracker.last_logged_ready_handle = None;
+        warn!(
+            "USB NCM request timed out after {}s (Horizon OS onUnavailable); falling back to Wi-Fi",
+            crate::USB_NCM_REQUEST_TIMEOUT.as_secs()
+        );
+    }
+
+    match &state {
+        UsbNcmState::Ready(info) => {
+            if tracker.last_logged_ready_handle != Some(info.net_handle) {
+                tracker.last_logged_ready_handle = Some(info.net_handle);
+                info!(
+                    "USB NCM ready: iface={} scope_id={} addrs={:?} bandwidth_kbps={:?} tier={}",
+                    info.interface_name,
+                    info.scope_id,
+                    info.addrs,
+                    info.bandwidth_kbps,
+                    crate::usb_speed_tier(info.bandwidth_kbps),
+                );
+            }
+        }
+        _ => {
+            tracker.last_logged_ready_handle = None;
+        }
+    }
+
+    state
 }
 
 pub fn usb_ncm_network_info() -> Option<UsbNcmNetworkInfo> {

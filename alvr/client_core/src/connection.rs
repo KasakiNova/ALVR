@@ -15,13 +15,25 @@ use alvr_common::{
     parking_lot::{Condvar, Mutex, RwLock},
     wait_rwlock, warn,
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_common::{
+    Fov, Pose, ViewParams,
+    glam::{Quat, Vec3},
+};
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientControlPacket, ClientStatistics,
     ConnectionAcceptedInfo, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
     TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
     VideoStreamingCapabilitiesExt,
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_packets::VIDEO_SLICE_TELEMETRY_STREAM_ID;
 use alvr_session::{SocketTransport, settings_schema::Switch};
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_slice_stream::{
+    MAX_SLICES, SliceClientFrameMetrics, SliceControlMessage, SliceDecoderInitExt,
+    SliceIdrRequestReason, SliceVideoPacketHeader, protocol::SliceViewParams,
+};
 use alvr_sockets::{
     HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType, ServerConnectionResult,
     SocketConnection, SocketConnectionConfig, StreamSender,
@@ -82,11 +94,69 @@ const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+const USB_NCM_PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_hold_listener_for_usb_ncm(state: &alvr_system_info::UsbNcmState) -> bool {
+    matches!(state, alvr_system_info::UsbNcmState::Pending { .. })
+}
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+#[cfg(feature = "slice-stream-gpl")]
+const SLICE_MAX_UNREAD_PACKETS: usize = 6; // Per-slice UDP/TCP receive buffer pool
+#[cfg(feature = "slice-stream-gpl")]
+const SLICE_INITIAL_SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 
+#[cfg(feature = "slice-stream-gpl")]
+fn should_request_slice_initial_sync(last_req: Option<Instant>, now: Instant) -> bool {
+    last_req.is_none_or(|prev| now.saturating_duration_since(prev) >= SLICE_INITIAL_SYNC_RETRY_INTERVAL)
+}
+
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+
+#[cfg(feature = "slice-stream-gpl")]
+fn slice_view_params_to_alvr(v: SliceViewParams) -> ViewParams {
+    ViewParams {
+        pose: Pose {
+            orientation: Quat::from_array(v.orientation),
+            position: Vec3::from_array(v.position),
+        },
+        fov: Fov {
+            left: v.fov[0],
+            right: v.fov[1],
+            up: v.fov[2],
+            down: v.fov[3],
+        },
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub(crate) fn send_slice_idr_request(
+    ctx: &ConnectionContext,
+    slice_mask: u32,
+    reason: SliceIdrRequestReason,
+    last_good_timestamp_ns: u64,
+) {
+    let payload = SliceControlMessage::RequestSliceIdr {
+        slice_mask,
+        reason,
+        last_good_timestamp_ns,
+    }
+    .encode()
+    .to_vec();
+
+    if let Some(sender) = &mut *ctx.control_sender.lock() {
+        sender
+            .send_header(&ClientControlPacket::ReservedBuffer(payload))
+            .ok();
+    }
+    if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+        stats.report_slice_idr_requested(Duration::from_nanos(last_good_timestamp_ns), slice_mask);
+    }
+    warn!(
+        "[slice-stream] requesting partial IDR: slice_mask=0x{slice_mask:x} reason={reason:?} ts={last_good_timestamp_ns}"
+    );
+}
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -95,8 +165,12 @@ pub struct ConnectionContext {
     pub control_sender: Mutex<Option<StreamSender<ClientControlPacket>>>,
     pub tracking_sender: Mutex<Option<StreamSender<TrackingData>>>,
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_telemetry_sender: Mutex<Option<StreamSender<SliceClientFrameMetrics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_decoder_callbacks: [Mutex<Option<Box<DecoderCallback>>>; MAX_SLICES],
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
 }
@@ -168,8 +242,7 @@ fn connection_pipeline(
     let (mut handshake_connection, server_addr) = {
         let config = Config::load();
         let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
-        let listener_socket =
-            alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
+        let mut listener_socket = None;
         let mut last_hud_ip = alvr_system_info::local_ip();
 
         loop {
@@ -177,7 +250,9 @@ fn connection_pipeline(
                 return Ok(());
             }
 
-            announcer_socket.announce().ok();
+            let ncm_state = announcer_socket
+                .announce()
+                .unwrap_or_else(|_| alvr_system_info::usb_ncm_state());
 
             let current_ip = alvr_system_info::local_ip();
             if current_ip != last_hud_ip && !current_ip.is_unspecified() {
@@ -185,9 +260,26 @@ fn connection_pipeline(
                 set_hud_message(&event_queue, initial_message());
             }
 
+            // While USB NCM is initializing (bounded by Meta's 30s `USB_NCM_REQUEST_TIMEOUT`,
+            // or immediately cleared on unplug / `Ready`), keep port 9944 unbound so the OS TCP
+            // accept backlog cannot accept a racing Wi-Fi probe, while broadcasting `ncm_pending=1`
+            // via mDNS. Zero delay when truly wireless (`Inactive`) or once `Ready`.
+            if should_hold_listener_for_usb_ncm(&ncm_state) {
+                listener_socket = None;
+                thread::sleep(USB_NCM_PENDING_POLL_INTERVAL);
+                continue;
+            }
+
+            let listener_socket = match &listener_socket {
+                Some(listener) => listener,
+                None => listener_socket.insert(
+                    alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?,
+                ),
+            };
+
             if let Ok(pair) = HandshakeConnection::connect_to(
                 SOCKET_INIT_RETRY_INTERVAL,
-                PeerType::Server(&listener_socket),
+                PeerType::Server(listener_socket),
             ) {
                 set_hud_message(&event_queue, success_connect_message());
                 break pair;
@@ -226,7 +318,10 @@ fn connection_pipeline(
                         prefer_hdr: capabilities.prefer_hdr,
                         ext_str: String::new(),
                     }
-                    .with_ext(VideoStreamingCapabilitiesExt {}),
+                    .with_ext(VideoStreamingCapabilitiesExt {
+                        #[cfg(feature = "slice-stream-gpl")]
+                        slice_stream: capabilities.slice_capabilities,
+                    }),
                 ),
             },
         )))
@@ -301,10 +396,285 @@ fn connection_pipeline(
 
     // ---------- VIDEO STREAM ----------
 
-    let video_receive_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
+    ctx.video_frame_metadata_queue.lock().clear();
 
-        ctx.video_frame_metadata_queue.lock().clear();
+    #[cfg(feature = "slice-stream-gpl")]
+    let negotiated_slice_config = negotiated_config
+        .ext()
+        .ok()
+        .and_then(|ext| ext.slice_stream)
+        .filter(|cfg| match cfg.validate() {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("[slice-stream] invalid negotiated slice config, falling back to stock: {e}");
+                false
+            }
+        });
+
+    #[cfg(feature = "slice-stream-gpl")]
+    let mut slice_receive_threads: Vec<thread::JoinHandle<()>> = Vec::new();
+
+    #[cfg(feature = "slice-stream-gpl")]
+    let video_receive_thread = if let Some(slice_cfg) = negotiated_slice_config {
+        let transport_label = match preferred_transports.video {
+            SocketTransport::Udp => "UDP",
+            SocketTransport::Tcp => "TCP",
+        };
+        info!(
+            "[slice-stream] negotiated layout: slices={} stream_id_base={} feather_px={} color={:?} policy={:?} transport={transport_label}",
+            slice_cfg.slice_count,
+            slice_cfg.stream_id_base,
+            slice_cfg.feather_px,
+            slice_cfg.color_space,
+            slice_cfg.assembly_policy,
+        );
+
+        for slot in &ctx.slice_decoder_callbacks {
+            *slot.lock() = None;
+        }
+
+        let slice_telemetry_sender = socket.request_stream::<SliceClientFrameMetrics>(
+            VIDEO_SLICE_TELEMETRY_STREAM_ID,
+            preferred_transports.statistics,
+        );
+        *ctx.slice_telemetry_sender.lock() = Some(slice_telemetry_sender);
+
+        let idr_cooldown = Duration::from_millis(settings.connection.minimum_idr_interval_ms.max(50));
+        let avoid_video_glitching = settings.connection.avoid_video_glitching;
+
+        for slice_id in 0..slice_cfg.slice_count {
+            let stream_id = slice_cfg
+                .stream_id_for_slice(slice_id)
+                .expect("validated slice_id in range");
+            let mut slice_receiver = socket.subscribe_to_stream::<SliceVideoPacketHeader>(
+                stream_id,
+                preferred_transports.video,
+                SLICE_MAX_UNREAD_PACKETS,
+            );
+            let ctx = Arc::clone(&ctx);
+            slice_receive_threads.push(thread::spawn(move || {
+                let mut slice_corrupted = true;
+                let mut decoder_initialized = false;
+                let mut last_good_ts_ns: u64 = 0;
+                let mut last_idr_req: Option<Instant> = None;
+                let mut last_initial_sync_req: Option<Instant> = None;
+                let mut logged_pre_config_frame = false;
+                let slice_mask = 1u32 << slice_id;
+
+                let mut maybe_request_idr =
+                    |ctx: &ConnectionContext, reason: SliceIdrRequestReason, ts_ns: u64| {
+                        let now = Instant::now();
+                        if last_idr_req
+                            .is_none_or(|prev| now.saturating_duration_since(prev) >= idr_cooldown)
+                        {
+                            last_idr_req = Some(now);
+                            send_slice_idr_request(ctx, slice_mask, reason, ts_ns);
+                        }
+                    };
+
+                let mut maybe_request_initial_sync = |ctx: &ConnectionContext| {
+                    let now = Instant::now();
+                    if should_request_slice_initial_sync(last_initial_sync_req, now) {
+                        if !logged_pre_config_frame {
+                            logged_pre_config_frame = true;
+                            warn!(
+                                "[slice-stream] slice {slice_id} received frame before DecoderConfig; requesting InitialSync"
+                            );
+                        }
+                        last_initial_sync_req = Some(now);
+                        send_slice_idr_request(
+                            ctx,
+                            slice_mask,
+                            SliceIdrRequestReason::InitialSync,
+                            0,
+                        );
+                    }
+                };
+
+                while is_streaming(&ctx) {
+                    let data = match slice_receiver.recv(STREAMING_RECV_TIMEOUT) {
+                        Ok(data) => data,
+                        Err(ConnectionError::TryAgain(_)) => continue,
+                        Err(ConnectionError::Other(_)) => return,
+                    };
+                    let Ok((header, nal)) = data.get() else {
+                        return;
+                    };
+                    if header.slice_id != slice_id {
+                        warn!(
+                            "[slice-stream] slice_id mismatch on stream {stream_id}: expected {slice_id}, got {}",
+                            header.slice_id
+                        );
+                        continue;
+                    }
+
+                    let timestamp = Duration::from_nanos(header.timestamp_ns);
+                    if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                        stats.report_slice_packet_received(
+                            timestamp,
+                            slice_id,
+                            header.slice_count,
+                        );
+                    }
+
+                    // Guard against reconnect/startup black-screen deadlock: if frames arrive
+                    // before DecoderConfig has registered this slice's decoder callback, request a
+                    // rate-limited InitialSync (replays cached DecoderConfig + fresh IDR on server).
+                    if !decoder_initialized {
+                        if ctx.slice_decoder_callbacks[usize::from(slice_id)]
+                            .lock()
+                            .is_some()
+                        {
+                            decoder_initialized = true;
+                        } else {
+                            slice_corrupted = true;
+                            maybe_request_initial_sync(&ctx);
+                            continue;
+                        }
+                    }
+
+                    if header.is_idr() {
+                        slice_corrupted = false;
+                    } else if data.had_packet_loss() {
+                        // On TCP (adb reverse), had_packet_loss() is false unless local buffers
+                        // overflowed; on UDP this isolates loss strictly to this slice stream.
+                        slice_corrupted = true;
+                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_ts_ns);
+                    }
+
+                    if !slice_corrupted || !avoid_video_glitching {
+                        if let Some(meta) = header.frame_meta {
+                            let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
+                            let already_present =
+                                queue_mut.iter().rev().take(8).any(|(ts, _)| *ts == timestamp);
+                            if !already_present {
+                                queue_mut.push_back((
+                                    timestamp,
+                                    VideoFrameMetadata {
+                                        view_params: [
+                                            slice_view_params_to_alvr(meta.global_view_params[0]),
+                                            slice_view_params_to_alvr(meta.global_view_params[1]),
+                                        ],
+                                        foveation_center_shifts: meta.foveation_center_shifts,
+                                    },
+                                ));
+                                while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
+                                    queue_mut.pop_front();
+                                }
+                            }
+                        }
+
+                        let submit_state = {
+                            let mut cb_guard =
+                                ctx.slice_decoder_callbacks[usize::from(slice_id)].lock();
+                            cb_guard.as_mut().map(|callback| callback(timestamp, nal))
+                        };
+
+                        match submit_state {
+                            Some(true) => {
+                                last_good_ts_ns = header.timestamp_ns;
+                            }
+                            Some(false) => {
+                                slice_corrupted = true;
+                                maybe_request_idr(
+                                    &ctx,
+                                    SliceIdrRequestReason::DecoderSaturation,
+                                    last_good_ts_ns,
+                                );
+                                warn!(
+                                    "[slice-stream] dropped slice {slice_id} packet: decoder saturation"
+                                );
+                            }
+                            None => {
+                                decoder_initialized = false;
+                                slice_corrupted = true;
+                                maybe_request_initial_sync(&ctx);
+                            }
+                        }
+                    } else {
+                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_ts_ns);
+                    }
+                }
+            }));
+        }
+
+        None
+    } else {
+        let ctx = Arc::clone(&ctx);
+        let mut video_receiver = socket.subscribe_to_stream::<VideoPacketHeader>(
+            VIDEO,
+            preferred_transports.video,
+            MAX_UNREAD_PACKETS,
+        );
+        Some(thread::spawn(move || {
+            let mut stream_corrupted = true;
+            while is_streaming(&ctx) {
+                let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(data) => data,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok((header, nal)) = data.get() else {
+                    return;
+                };
+
+                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                    stats.report_video_packet_received(header.timestamp);
+                }
+
+                if header.is_idr {
+                    stream_corrupted = false;
+                } else if data.had_packet_loss() {
+                    stream_corrupted = true;
+                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
+                    }
+                    warn!("Network dropped video packet");
+                }
+
+                if !stream_corrupted || !settings.connection.avoid_video_glitching {
+                    // Metadata must be available before the decoder can return this frame.
+                    {
+                        let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
+                        queue_mut.push_back((
+                            header.timestamp,
+                            VideoFrameMetadata {
+                                view_params: header.global_view_params,
+                                foveation_center_shifts: header.foveation_center_shifts,
+                            },
+                        ));
+
+                        while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
+                            queue_mut.pop_front();
+                        }
+                    }
+
+                    let submitted = ctx
+                        .decoder_callback
+                        .lock()
+                        .as_mut()
+                        .is_some_and(|callback| callback(header.timestamp, nal));
+
+                    if !submitted {
+                        stream_corrupted = true;
+                        if let Some(sender) = &mut *ctx.control_sender.lock() {
+                            sender.send_header(&ClientControlPacket::RequestIdr).ok();
+                        }
+                        warn!("Dropped video packet. Reason: Decoder saturation")
+                    }
+                } else {
+                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
+                    }
+                    warn!("Dropped video packet. Reason: Waiting for IDR frame")
+                }
+            }
+        }))
+    };
+
+    #[cfg(not(feature = "slice-stream-gpl"))]
+    let video_receive_thread = Some(thread::spawn({
+        let ctx = Arc::clone(&ctx);
 
         let mut video_receiver = socket.subscribe_to_stream::<VideoPacketHeader>(
             VIDEO,
@@ -375,7 +745,7 @@ fn connection_pipeline(
                 }
             }
         }
-    });
+    }));
 
     // ---------- GAME AUDIO STREAM ----------
 
@@ -547,6 +917,22 @@ fn connection_pipeline(
 
                 match maybe_packet {
                     Ok(ServerControlPacket::DecoderConfig(config)) => {
+                        #[cfg(feature = "slice-stream-gpl")]
+                        if let Ok(Some(ext)) = SliceDecoderInitExt::from_ext_str(&config.ext_str) {
+                            event_queue
+                                .lock()
+                                .push_back(ClientCoreEvent::SliceDecoderConfig {
+                                    slice_id: ext.slice_id,
+                                    codec: config.codec,
+                                    config_nal: config.config_buffer,
+                                    encoded_width: ext.encoded_width,
+                                    encoded_height: ext.encoded_height,
+                                    color_space: ext.color_space,
+                                });
+                            disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
+                            continue;
+                        }
+
                         event_queue
                             .lock()
                             .push_back(ClientCoreEvent::DecoderConfig {
@@ -656,6 +1042,13 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
     *ctx.statistics_sender.lock() = None;
+    #[cfg(feature = "slice-stream-gpl")]
+    {
+        *ctx.slice_telemetry_sender.lock() = None;
+        for slot in &ctx.slice_decoder_callbacks {
+            *slot.lock() = None;
+        }
+    }
     *LOG_CHANNEL_SENDER.lock() = None;
 
     event_queue
@@ -667,7 +1060,13 @@ fn connection_pipeline(
 
     dbg_connection!("connection_pipeline: Destroying streams");
 
-    video_receive_thread.join().ok();
+    if let Some(thread) = video_receive_thread {
+        thread.join().ok();
+    }
+    #[cfg(feature = "slice-stream-gpl")]
+    for thread in slice_receive_threads {
+        thread.join().ok();
+    }
     game_audio_thread.join().ok();
     microphone_thread.join().ok();
     haptics_receive_thread.join().ok();
@@ -681,4 +1080,52 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_system_info::{UsbNcmNetworkInfo, UsbNcmState};
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn test_should_hold_listener_for_usb_ncm() {
+        assert!(!should_hold_listener_for_usb_ncm(&UsbNcmState::Inactive));
+        assert!(should_hold_listener_for_usb_ncm(&UsbNcmState::Pending {
+            elapsed: Duration::ZERO,
+            ncm_link_present: false,
+        }));
+        assert!(should_hold_listener_for_usb_ncm(&UsbNcmState::Pending {
+            elapsed: Duration::from_secs(15),
+            ncm_link_present: true,
+        }));
+        assert!(should_hold_listener_for_usb_ncm(&UsbNcmState::Pending {
+            elapsed: Duration::from_millis(29_999),
+            ncm_link_present: false,
+        }));
+        assert!(!should_hold_listener_for_usb_ncm(&UsbNcmState::Ready(
+            UsbNcmNetworkInfo {
+                net_handle: 1,
+                interface_name: "usb0".to_owned(),
+                scope_id: 4,
+                addrs: vec![IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4))],
+                bandwidth_kbps: Some(5_000_000),
+            }
+        )));
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    #[test]
+    fn test_should_request_slice_initial_sync_rate_limit() {
+        let t0 = Instant::now();
+        assert!(should_request_slice_initial_sync(None, t0));
+        assert!(!should_request_slice_initial_sync(
+            Some(t0),
+            t0 + Duration::from_millis(499)
+        ));
+        assert!(should_request_slice_initial_sync(
+            Some(t0),
+            t0 + Duration::from_millis(500)
+        ));
+    }
 }

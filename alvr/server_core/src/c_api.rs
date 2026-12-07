@@ -311,6 +311,8 @@ pub unsafe extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent, timeout_ns: 
                 unsafe { *out_event = AlvrEvent::ButtonsUpdated };
             }
             ServerCoreEvent::RequestIDR => unsafe { *out_event = AlvrEvent::RequestIDR },
+            #[cfg(feature = "slice-stream-gpl")]
+            ServerCoreEvent::RequestSliceIDR(_) => unsafe { *out_event = AlvrEvent::RequestIDR },
             ServerCoreEvent::RestartPending => unsafe {
                 *out_event = AlvrEvent::RestartPending;
             },

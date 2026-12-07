@@ -70,6 +70,11 @@ public:
         uint64_t targetTimestampNs,
         bool insertIDR
     );
+#ifdef ALVR_SLICE_STREAM_GPL
+    void TransmitSlice(
+        ID3D11Texture2D* pTexture, const alvr_slice_stream::SliceEncodeRequest& req
+    ) override;
+#endif
     void Receive(AMFDataPtr data);
 
 private:
@@ -111,6 +116,10 @@ private:
 
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;
+#ifdef ALVR_SLICE_STREAM_GPL
+    bool m_factoryAcquired = false;
+    const alvr_slice_stream::SliceEncodeRequest* m_activeSliceReq = nullptr;
+#endif
 
     void ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bool insertIDR);
 };

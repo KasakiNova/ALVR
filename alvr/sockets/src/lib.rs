@@ -49,6 +49,7 @@ pub const MDNS_SERVICE_TYPE: &str = "_alvr._tcp.local.";
 pub const MDNS_PROTOCOL_KEY: &str = "protocol";
 pub const MDNS_DEVICE_ID_KEY: &str = "device_id";
 pub const MDNS_USB_NCM_ADDRS_KEY: &str = "ncm_addrs";
+pub const MDNS_USB_NCM_PENDING_KEY: &str = "ncm_pending";
 
 pub const WIRED_CLIENT_HOSTNAME: &str = "client.wired";
 

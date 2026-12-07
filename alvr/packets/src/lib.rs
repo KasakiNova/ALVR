@@ -27,9 +27,14 @@ pub const TRACKING: u16 = 3;
 pub const HAPTICS: u16 = 4;
 pub const STATISTICS: u16 = 5;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[cfg(feature = "slice-stream-gpl")]
+pub use alvr_slice_stream::{VIDEO_SLICE_STREAM_ID_BASE, VIDEO_SLICE_TELEMETRY_STREAM_ID};
+
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct VideoStreamingCapabilitiesExt {
-    // Nothing for now
+    #[cfg(feature = "slice-stream-gpl")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_stream: Option<alvr_slice_stream::SliceClientCapabilities>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -57,11 +62,23 @@ impl VideoStreamingCapabilities {
     }
 
     pub fn ext(&self) -> Result<VideoStreamingCapabilitiesExt> {
-        let _ext_json = json::from_str::<json::Value>(&self.ext_str)?;
+        let ext_json = json::from_str::<json::Value>(&self.ext_str)?;
 
-        // decode values here
+        #[cfg(feature = "slice-stream-gpl")]
+        {
+            let slice_stream = ext_json
+                .get("slice_stream")
+                .filter(|v| !v.is_null())
+                .map(|v| json::from_value(v.clone()))
+                .transpose()?;
+            Ok(VideoStreamingCapabilitiesExt { slice_stream })
+        }
 
-        Ok(VideoStreamingCapabilitiesExt {})
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        {
+            let _ = ext_json;
+            Ok(VideoStreamingCapabilitiesExt {})
+        }
     }
 }
 
@@ -79,9 +96,11 @@ pub enum ClientConnectionResult {
     ClientStandby,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct NegotiatedStreamingConfigExt {
-    // Nothing for now
+    #[cfg(feature = "slice-stream-gpl")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_stream: Option<alvr_slice_stream::SliceStreamConfig>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -104,11 +123,23 @@ impl ClientNegotiatedStreamingConfig {
     }
 
     pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
-        let _ext_json = json::from_str::<json::Value>(&self.ext_str)?;
+        let ext_json = json::from_str::<json::Value>(&self.ext_str)?;
 
-        // decode values here
+        #[cfg(feature = "slice-stream-gpl")]
+        {
+            let slice_stream = ext_json
+                .get("slice_stream")
+                .filter(|v| !v.is_null())
+                .map(|v| json::from_value(v.clone()))
+                .transpose()?;
+            Ok(NegotiatedStreamingConfigExt { slice_stream })
+        }
 
-        Ok(NegotiatedStreamingConfigExt {})
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        {
+            let _ = ext_json;
+            Ok(NegotiatedStreamingConfigExt {})
+        }
     }
 }
 
