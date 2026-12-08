@@ -22,6 +22,21 @@ static inline bool operator!=(const GUID &guid1, const GUID &guid2) {
 }
 #endif
 
+static NV_ENC_BIT_DEPTH GetBufferBitDepth(NV_ENC_BUFFER_FORMAT eBufferFormat)
+{
+    switch (eBufferFormat)
+    {
+    case NV_ENC_BUFFER_FORMAT_YUV420_10BIT:
+    case NV_ENC_BUFFER_FORMAT_YUV444_10BIT:
+    case NV_ENC_BUFFER_FORMAT_ABGR10:
+    case NV_ENC_BUFFER_FORMAT_ARGB10:
+    case NV_ENC_BUFFER_FORMAT_P210:
+        return NV_ENC_BIT_DEPTH_10;
+    default:
+        return NV_ENC_BIT_DEPTH_8;
+    }
+}
+
 NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType, void *pDevice, uint32_t nWidth, uint32_t nHeight, NV_ENC_BUFFER_FORMAT eBufferFormat,
                             uint32_t nExtraOutputDelay, bool bMotionEstimationOnly, bool bOutputInVideoMemory, bool bDX12Encode, bool bUseIVFContainer) :
     m_pDevice(pDevice), 
@@ -81,13 +96,18 @@ void NvEncoder::LoadNvEncApi()
     NvEncodeAPIGetMaxSupportedVersion_Type NvEncodeAPIGetMaxSupportedVersion = (NvEncodeAPIGetMaxSupportedVersion_Type)dlsym(hModule, "NvEncodeAPIGetMaxSupportedVersion");
 #endif
 
+    if (!NvEncodeAPIGetMaxSupportedVersion)
+    {
+        NVENC_THROW_ERROR("Cannot find NvEncodeAPIGetMaxSupportedVersion() entry in NVENC library", NV_ENC_ERR_NO_ENCODE_DEVICE);
+    }
+
     uint32_t version = 0;
     uint32_t currentVersion = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
     NVENC_API_CALL(NvEncodeAPIGetMaxSupportedVersion(&version));
 
     if (currentVersion > version)
     {
-        NVENC_THROW_ERROR("Current Driver Version does not support this NvEncodeAPI version, please upgrade driver", NV_ENC_ERR_INVALID_VERSION);
+        NVENC_THROW_ERROR("Current NVIDIA Driver does not support NvEncodeAPI 13.0 (requires NVIDIA driver 570.0 or higher)", NV_ENC_ERR_INVALID_VERSION);
     }
 
     typedef NVENCSTATUS(NVENCAPI *NvEncodeAPICreateInstance_Type)(NV_ENCODE_API_FUNCTION_LIST*);
@@ -164,52 +184,70 @@ void NvEncoder::CreateDefaultEncoderParams(NV_ENC_INITIALIZE_PARAMS* pIntializeP
     }
 #endif
 
-    NV_ENC_PRESET_CONFIG presetConfig = { NV_ENC_PRESET_CONFIG_VER, { NV_ENC_CONFIG_VER } };
-    m_nvenc.nvEncGetEncodePresetConfig(m_hEncoder, codecGuid, presetGuid, &presetConfig);
-    memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
-    pIntializeParams->encodeConfig->frameIntervalP = 1;
-    pIntializeParams->encodeConfig->gopLength = NVENC_INFINITE_GOPLENGTH;
-
-    pIntializeParams->encodeConfig->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
-
     if (!m_bMotionEstimationOnly)
     {
         pIntializeParams->tuningInfo = tuningInfo;
-        NV_ENC_PRESET_CONFIG presetConfig = { NV_ENC_PRESET_CONFIG_VER, { NV_ENC_CONFIG_VER } };
-        m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, codecGuid, presetGuid, tuningInfo, &presetConfig);
+        NV_ENC_PRESET_CONFIG presetConfig = {};
+        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+        NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, codecGuid, presetGuid, tuningInfo, &presetConfig));
         memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
     }
     else
     {
+        NV_ENC_PRESET_CONFIG presetConfig = {};
+        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
+        NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfig(m_hEncoder, codecGuid, presetGuid, &presetConfig));
+        memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
+        pIntializeParams->encodeConfig->frameIntervalP = 1;
+        pIntializeParams->encodeConfig->gopLength = NVENC_INFINITE_GOPLENGTH;
+        pIntializeParams->encodeConfig->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+
         m_encodeConfig.version = NV_ENC_CONFIG_VER;
         m_encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
         m_encodeConfig.rcParams.constQP = { 28, 31, 25 };
     }
-    
+
+    const NV_ENC_BIT_DEPTH inputBitDepth = GetBufferBitDepth(m_eBufferFormat);
+
     if (pIntializeParams->encodeGUID == NV_ENC_CODEC_H264_GUID)
     {
+        auto& h264Config = pIntializeParams->encodeConfig->encodeCodecConfig.h264Config;
+        h264Config.inputBitDepth = inputBitDepth;
+        h264Config.outputBitDepth = NV_ENC_BIT_DEPTH_8;
         if (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444 || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
         {
-            pIntializeParams->encodeConfig->encodeCodecConfig.h264Config.chromaFormatIDC = 3;
+            h264Config.chromaFormatIDC = 3;
         }
-        pIntializeParams->encodeConfig->encodeCodecConfig.h264Config.idrPeriod = pIntializeParams->encodeConfig->gopLength;
+        else if (h264Config.chromaFormatIDC == 0)
+        {
+            h264Config.chromaFormatIDC = 1;
+        }
+        h264Config.idrPeriod = pIntializeParams->encodeConfig->gopLength;
     }
     else if (pIntializeParams->encodeGUID == NV_ENC_CODEC_HEVC_GUID)
     {
-        pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 =
-            (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT ) ? 2 : 0;
+        auto& hevcConfig = pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig;
+        hevcConfig.inputBitDepth = inputBitDepth;
+        hevcConfig.outputBitDepth = inputBitDepth;
         if (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444 || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
         {
-            pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig.chromaFormatIDC = 3;
+            hevcConfig.chromaFormatIDC = 3;
         }
-        pIntializeParams->encodeConfig->encodeCodecConfig.hevcConfig.idrPeriod = pIntializeParams->encodeConfig->gopLength;
+        else if (hevcConfig.chromaFormatIDC == 0)
+        {
+            hevcConfig.chromaFormatIDC = 1;
+        }
+        hevcConfig.idrPeriod = pIntializeParams->encodeConfig->gopLength;
     }
     else if (pIntializeParams->encodeGUID == NV_ENC_CODEC_AV1_GUID)
     {
-        pIntializeParams->encodeConfig->encodeCodecConfig.av1Config.pixelBitDepthMinus8 = (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) ? 2 : 0;
-		pIntializeParams->encodeConfig->encodeCodecConfig.av1Config.inputPixelBitDepthMinus8 = (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) ? 2 : 0;
-        pIntializeParams->encodeConfig->encodeCodecConfig.av1Config.chromaFormatIDC = 1;
-        pIntializeParams->encodeConfig->encodeCodecConfig.av1Config.idrPeriod = pIntializeParams->encodeConfig->gopLength;
+        auto& av1Config = pIntializeParams->encodeConfig->encodeCodecConfig.av1Config;
+        av1Config.inputBitDepth = inputBitDepth;
+        av1Config.outputBitDepth = inputBitDepth;
+        av1Config.chromaFormatIDC = 1;
+        av1Config.idrPeriod = pIntializeParams->encodeConfig->gopLength;
         if (m_bOutputInVideoMemory)
         {
             pIntializeParams->encodeConfig->frameIntervalP = 1;
@@ -246,9 +284,11 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
         NVENC_THROW_ERROR("Invalid codec guid", NV_ENC_ERR_INVALID_PARAM);
     }
 
+    const NV_ENC_BIT_DEPTH expectedInputBitDepth = GetBufferBitDepth(m_eBufferFormat);
+
     if (pEncoderParams->encodeGUID == NV_ENC_CODEC_H264_GUID)
     {
-        if (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
+        if (expectedInputBitDepth == NV_ENC_BIT_DEPTH_10)
         {
             NVENC_THROW_ERROR("10-bit format isn't supported by H264 encoder", NV_ENC_ERR_INVALID_PARAM);
         }
@@ -263,46 +303,70 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
     }
 
     // set other necessary params if not set yet
-    if (pEncoderParams->encodeGUID == NV_ENC_CODEC_H264_GUID)
+    if (pEncoderParams->encodeConfig)
     {
-        if ((m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444) &&
-            (pEncoderParams->encodeConfig->encodeCodecConfig.h264Config.chromaFormatIDC != 3))
+        if (pEncoderParams->encodeGUID == NV_ENC_CODEC_H264_GUID)
         {
-            NVENC_THROW_ERROR("Invalid ChromaFormatIDC", NV_ENC_ERR_INVALID_PARAM);
-        }
-    }
+            const auto& h264Config = pEncoderParams->encodeConfig->encodeCodecConfig.h264Config;
+            if (h264Config.inputBitDepth != NV_ENC_BIT_DEPTH_8 || h264Config.outputBitDepth != NV_ENC_BIT_DEPTH_8)
+            {
+                NVENC_THROW_ERROR("Invalid H264 bit depth (expected 8-bit)", NV_ENC_ERR_INVALID_PARAM);
+            }
 
-    if (pEncoderParams->encodeGUID == NV_ENC_CODEC_HEVC_GUID)
-    {
-        bool yuv10BitFormat = (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT) ? true : false;
-        if (yuv10BitFormat && pEncoderParams->encodeConfig->encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 != 2)
-        {
-            NVENC_THROW_ERROR("Invalid PixelBitdepth", NV_ENC_ERR_INVALID_PARAM);
-        }
-
-        if ((m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444 || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT) &&
-            (pEncoderParams->encodeConfig->encodeCodecConfig.hevcConfig.chromaFormatIDC != 3))
-        {
-            NVENC_THROW_ERROR("Invalid ChromaFormatIDC", NV_ENC_ERR_INVALID_PARAM);
-        }
-    }
-
-    if (pEncoderParams->encodeGUID == NV_ENC_CODEC_AV1_GUID)
-    {
-        bool yuv10BitFormat = (m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) ? true : false;
-        if (yuv10BitFormat && pEncoderParams->encodeConfig->encodeCodecConfig.av1Config.pixelBitDepthMinus8 != 2)
-        {
-            NVENC_THROW_ERROR("Invalid PixelBitdepth", NV_ENC_ERR_INVALID_PARAM);
+            if ((m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444) && (h264Config.chromaFormatIDC != 3))
+            {
+                NVENC_THROW_ERROR("Invalid ChromaFormatIDC", NV_ENC_ERR_INVALID_PARAM);
+            }
         }
 
-        if (pEncoderParams->encodeConfig->encodeCodecConfig.av1Config.chromaFormatIDC != 1)
+        if (pEncoderParams->encodeGUID == NV_ENC_CODEC_HEVC_GUID)
         {
-            NVENC_THROW_ERROR("Invalid ChromaFormatIDC", NV_ENC_ERR_INVALID_PARAM);
+            const auto& hevcConfig = pEncoderParams->encodeConfig->encodeCodecConfig.hevcConfig;
+            if (hevcConfig.inputBitDepth != expectedInputBitDepth)
+            {
+                NVENC_THROW_ERROR("Invalid HEVC inputBitDepth", NV_ENC_ERR_INVALID_PARAM);
+            }
+            if (hevcConfig.outputBitDepth != NV_ENC_BIT_DEPTH_8 && hevcConfig.outputBitDepth != NV_ENC_BIT_DEPTH_10)
+            {
+                NVENC_THROW_ERROR("Invalid HEVC outputBitDepth", NV_ENC_ERR_INVALID_PARAM);
+            }
+            if (hevcConfig.inputBitDepth == NV_ENC_BIT_DEPTH_10 && hevcConfig.outputBitDepth != NV_ENC_BIT_DEPTH_10)
+            {
+                NVENC_THROW_ERROR("10-bit input to 8-bit output isn't supported by HEVC encoder", NV_ENC_ERR_INVALID_PARAM);
+            }
+
+            if ((m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444 || m_eBufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT) &&
+                (hevcConfig.chromaFormatIDC != 3))
+            {
+                NVENC_THROW_ERROR("Invalid ChromaFormatIDC", NV_ENC_ERR_INVALID_PARAM);
+            }
         }
 
-        if (m_bOutputInVideoMemory && pEncoderParams->encodeConfig->frameIntervalP > 1)
+        if (pEncoderParams->encodeGUID == NV_ENC_CODEC_AV1_GUID)
         {
-            NVENC_THROW_ERROR("Alt Ref frames not supported for AV1 in case of OutputInVideoMemory", NV_ENC_ERR_INVALID_PARAM);
+            const auto& av1Config = pEncoderParams->encodeConfig->encodeCodecConfig.av1Config;
+            if (av1Config.inputBitDepth != expectedInputBitDepth)
+            {
+                NVENC_THROW_ERROR("Invalid AV1 inputBitDepth", NV_ENC_ERR_INVALID_PARAM);
+            }
+            if (av1Config.outputBitDepth != NV_ENC_BIT_DEPTH_8 && av1Config.outputBitDepth != NV_ENC_BIT_DEPTH_10)
+            {
+                NVENC_THROW_ERROR("Invalid AV1 outputBitDepth", NV_ENC_ERR_INVALID_PARAM);
+            }
+            if (av1Config.inputBitDepth == NV_ENC_BIT_DEPTH_10 && av1Config.outputBitDepth != NV_ENC_BIT_DEPTH_10)
+            {
+                NVENC_THROW_ERROR("10-bit input to 8-bit output isn't supported by AV1 encoder", NV_ENC_ERR_INVALID_PARAM);
+            }
+
+            if (av1Config.chromaFormatIDC != 1)
+            {
+                NVENC_THROW_ERROR("Invalid ChromaFormatIDC", NV_ENC_ERR_INVALID_PARAM);
+            }
+
+            if (m_bOutputInVideoMemory && pEncoderParams->encodeConfig->frameIntervalP > 1)
+            {
+                NVENC_THROW_ERROR("Alt Ref frames not supported for AV1 in case of OutputInVideoMemory", NV_ENC_ERR_INVALID_PARAM);
+            }
         }
     }
 
@@ -316,10 +380,12 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
     }
     else
     {
-        NV_ENC_PRESET_CONFIG presetConfig = { NV_ENC_PRESET_CONFIG_VER, { NV_ENC_CONFIG_VER } };
+        NV_ENC_PRESET_CONFIG presetConfig = {};
+        presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
+        presetConfig.presetCfg.version = NV_ENC_CONFIG_VER;
         if (!m_bMotionEstimationOnly)
         {
-            m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, pEncoderParams->encodeGUID, pEncoderParams->presetGUID, pEncoderParams->tuningInfo, &presetConfig);
+            NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, pEncoderParams->encodeGUID, pEncoderParams->presetGUID, pEncoderParams->tuningInfo, &presetConfig));
             memcpy(&m_encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
             if (m_bOutputInVideoMemory && pEncoderParams->encodeGUID == NV_ENC_CODEC_AV1_GUID)
             {
@@ -1149,17 +1215,29 @@ uint32_t NvEncoder::GetChromaWidthInBytes(const NV_ENC_BUFFER_FORMAT bufferForma
 }
 
 
-int NvEncoder::GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery)
+bool NvEncoder::TryGetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery, int& outValue)
 {
+    outValue = 0;
     if (!m_hEncoder)
     {
-        return 0;
+        return false;
     }
     NV_ENC_CAPS_PARAM capsParam = { NV_ENC_CAPS_PARAM_VER };
     capsParam.capsToQuery = capsToQuery;
-    int v;
-    m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec, &capsParam, &v);
-    return v;
+    int v = 0;
+    NVENCSTATUS status = m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec, &capsParam, &v);
+    if (status != NV_ENC_SUCCESS)
+    {
+        return false;
+    }
+    outValue = v;
+    return true;
+}
+
+int NvEncoder::GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery)
+{
+    int v = 0;
+    return TryGetCapabilityValue(guidCodec, capsToQuery, v) ? v : 0;
 }
 
 int NvEncoder::GetFrameSize() const

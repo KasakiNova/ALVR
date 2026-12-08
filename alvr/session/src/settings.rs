@@ -157,6 +157,22 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     pub rc_average_bitrate: i64,
     #[schema(flag = "steamvr-restart")]
     pub enable_weighted_prediction: bool,
+    #[schema(
+        strings(
+            display_name = "Enable split-frame encoding",
+            help = "Forces NVENC 2-way split-frame encoding on multi-engine NVIDIA GPUs (2+ NVENC engines) for HEVC and AV1 4:2:0 to reduce encoding latency. Automatically falls back on single-engine GPUs, unsupported codecs/configs, or when parallel slice streaming is active."
+        ),
+        flag = "steamvr-restart"
+    )]
+    pub enable_split_frame_encoding: bool,
+    #[schema(
+        strings(
+            display_name = "Enable unidirectional B-frames (Experimental)",
+            help = "Experimental HEVC low-latency feature that uses past-only B-frames to improve compression efficiency. Verify on your headset that it does not introduce decoder buffering latency; automatically disabled if unsupported or incompatible with other encoder settings."
+        ),
+        flag = "steamvr-restart"
+    )]
+    pub enable_unidirectional_b: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -1969,6 +1985,8 @@ pub fn session_settings_default() -> SettingsDefault {
                     rc_max_bitrate: -1,
                     rc_average_bitrate: -1,
                     enable_weighted_prediction: false,
+                    enable_split_frame_encoding: true,
+                    enable_unidirectional_b: false,
                 },
                 quality_preset: EncoderQualityPresetDefault {
                     variant: EncoderQualityPresetDefaultVariant::Speed,

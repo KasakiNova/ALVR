@@ -27,9 +27,25 @@ void VideoEncoderNVENC::Initialize() {
         = Settings_Instance()->m_enableHdr ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
 
     if (Settings_Instance()->m_use10bitEncoder) {
-        format = Settings_Instance()->m_enableHdr ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
-                                                  : NV_ENC_BUFFER_FORMAT_ABGR10;
+        if (m_codec == ALVR_CODEC_H264) {
+            if (Settings_Instance()->m_enableHdr) {
+                Error(
+                    "NVENC H.264 does not support 10-bit HDR (P010) input; refusing NV12/P010 "
+                    "surface mismatch.\n"
+                );
+                throw MakeException(
+                    "NVENC H.264 does not support 10-bit HDR encoding (P010 texture mismatch)."
+                );
+            }
+            Warn("NVENC H.264 does not support 10-bit encoding; using 8-bit.\n");
+        } else if (Settings_Instance()->m_enableHdr) {
+            format = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        }
+        // In SDR mode (!m_enableHdr), FrameRender outputs 8-bit DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.
+        // Keep NV_ENC_BUFFER_FORMAT_ABGR and let NVENC 13.0 convert 8-bit input -> 10-bit output
+        // via inputBitDepth=NV_ENC_BIT_DEPTH_8 / outputBitDepth=NV_ENC_BIT_DEPTH_10.
     }
+    m_bufferFormat = format;
 
     Debug(
         "Initializing CNvEncoder. Width=%d Height=%d Format=%d\n",
@@ -42,7 +58,21 @@ void VideoEncoderNVENC::Initialize() {
         m_NvNecoder = std::make_shared<NvEncoderD3D11>(
             m_pD3DRender->GetDevice(), m_renderWidth, m_renderHeight, format, 0
         );
-    } catch (NVENCException e) {
+    } catch (const NVENCException& e) {
+        if (e.getErrorCode() == NV_ENC_ERR_INVALID_VERSION
+            || e.getErrorCode() == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
+            Error(
+                "NVENC 13.0 initialization failed (Code=%d): %s. NVENC 13.0 requires NVIDIA "
+                "driver 570.0 or higher.\n",
+                e.getErrorCode(),
+                e.what()
+            );
+            throw MakeException(
+                "NVENC 13.0 requires NVIDIA driver 570.0 or higher. (Code=%d %hs)",
+                e.getErrorCode(),
+                e.what()
+            );
+        }
         throw MakeException(
             "NvEnc NvEncoderD3D11 failed. Code=%d %hs\n", e.getErrorCode(), e.what()
         );
@@ -57,7 +87,8 @@ void VideoEncoderNVENC::Initialize() {
         m_refreshRate,
         m_renderWidth,
         m_renderHeight,
-        m_bitrateInMBits * 1'000'000L
+        m_bitrateInMBits * 1'000'000L,
+        true
     );
 #ifdef ALVR_SLICE_STREAM_GPL
     if (m_sliceRingSlots > 1) {
@@ -66,10 +97,32 @@ void VideoEncoderNVENC::Initialize() {
 #endif
     try {
         m_NvNecoder->CreateEncoder(&initializeParams);
-    } catch (NVENCException e) {
-        if (e.getErrorCode() == NV_ENC_ERR_INVALID_PARAM) {
+    } catch (const NVENCException& e) {
+        if (e.getErrorCode() == NV_ENC_ERR_INVALID_VERSION
+            || e.getErrorCode() == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
+            Error(
+                "NVENC 13.0 CreateEncoder failed (Code=%d): %s. NVENC 13.0 requires NVIDIA driver "
+                "570.0 or higher.\n",
+                e.getErrorCode(),
+                e.what()
+            );
             throw MakeException(
-                "This GPU does not support H.265 encoding. (NvEncoderCuda NV_ENC_ERR_INVALID_PARAM)"
+                "NVENC 13.0 requires NVIDIA driver 570.0 or higher. (Code=%d %hs)",
+                e.getErrorCode(),
+                e.what()
+            );
+        }
+        if (e.getErrorCode() == NV_ENC_ERR_INVALID_PARAM) {
+            Error(
+                "NvEnc CreateEncoder failed with NV_ENC_ERR_INVALID_PARAM (codec=%d): %s\n",
+                m_codec,
+                e.what()
+            );
+            throw MakeException(
+                "NvEnc CreateEncoder failed (NV_ENC_ERR_INVALID_PARAM, codec=%d). Check GPU "
+                "codec/driver support and NVENC settings. %hs",
+                m_codec,
+                e.what()
             );
         }
         throw MakeException("NvEnc CreateEncoder failed. Code=%d %hs", e.getErrorCode(), e.what());
@@ -366,7 +419,8 @@ void VideoEncoderNVENC::FillEncodeConfig(
     int refreshRate,
     int renderWidth,
     int renderHeight,
-    uint64_t bitrate_bps
+    uint64_t bitrate_bps,
+    bool logFeatureSelection
 ) {
     auto& encodeConfig = *initializeParams.encodeConfig;
 
@@ -442,11 +496,22 @@ void VideoEncoderNVENC::FillEncodeConfig(
         gopLength = Settings_Instance()->m_nvencGopLength;
     }
 
+    const NV_ENC_BIT_DEPTH surfaceInputBitDepth
+        = (m_bufferFormat == NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+           || m_bufferFormat == NV_ENC_BUFFER_FORMAT_YUV444_10BIT
+           || m_bufferFormat == NV_ENC_BUFFER_FORMAT_ABGR10
+           || m_bufferFormat == NV_ENC_BUFFER_FORMAT_ARGB10
+           || m_bufferFormat == NV_ENC_BUFFER_FORMAT_P210)
+        ? NV_ENC_BIT_DEPTH_10
+        : NV_ENC_BIT_DEPTH_8;
+
     switch (m_codec) {
     case ALVR_CODEC_H264: {
         auto& config = encodeConfig.encodeCodecConfig.h264Config;
         config.repeatSPSPPS = 1;
         config.enableIntraRefresh = Settings_Instance()->m_nvencEnableIntraRefresh;
+        config.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+        config.outputBitDepth = NV_ENC_BIT_DEPTH_8;
 
         if (Settings_Instance()->m_nvencIntraRefreshPeriod != -1) {
             config.intraRefreshPeriod = Settings_Instance()->m_nvencIntraRefreshPeriod;
@@ -502,8 +567,15 @@ void VideoEncoderNVENC::FillEncodeConfig(
         config.maxNumRefFramesInDPB = maxNumRefFrames;
         config.idrPeriod = gopLength;
 
-        if (Settings_Instance()->m_use10bitEncoder) {
-            encodeConfig.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = 2;
+        config.inputBitDepth = surfaceInputBitDepth;
+        config.outputBitDepth
+            = Settings_Instance()->m_use10bitEncoder ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        if (logFeatureSelection && config.inputBitDepth == NV_ENC_BIT_DEPTH_8
+            && config.outputBitDepth == NV_ENC_BIT_DEPTH_10) {
+            Info(
+                "NVENC HEVC: using 8-bit surface input passthrough to 10-bit output "
+                "(inputBitDepth=8, outputBitDepth=10).\n"
+            );
         }
 
         if (Settings_Instance()->m_fillerData) {
@@ -541,8 +613,15 @@ void VideoEncoderNVENC::FillEncodeConfig(
         config.maxNumRefFramesInDPB = maxNumRefFrames;
         config.idrPeriod = gopLength;
 
-        if (Settings_Instance()->m_use10bitEncoder) {
-            config.pixelBitDepthMinus8 = 2;
+        config.inputBitDepth = surfaceInputBitDepth;
+        config.outputBitDepth
+            = Settings_Instance()->m_use10bitEncoder ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        if (logFeatureSelection && config.inputBitDepth == NV_ENC_BIT_DEPTH_8
+            && config.outputBitDepth == NV_ENC_BIT_DEPTH_10) {
+            Info(
+                "NVENC AV1: using 8-bit surface input passthrough to 10-bit output "
+                "(inputBitDepth=8, outputBitDepth=10).\n"
+            );
         }
 
         if (Settings_Instance()->m_fillerData) {
@@ -609,8 +688,18 @@ void VideoEncoderNVENC::FillEncodeConfig(
     }
 
     if (Settings_Instance()->m_nvencRateControlMode != -1) {
-        encodeConfig.rcParams.rateControlMode
-            = (NV_ENC_PARAMS_RC_MODE)Settings_Instance()->m_nvencRateControlMode;
+        const auto rcMode = Settings_Instance()->m_nvencRateControlMode;
+        if (rcMode == NV_ENC_PARAMS_RC_CONSTQP || rcMode == NV_ENC_PARAMS_RC_VBR
+            || rcMode == NV_ENC_PARAMS_RC_CBR) {
+            encodeConfig.rcParams.rateControlMode = static_cast<NV_ENC_PARAMS_RC_MODE>(rcMode);
+        } else if (logFeatureSelection) {
+            Warn(
+                "NVENC rate control override %lld is unsupported in NVENC 13.0 (valid: "
+                "0=CONSTQP, 1=VBR, 2=CBR); keeping rateControlMode=%d.\n",
+                rcMode,
+                static_cast<int>(encodeConfig.rcParams.rateControlMode)
+            );
+        }
     }
     if (Settings_Instance()->m_nvencRcBufferSize != -1) {
         encodeConfig.rcParams.vbvBufferSize = Settings_Instance()->m_nvencRcBufferSize;
@@ -623,5 +712,168 @@ void VideoEncoderNVENC::FillEncodeConfig(
     }
     if (Settings_Instance()->m_nvencRcAverageBitrate != -1) {
         encodeConfig.rcParams.averageBitRate = Settings_Instance()->m_nvencRcAverageBitrate;
+    }
+
+    // Strategy B: Forced 2-Way Split-Frame Encoding (SFE) on multi-engine GPUs.
+    uint32_t activeSliceMode = 0;
+    uint32_t activeChromaFormatIDC = 1;
+    switch (m_codec) {
+    case ALVR_CODEC_H264:
+        activeSliceMode = encodeConfig.encodeCodecConfig.h264Config.sliceMode;
+        activeChromaFormatIDC = encodeConfig.encodeCodecConfig.h264Config.chromaFormatIDC;
+        break;
+    case ALVR_CODEC_HEVC:
+        activeSliceMode = encodeConfig.encodeCodecConfig.hevcConfig.sliceMode;
+        activeChromaFormatIDC = encodeConfig.encodeCodecConfig.hevcConfig.chromaFormatIDC;
+        break;
+    case ALVR_CODEC_AV1:
+        activeSliceMode = 0;
+        activeChromaFormatIDC = encodeConfig.encodeCodecConfig.av1Config.chromaFormatIDC;
+        break;
+    }
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    const bool customSlicePoolActive
+        = (m_sliceRingSlots > 1) || Settings_Instance()->m_sliceConfig.enabled;
+#else
+    const bool customSlicePoolActive = false;
+#endif
+
+    if (m_codec != ALVR_CODEC_HEVC && m_codec != ALVR_CODEC_AV1) {
+        // Split encoding is not applicable to H.264; keep zero default (NV_ENC_SPLIT_AUTO_MODE = 0)
+        // rather than sending NV_ENC_SPLIT_DISABLE_MODE (15).
+        initializeParams.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+        if (logFeatureSelection) {
+            Info(
+                "NVENC Split-Frame Encoding: not applicable to codec=%d; keeping default "
+                "NV_ENC_SPLIT_AUTO_MODE (0).\n",
+                m_codec
+            );
+        }
+    } else if (!Settings_Instance()->m_nvencEnableSplitFrameEncoding) {
+        initializeParams.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
+        if (logFeatureSelection) {
+            Info(
+                "NVENC Split-Frame Encoding: disabled by user setting "
+                "(NV_ENC_SPLIT_DISABLE_MODE).\n"
+            );
+        }
+    } else if (customSlicePoolActive || activeSliceMode != 0) {
+        initializeParams.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
+        if (logFeatureSelection) {
+            Info(
+                "NVENC Split-Frame Encoding: disabled (NV_ENC_SPLIT_DISABLE_MODE) because %s.\n",
+                customSlicePoolActive ? "custom multi-session slice streaming is active"
+                                      : "custom sliceMode is non-zero"
+            );
+        }
+    } else if (activeChromaFormatIDC != 1) {
+        initializeParams.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+        if (logFeatureSelection) {
+            Info(
+                "NVENC Split-Frame Encoding: fallback to NV_ENC_SPLIT_AUTO_MODE "
+                "(chromaFormatIDC=%u is not YUV 4:2:0).\n",
+                activeChromaFormatIDC
+            );
+        }
+    } else if (m_codec == ALVR_CODEC_HEVC && initializeParams.enableWeightedPrediction != 0) {
+        initializeParams.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+        if (logFeatureSelection) {
+            Info(
+                "NVENC Split-Frame Encoding: fallback to NV_ENC_SPLIT_AUTO_MODE "
+                "(mutually exclusive with HEVC weighted prediction).\n"
+            );
+        }
+    } else {
+        int numEngines = 0;
+        const bool capsOk = m_NvNecoder->TryGetCapabilityValue(
+            encoderGUID, NV_ENC_CAPS_NUM_ENCODER_ENGINES, numEngines
+        );
+        if (!capsOk || numEngines < 2) {
+            initializeParams.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+            if (logFeatureSelection) {
+                Info(
+                    "NVENC Split-Frame Encoding: fallback to NV_ENC_SPLIT_AUTO_MODE (%s, "
+                    "engines=%d).\n",
+                    capsOk ? "GPU has fewer than 2 NVENC engines"
+                           : "NV_ENC_CAPS_NUM_ENCODER_ENGINES query failed",
+                    numEngines
+                );
+            }
+        } else {
+            initializeParams.splitEncodeMode = NV_ENC_SPLIT_TWO_FORCED_MODE;
+            if (logFeatureSelection) {
+                Info(
+                    "NVENC Split-Frame Encoding: enabled NV_ENC_SPLIT_TWO_FORCED_MODE "
+                    "(engines=%d, codec=%d).\n",
+                    numEngines,
+                    m_codec
+                );
+            }
+        }
+    }
+
+    // Strategy C: HEVC Unidirectional B-Frames (experimental, zero reorder delay).
+    initializeParams.enableUniDirectionalB = 0;
+    if (Settings_Instance()->m_nvencEnableUnidirectionalB) {
+        const bool isLowLatencyTuning
+            = (initializeParams.tuningInfo == NV_ENC_TUNING_INFO_LOW_LATENCY
+               || initializeParams.tuningInfo == NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+        if (m_codec != ALVR_CODEC_HEVC) {
+            if (logFeatureSelection) {
+                Warn(
+                    "NVENC Unidirectional B-Frames: skipped because codec=%d is not HEVC.\n",
+                    m_codec
+                );
+            }
+        } else if (!isLowLatencyTuning || encodeConfig.frameIntervalP != 1) {
+            if (logFeatureSelection) {
+                Warn(
+                    "NVENC Unidirectional B-Frames: skipped because tuningInfo=%d must be "
+                    "LOW_LATENCY/ULTRA_LOW_LATENCY and frameIntervalP=%d must be 1.\n",
+                    static_cast<int>(initializeParams.tuningInfo),
+                    encodeConfig.frameIntervalP
+                );
+            }
+        } else if (encodeConfig.encodeCodecConfig.hevcConfig.enableIntraRefresh != 0) {
+            if (logFeatureSelection) {
+                Warn(
+                    "NVENC Unidirectional B-Frames: skipped because HEVC intra refresh is "
+                    "enabled.\n"
+                );
+            }
+        } else if (initializeParams.enableWeightedPrediction != 0) {
+            if (logFeatureSelection) {
+                Warn(
+                    "NVENC Unidirectional B-Frames: skipped because weighted prediction is "
+                    "enabled.\n"
+                );
+            }
+        } else {
+            int supportUniB = 0;
+            const bool capsOk = m_NvNecoder->TryGetCapabilityValue(
+                NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_UNIDIRECTIONAL_B, supportUniB
+            );
+            if (!capsOk || supportUniB <= 0) {
+                if (logFeatureSelection) {
+                    Warn(
+                        "NVENC Unidirectional B-Frames: skipped because %s (value=%d).\n",
+                        capsOk ? "GPU/driver reports NV_ENC_CAPS_SUPPORT_UNIDIRECTIONAL_B=0"
+                               : "NV_ENC_CAPS_SUPPORT_UNIDIRECTIONAL_B query failed",
+                        supportUniB
+                    );
+                }
+            } else {
+                initializeParams.enableUniDirectionalB = 1;
+                if (logFeatureSelection) {
+                    Info(
+                        "NVENC Unidirectional B-Frames: enabled for HEVC "
+                        "(tuningInfo=%d, frameIntervalP=%d).\n",
+                        static_cast<int>(initializeParams.tuningInfo),
+                        encodeConfig.frameIntervalP
+                    );
+                }
+            }
+        }
     }
 }

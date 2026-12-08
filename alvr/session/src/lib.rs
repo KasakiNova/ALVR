@@ -1051,4 +1051,41 @@ mod tests {
         merged.merge_from_json(&legacy_json).unwrap();
         assert_eq!(merged.to_settings().extra.language, LanguageSetting::System);
     }
+
+    #[test]
+    fn test_session_migration_missing_nvenc_13_fields() {
+        let mut legacy_json = json::to_value(SessionConfig::default()).unwrap();
+        let nvenc_obj = legacy_json["session_settings"]["video"]["encoder_config"]["nvenc"]
+            .as_object_mut()
+            .unwrap();
+        nvenc_obj.insert("enable_weighted_prediction".into(), json::json!(true));
+        assert!(nvenc_obj.remove("enable_split_frame_encoding").is_some());
+        assert!(nvenc_obj.remove("enable_unidirectional_b").is_some());
+
+        let mut merged = SessionConfig::default();
+        merged.merge_from_json(&legacy_json).unwrap();
+
+        let nvenc_default = &merged.session_settings.video.encoder_config.nvenc;
+        assert!(nvenc_default.enable_split_frame_encoding);
+        assert!(!nvenc_default.enable_unidirectional_b);
+        assert!(nvenc_default.enable_weighted_prediction);
+
+        let nvenc_settings = merged.to_settings().video.encoder_config.nvenc;
+        assert!(nvenc_settings.enable_split_frame_encoding);
+        assert!(!nvenc_settings.enable_unidirectional_b);
+        assert!(nvenc_settings.enable_weighted_prediction);
+
+        // Explicit non-default values must also be preserved when present.
+        let nvenc_obj = legacy_json["session_settings"]["video"]["encoder_config"]["nvenc"]
+            .as_object_mut()
+            .unwrap();
+        nvenc_obj.insert("enable_split_frame_encoding".into(), json::json!(false));
+        nvenc_obj.insert("enable_unidirectional_b".into(), json::json!(true));
+
+        let mut overridden = SessionConfig::default();
+        overridden.merge_from_json(&legacy_json).unwrap();
+        let nvenc_overridden = overridden.to_settings().video.encoder_config.nvenc;
+        assert!(!nvenc_overridden.enable_split_frame_encoding);
+        assert!(nvenc_overridden.enable_unidirectional_b);
+    }
 }

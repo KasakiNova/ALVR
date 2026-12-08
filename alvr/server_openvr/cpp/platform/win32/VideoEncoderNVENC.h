@@ -42,7 +42,8 @@ private:
         int refreshRate,
         int renderWidth,
         int renderHeight,
-        uint64_t bitrate_bps
+        uint64_t bitrate_bps,
+        bool logFeatureSelection = false
     );
 
     std::ofstream fpOut;
@@ -55,6 +56,7 @@ private:
     int m_renderWidth;
     int m_renderHeight;
     int m_bitrateInMBits;
+    NV_ENC_BUFFER_FORMAT m_bufferFormat = NV_ENC_BUFFER_FORMAT_UNDEFINED;
 #ifdef ALVR_SLICE_STREAM_GPL
     uint32_t m_sliceRingSlots = 0;
 

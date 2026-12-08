@@ -515,6 +515,8 @@ const ZH_CN_ENTRIES: &[(&str, EntryL10n)] = &[
     ("video.encoder_config.nvenc.adaptive_quantization_mode.Spatial", EntryL10n::name("空间")),
     ("video.encoder_config.nvenc.adaptive_quantization_mode.Temporal", EntryL10n::name("时间")),
     ("video.encoder_config.nvenc.enable_intra_refresh", EntryL10n::name("启用帧内刷新")),
+    ("video.encoder_config.nvenc.enable_split_frame_encoding", EntryL10n::name_help("启用分帧编码 (SFE)", "在具备双编码引擎及以上的多 NVENC 引擎 NVIDIA 显卡上，对 HEVC 和 AV1 4:2:0 强制启用 2 路分帧编码以降低编码延迟。单引擎显卡、不兼容的编解码器/配置或启用并行切片串流时将自动回退。")),
+    ("video.encoder_config.nvenc.enable_unidirectional_b", EntryL10n::name_help("启用单向 B 帧（实验性）", "实验性功能，需在头显端确认无解码缓冲延迟。仅用于 HEVC 低延迟场景，使用仅参考历史帧的单向 B 帧以提升压缩效率；若硬件不支持或与其他编码设置冲突将自动禁用。")),
     ("video.encoder_config.nvenc.enable_weighted_prediction", EntryL10n::name("启用加权预测")),
     ("video.encoder_config.nvenc.gop_length", EntryL10n::name("GOP 长度")),
     ("video.encoder_config.nvenc.intra_refresh_count", EntryL10n::name("帧内刷新帧数")),

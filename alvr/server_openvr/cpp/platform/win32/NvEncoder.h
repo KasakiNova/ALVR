@@ -178,6 +178,11 @@ public:
     int GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery);
 
     /**
+    *  @brief  Safe capability probe that distinguishes query failure from a 0 value.
+    */
+    bool TryGetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery, int& outValue);
+
+    /**
     *  @brief  This function is used to get the current device on which encoder is running.
     */
     void *GetDevice() const { return m_pDevice; }

@@ -682,6 +682,8 @@ pub fn compute_restart_settings_hash(
     nvenc.rc_max_bitrate.hash(&mut h);
     nvenc.rc_average_bitrate.hash(&mut h);
     nvenc.enable_weighted_prediction.hash(&mut h);
+    nvenc.enable_split_frame_encoding.hash(&mut h);
+    nvenc.enable_unidirectional_b.hash(&mut h);
     // Foveated encoding
     enable_foveated_encoding.hash(&mut h);
     foveation_eye_tracking.hash(&mut h);
@@ -1374,6 +1376,11 @@ fn connection_pipeline(
     } else {
         initial_settings.video.preferred_codec
     };
+
+    if codec == CodecType::H264 && enable_10_bits_encoding {
+        warn!("10 bits encoding is not supported with H.264; falling back to 8-bit.");
+        enable_10_bits_encoding = false;
+    }
 
     #[cfg(not(target_os = "windows"))]
     let game_audio_sample_rate = 44100;

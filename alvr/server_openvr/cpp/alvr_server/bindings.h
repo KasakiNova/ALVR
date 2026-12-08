@@ -162,6 +162,8 @@ struct Settings {
     long long m_nvencRcMaxBitrate;
     long long m_nvencRcAverageBitrate;
     bool m_nvencEnableWeightedPrediction;
+    bool m_nvencEnableSplitFrameEncoding;
+    bool m_nvencEnableUnidirectionalB;
 
     unsigned long long m_minimumIdrIntervalMs;
 

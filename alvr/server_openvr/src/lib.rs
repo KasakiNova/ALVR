@@ -240,6 +240,8 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_nvencRcMaxBitrate: nvenc.rc_max_bitrate,
         m_nvencRcAverageBitrate: nvenc.rc_average_bitrate,
         m_nvencEnableWeightedPrediction: nvenc.enable_weighted_prediction,
+        m_nvencEnableSplitFrameEncoding: nvenc.enable_split_frame_encoding,
+        m_nvencEnableUnidirectionalB: nvenc.enable_unidirectional_b,
         m_minimumIdrIntervalMs: settings.connection.minimum_idr_interval_ms,
         m_enableViveTrackerProxy: settings.headset.enable_vive_tracker_proxy,
         m_trackingRefOnly: settings.headset.tracking_ref_only,
