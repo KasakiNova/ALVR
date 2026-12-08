@@ -123,8 +123,12 @@ fn serial_number(device_id: u64) -> String {
             HeadsetEmulationMode::RiftS => "1WMGH000XX0000".into(),
             HeadsetEmulationMode::Quest1 => "1PASH0X0X00000".into(),
             HeadsetEmulationMode::Quest2 => "1WMHH000X00000".into(),
+            HeadsetEmulationMode::Quest3 => "2G0YC0XXXX00XX".into(),
             HeadsetEmulationMode::QuestPro => "230YC0XXXX00XX".into(),
+            HeadsetEmulationMode::PicoNeo3 => "VRLINKHMDPICONEO3".into(),
             HeadsetEmulationMode::Pico4 => "VRLINKHMDPICO4".into(),
+            HeadsetEmulationMode::Pico4Pro => "VRLINKHMDPICO4PRO".into(),
+            HeadsetEmulationMode::Pico4Ultra => "VRLINKHMDPICO4ULTRA".into(),
             HeadsetEmulationMode::Vive => "HTCVive-001".into(),
             HeadsetEmulationMode::Custom { serial_number, .. } => serial_number.clone(),
         }
@@ -279,6 +283,24 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
             set_icons("{oculus}/icons/quest_headset");
         };
 
+        // Closure for all the common Pico headset properties
+        let set_pico_headset_props = |model_number: &str| {
+            set_prop(TrackingSystemNameString, "vrlink");
+            set_prop(ModelNumberString, model_number);
+            set_prop(ManufacturerNameString, "ByteDance");
+            set_prop(RenderModelNameString, "generic_hmd");
+            set_prop(RegisteredDeviceTypeString, "pico");
+            set_prop(DriverVersionString, "");
+            if vrlink_driver_missing() {
+                warn!(
+                    "SteamVR 'vrlink' driver directory not found; falling back to Oculus headset icons for {model_number} emulation"
+                );
+                set_icons("{oculus}/icons/quest_headset");
+            } else {
+                set_icons("{vrlink}/icons/headset_pico4");
+            }
+        };
+
         // Per-device props
         match &settings.headset.emulation_mode {
             HeadsetEmulationMode::RiftS => {
@@ -305,6 +327,14 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                 set_prop(DriverVersionString, "1.55.0");
                 set_oculus_common_headset_props();
             }
+            HeadsetEmulationMode::Quest3 => {
+                set_prop(TrackingSystemNameString, "oculus");
+                set_prop(ModelNumberString, "Meta Quest 3");
+                set_prop(ManufacturerNameString, "Oculus");
+                set_prop(RenderModelNameString, "generic_hmd");
+                set_prop(DriverVersionString, "1.55.0");
+                set_oculus_common_headset_props();
+            }
             HeadsetEmulationMode::QuestPro => {
                 set_prop(TrackingSystemNameString, "oculus");
                 set_prop(ModelNumberString, "Meta Quest Pro");
@@ -313,22 +343,10 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                 set_prop(DriverVersionString, "1.55.0");
                 set_oculus_common_headset_props();
             }
-            HeadsetEmulationMode::Pico4 => {
-                set_prop(TrackingSystemNameString, "vrlink");
-                set_prop(ModelNumberString, "PICO 4");
-                set_prop(ManufacturerNameString, "ByteDance");
-                set_prop(RenderModelNameString, "generic_hmd");
-                set_prop(RegisteredDeviceTypeString, "pico");
-                set_prop(DriverVersionString, "");
-                if vrlink_driver_missing() {
-                    warn!(
-                        "SteamVR 'vrlink' driver directory not found; falling back to Oculus headset icons for Pico 4 emulation"
-                    );
-                    set_icons("{oculus}/icons/quest_headset");
-                } else {
-                    set_icons("{vrlink}/icons/headset_pico4");
-                }
-            }
+            HeadsetEmulationMode::PicoNeo3 => set_pico_headset_props("Pico Neo 3"),
+            HeadsetEmulationMode::Pico4 => set_pico_headset_props("PICO 4"),
+            HeadsetEmulationMode::Pico4Pro => set_pico_headset_props("PICO 4 Pro"),
+            HeadsetEmulationMode::Pico4Ultra => set_pico_headset_props("PICO 4 Ultra"),
             HeadsetEmulationMode::Vive => {
                 set_prop(TrackingSystemNameString, "Vive Tracker");
                 set_prop(ModelNumberString, "ALVR driver server");

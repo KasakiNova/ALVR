@@ -992,10 +992,18 @@ pub enum HeadsetEmulationMode {
     Quest1,
     #[schema(strings(display_name = "Quest 2"))]
     Quest2,
+    #[schema(strings(display_name = "Quest 3"))]
+    Quest3,
     #[schema(strings(display_name = "Quest Pro"))]
     QuestPro,
+    #[schema(strings(display_name = "Pico Neo 3"))]
+    PicoNeo3,
     #[schema(strings(display_name = "Pico 4"))]
     Pico4,
+    #[schema(strings(display_name = "Pico 4 Pro"))]
+    Pico4Pro,
+    #[schema(strings(display_name = "Pico 4 Ultra"))]
+    Pico4Ultra,
     Vive,
     Custom {
         serial_number: String,
