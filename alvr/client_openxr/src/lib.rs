@@ -7,7 +7,6 @@ mod passthrough;
 mod stream;
 
 use crate::stream::ParsedStreamConfig;
-use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_client_core::alvr_slice_stream::{
     MAX_SLICES, SLICE_PROTOCOL_VERSION, SliceClientCapabilities,
@@ -16,6 +15,7 @@ use alvr_client_core::alvr_slice_stream::{
         LAYOUT_FLAG_VERTICAL_STRIPS,
     },
 };
+use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 use alvr_common::{
     Fov, HAND_LEFT_ID, Pose, debug, error,
     glam::{Quat, UVec2, Vec3},
@@ -34,7 +34,10 @@ use std::{
     ffi::{CStr, CString},
     path::Path,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -270,7 +273,28 @@ where
     unreachable!("openxr_api_version_candidates is always non-empty")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionExitAction {
+    Continue,
+    RecreateSession,
+    ExitApp,
+}
+
+fn session_state_exit_action(state: xr::SessionState, quit_requested: bool) -> SessionExitAction {
+    match state {
+        xr::SessionState::EXITING => SessionExitAction::ExitApp,
+        xr::SessionState::LOSS_PENDING if quit_requested => SessionExitAction::ExitApp,
+        xr::SessionState::LOSS_PENDING => SessionExitAction::RecreateSession,
+        _ if quit_requested => SessionExitAction::ExitApp,
+        _ => SessionExitAction::Continue,
+    }
+}
+
 pub fn entry_point() {
+    entry_point_with_quit(Arc::new(AtomicBool::new(false)));
+}
+
+fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
     alvr_client_core::init_logging();
     alvr_system_info::init_system_language();
 
@@ -410,6 +434,10 @@ pub fn entry_point() {
     let mut last_lobby_message = String::new();
 
     'session_loop: loop {
+        if quit_requested.load(Ordering::Relaxed) {
+            break 'session_loop;
+        }
+
         let xr_system = xr_instance
             .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
             .unwrap();
@@ -544,6 +572,14 @@ pub fn entry_point() {
         let mut event_storage = xr::EventDataBuffer::new();
         let mut headset_is_worn = true;
         'render_loop: loop {
+            if quit_requested.load(Ordering::Relaxed) {
+                // Forced teardown must stop input before destroying the OpenXR session.
+                drop(stream_context.take());
+                drop(passthrough_layer.take());
+                core_context.pause();
+                break 'session_loop;
+            }
+
             while let Some(event) = xr_instance.poll_event(&mut event_storage).unwrap() {
                 match event {
                     xr::Event::EventsLost(event) => {
@@ -552,6 +588,10 @@ pub fn entry_point() {
                     xr::Event::InstanceLossPending(_) => break 'session_loop,
                     xr::Event::SessionStateChanged(event) => match event.state() {
                         xr::SessionState::READY => {
+                            if quit_requested.load(Ordering::Relaxed) {
+                                break 'session_loop;
+                            }
+
                             xr_session
                                 .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
                                 .unwrap();
@@ -570,14 +610,26 @@ pub fn entry_point() {
                         xr::SessionState::STOPPING => {
                             session_running = false;
 
+                            // Join the input thread (clones the session and reference
+                            // spaces) before ending the session.
+                            stream_context = None;
                             passthrough_layer = None;
 
                             core_context.pause();
 
-                            xr_session.end().ok();
+                            if let Err(e) = xr_session.end() {
+                                error!("xrEndSession during STOPPING failed: {e}");
+                            }
                         }
-                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                            break 'render_loop;
+                        state @ (xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING) => {
+                            match session_state_exit_action(
+                                state,
+                                quit_requested.load(Ordering::Relaxed),
+                            ) {
+                                SessionExitAction::ExitApp => break 'session_loop,
+                                SessionExitAction::RecreateSession => break 'render_loop,
+                                SessionExitAction::Continue => (),
+                            }
                         }
                         _ => (),
                     },
@@ -617,7 +669,10 @@ pub fn entry_point() {
             }
 
             if !session_running {
-                thread::sleep(Duration::from_millis(100));
+                if quit_requested.load(Ordering::Relaxed) {
+                    break 'session_loop;
+                }
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
 
@@ -735,6 +790,13 @@ pub fn entry_point() {
                 }
             }
 
+            if quit_requested.load(Ordering::Relaxed) {
+                drop(stream_context.take());
+                drop(passthrough_layer.take());
+                core_context.pause();
+                break 'session_loop;
+            }
+
             let frame_state = match xr_frame_waiter.wait() {
                 Ok(state) => state,
                 Err(e) => {
@@ -815,22 +877,27 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
 fn android_main(app: android_activity::AndroidApp) {
     use android_activity::{InputStatus, MainEvent, PollEvent};
 
-    let rendering_thread = thread::spawn(|| {
-        // workaround for the Pico runtime
-        let context = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
-        vm.attach_current_thread(|_env| {
-            entry_point();
+    let quit_requested = Arc::new(AtomicBool::new(false));
+    let rendering_thread = thread::spawn({
+        let quit_requested = Arc::clone(&quit_requested);
+        move || {
+            // workaround for the Pico runtime
+            let context = ndk_context::android_context();
+            let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
+            vm.attach_current_thread(|_env| {
+                entry_point_with_quit(quit_requested);
 
-            jni::errors::Result::Ok(())
-        })
-        .unwrap();
+                jni::errors::Result::Ok(())
+            })
+            .unwrap();
+        }
     });
 
     let mut should_quit = false;
     while !should_quit {
         app.poll_events(Some(Duration::from_millis(100)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => {
+                quit_requested.store(true, Ordering::Relaxed);
                 should_quit = true;
             }
             PollEvent::Main(MainEvent::InputAvailable) => {
@@ -842,7 +909,9 @@ fn android_main(app: android_activity::AndroidApp) {
         });
     }
 
-    // Note: the quit event is sent from OpenXR too, this will return rather quicly.
+    // Signal quit explicitly so entry_point_with_quit exits both 'render_loop and 'session_loop
+    // promptly without waiting for InstanceLossPending or hanging Activity.onDestroy().
+    quit_requested.store(true, Ordering::Relaxed);
     rendering_thread.join().unwrap();
 }
 
@@ -915,5 +984,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, xr::sys::Result::ERROR_API_VERSION_UNSUPPORTED);
         assert_eq!(attempted, vec![LEGACY_OPENXR_VERSION]);
+    }
+
+    #[test]
+    fn session_exit_action_exits_app_on_exiting_or_destroy() {
+        assert_eq!(
+            session_state_exit_action(xr::SessionState::EXITING, false),
+            SessionExitAction::ExitApp
+        );
+        assert_eq!(
+            session_state_exit_action(xr::SessionState::EXITING, true),
+            SessionExitAction::ExitApp
+        );
+        assert_eq!(
+            session_state_exit_action(xr::SessionState::LOSS_PENDING, false),
+            SessionExitAction::RecreateSession
+        );
+        assert_eq!(
+            session_state_exit_action(xr::SessionState::LOSS_PENDING, true),
+            SessionExitAction::ExitApp
+        );
+        assert_eq!(
+            session_state_exit_action(xr::SessionState::IDLE, false),
+            SessionExitAction::Continue
+        );
+        assert_eq!(
+            session_state_exit_action(xr::SessionState::IDLE, true),
+            SessionExitAction::ExitApp
+        );
     }
 }

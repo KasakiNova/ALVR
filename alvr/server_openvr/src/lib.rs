@@ -1,3 +1,4 @@
+mod eye_gaze;
 mod foveated_encoding;
 mod graphics;
 mod props;
@@ -31,6 +32,7 @@ use alvr_server_core::{
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode,
 };
+use eye_gaze::NativeEyeGaze;
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
     collections::VecDeque,
@@ -117,7 +119,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
             (
                 n.transcoding_view_resolution.x * 2,
                 n.transcoding_view_resolution.y,
-                n.emulated_headset_view_resolution.x * 2,
+                n.emulated_headset_view_resolution.x,
                 n.emulated_headset_view_resolution.y,
                 n.refresh_rate as i32,
             )
@@ -126,7 +128,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
             (
                 openvr.eye_resolution_width * 2,
                 openvr.eye_resolution_height,
-                openvr.target_eye_resolution_width * 2,
+                openvr.target_eye_resolution_width,
                 openvr.target_eye_resolution_height,
                 openvr.refresh_rate as i32,
             )
@@ -185,8 +187,8 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_refreshRate: refresh_rate,
         m_renderWidth: render_width,
         m_renderHeight: render_height,
-        m_recommendedTargetWidth: target_width as i32,
-        m_recommendedTargetHeight: target_height as i32,
+        m_recommendedEyeWidth: target_width,
+        m_recommendedEyeHeight: target_height,
         m_nAdapterIndex: video.adapter_index as i32,
         m_enableFoveatedEncoding: foveated_encoding.is_some(),
         m_foveatedEncoding: FfiFoveatedEncodingParams {
@@ -245,6 +247,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_minimumIdrIntervalMs: settings.connection.minimum_idr_interval_ms,
         m_enableViveTrackerProxy: settings.headset.enable_vive_tracker_proxy,
         m_trackingRefOnly: settings.headset.tracking_ref_only,
+        m_enableNativeEyeTracking: settings.headset.steamvr_eye_tracking_enabled(),
         m_enableControllers: controllers_enabled,
         m_controllerIsTracker: controller_is_tracker,
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
@@ -262,7 +265,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
         }
 
         let mut last_resync = Instant::now();
+        let mut native_eye_gaze = NativeEyeGaze::default();
         loop {
+            native_eye_gaze.expire();
             let event = match events_receiver.recv_timeout(Duration::from_millis(5)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -297,6 +302,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 },
 
                 ServerCoreEvent::ClientDisconnected => unsafe {
+                    native_eye_gaze.clear();
                     DeinitializeStreaming();
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
@@ -319,7 +325,10 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     ];
                     SetLocalViewParams(ffi_params.as_ptr());
                 },
-                ServerCoreEvent::Tracking { poll_timestamp } => {
+                ServerCoreEvent::Tracking {
+                    poll_timestamp,
+                    eye_gaze,
+                } => {
                     let settings = alvr_server_core::settings();
                     let headset_config = &settings.headset;
 
@@ -498,8 +507,11 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                 ffi_right_hand_data,
                                 ffi_body_tracker_motions.as_ptr(),
                                 ffi_body_tracker_motions.len() as i32,
-                            )
-                        };
+                            );
+                        }
+                        if headset_config.steamvr_eye_tracking_enabled() {
+                            native_eye_gaze.update(eye_gaze);
+                        }
                     }
                 }
                 ServerCoreEvent::Buttons(entries) => {
@@ -525,6 +537,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 ServerCoreEvent::RequestSliceIDR(slice_mask) => unsafe {
                     RequestSliceIDR(slice_mask)
                 },
+                #[cfg(feature = "slice-stream-gpl")]
+                ServerCoreEvent::SliceVsyncPhaseShift(shift) => vsync::apply_phase_shift_us(shift),
                 ServerCoreEvent::GameRenderLatencyFeedback(game_latency) => {
                     if !cfg!(target_os = "macos") && game_latency.as_secs_f32() > 0.25 {
                         let now = Instant::now();
@@ -538,6 +552,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     }
                 }
                 ServerCoreEvent::ShutdownPending | ServerCoreEvent::RestartPending => {
+                    native_eye_gaze.clear();
                     // Dropping the context
                     SERVER_CORE_CONTEXT.write().take();
 
@@ -549,6 +564,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 },
             }
         }
+        native_eye_gaze.clear();
 
         unsafe { ShutdownOpenvrClient() };
     });
@@ -717,6 +733,21 @@ extern "C" fn send_video_slice(
             foveation_center_shifts,
             buffer.to_vec(),
         );
+    }
+}
+
+#[unsafe(export_name = "ReportEncoderFailure")]
+extern "C" fn report_encoder_failure() {
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        context.report_encoder_failure();
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[unsafe(export_name = "ReportSliceEncoderFailure")]
+extern "C" fn report_slice_encoder_failure() {
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        context.report_slice_encoder_failure();
     }
 }
 

@@ -409,20 +409,6 @@ impl StatisticsManager {
 
         (self.last_vsync_time + self.frame_interval).saturating_duration_since(now)
     }
-
-    #[cfg(feature = "slice-stream-gpl")]
-    pub fn apply_vsync_phase_shift_us(&mut self, delta_us: i32) {
-        let clamped = delta_us.clamp(-300, 300);
-        if clamped > 0 {
-            self.last_vsync_time += Duration::from_micros(clamped as u64);
-        } else if clamped < 0 {
-            let d = Duration::from_micros((-clamped) as u64);
-            self.last_vsync_time = self
-                .last_vsync_time
-                .checked_sub(d)
-                .unwrap_or(self.last_vsync_time);
-        }
-    }
 }
 
 #[cfg(test)]

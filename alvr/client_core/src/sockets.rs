@@ -1,7 +1,7 @@
 use alvr_common::{anyhow::Result, parking_lot::Mutex};
 use alvr_system_info::UsbNcmState;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
-use std::net::IpAddr;
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
+use std::net::{IpAddr, Ipv6Addr};
 
 #[cfg(target_os = "android")]
 use alvr_common::debug;
@@ -31,6 +31,83 @@ const MDNS_TTL_SECS: u32 = 15;
 struct RegisteredMdnsState {
     ncm_addrs: Vec<IpAddr>,
     ncm_pending: bool,
+    advertised_addrs: Vec<IpAddr>,
+}
+
+fn is_ipv6_link_local(ip: &Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_ignored_mdns_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "lo"
+        || lower == "lo0"
+        || lower.starts_with("dummy")
+        || lower.starts_with("rmnet")
+        || lower.starts_with("ccmni")
+        || lower.starts_with("pdp")
+        || lower.starts_with("p2p")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("sit")
+        || lower.starts_with("ip6tnl")
+        || lower.starts_with("ip_vti")
+        || lower.starts_with("ip6_vti")
+        || lower.starts_with("gre")
+}
+
+fn is_advertisable_lan_addr(ip: IpAddr, ncm_addrs: &[IpAddr]) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ncm_addrs.contains(&ip) {
+        return false;
+    }
+
+    match ip {
+        IpAddr::V4(v4) => !v4.is_link_local(),
+        // Exclude fe80::/10 link-local IPv6 from mdns-sd ServiceInfo: mdns-sd matches addresses
+        // to interfaces by /64 prefix, which leaks dummy0/wlan0 link-local addresses onto usb0
+        // (and vice versa). USB NCM link-local addresses are advertised exclusively via
+        // send_usb_ncm_mdns_packet() on Android.
+        IpAddr::V6(v6) => !is_ipv6_link_local(&v6),
+    }
+}
+
+fn select_mdns_service_addrs(
+    interface_addrs: &[(String, IpAddr)],
+    ncm_interface_name: Option<&str>,
+    ncm_addrs: &[IpAddr],
+    fallback_local_ip: Option<IpAddr>,
+) -> Vec<IpAddr> {
+    let mut addrs = Vec::new();
+    for (iface, ip) in interface_addrs {
+        if is_ignored_mdns_interface(iface) {
+            continue;
+        }
+        if ncm_interface_name
+            .is_some_and(|ncm_if| !ncm_if.is_empty() && iface.eq_ignore_ascii_case(ncm_if))
+        {
+            continue;
+        }
+        if is_advertisable_lan_addr(*ip, ncm_addrs) && !addrs.contains(ip) {
+            addrs.push(*ip);
+        }
+    }
+
+    if addrs.is_empty()
+        && let Some(fallback) = fallback_local_ip
+        && is_advertisable_lan_addr(fallback, ncm_addrs)
+    {
+        addrs.push(fallback);
+    }
+
+    addrs.sort_by_key(|ip| match ip {
+        IpAddr::V4(v4) => {
+            let mut bytes = [0u8; 16];
+            bytes[..4].copy_from_slice(&v4.octets());
+            (0u8, bytes)
+        }
+        IpAddr::V6(v6) => (1u8, v6.octets()),
+    });
+    addrs
 }
 
 fn mdns_state_from_usb_ncm(state: &UsbNcmState) -> RegisteredMdnsState {
@@ -38,14 +115,17 @@ fn mdns_state_from_usb_ncm(state: &UsbNcmState) -> RegisteredMdnsState {
         UsbNcmState::Inactive => RegisteredMdnsState {
             ncm_addrs: Vec::new(),
             ncm_pending: false,
+            advertised_addrs: Vec::new(),
         },
         UsbNcmState::Pending { .. } => RegisteredMdnsState {
             ncm_addrs: Vec::new(),
             ncm_pending: true,
+            advertised_addrs: Vec::new(),
         },
         UsbNcmState::Ready(info) => RegisteredMdnsState {
             ncm_addrs: info.addrs.clone(),
             ncm_pending: false,
+            advertised_addrs: Vec::new(),
         },
     }
 }
@@ -74,48 +154,114 @@ pub struct AnnouncerSocket {
     instance_name: String,
     daemon: ServiceDaemon,
     registered_state: Mutex<Option<RegisteredMdnsState>>,
+    #[cfg(target_os = "android")]
+    disabled_ncm_iface: Mutex<Option<String>>,
 }
 
 impl AnnouncerSocket {
     pub fn new(hostname: &str) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
         daemon.set_ip_check_interval(1).ok();
+        daemon.disable_interface(IfKind::LoopbackV4).ok();
+        daemon.disable_interface(IfKind::LoopbackV6).ok();
+        daemon
+            .disable_interface(IfKind::Name("dummy0".to_owned()))
+            .ok();
 
         Ok(Self {
             daemon,
             instance_name: stable_instance_name(hostname),
             hostname: hostname.to_owned(),
             registered_state: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            disabled_ncm_iface: Mutex::new(None),
         })
     }
 
     pub fn announce(&self) -> Result<UsbNcmState> {
         let ncm_state = alvr_system_info::usb_ncm_state();
-        let desired_state = mdns_state_from_usb_ncm(&ncm_state);
+        let ncm_interface_name = match &ncm_state {
+            UsbNcmState::Ready(info) if !info.interface_name.is_empty() => {
+                Some(info.interface_name.as_str())
+            }
+            _ => None,
+        };
+
+        #[cfg(target_os = "android")]
+        if let Some(iface) = ncm_interface_name {
+            let mut disabled = self.disabled_ncm_iface.lock();
+            if disabled.as_deref() != Some(iface) {
+                self.daemon
+                    .disable_interface(IfKind::Name(iface.to_owned()))
+                    .ok();
+                *disabled = Some(iface.to_owned());
+            }
+        }
+
+        let mut desired_state = mdns_state_from_usb_ncm(&ncm_state);
+        desired_state.advertised_addrs = select_mdns_service_addrs(
+            &alvr_system_info::list_interface_addrs(),
+            ncm_interface_name,
+            &desired_state.ncm_addrs,
+            Some(alvr_system_info::local_ip()),
+        );
         let protocol_id = alvr_common::protocol_id();
+
+        #[cfg(target_os = "android")]
+        if desired_state.advertised_addrs.is_empty() {
+            for (interface, address) in alvr_system_info::list_interface_addrs() {
+                if let IpAddr::V6(ip) = address
+                    && is_ipv6_link_local(&ip)
+                    && interface.starts_with("wlan")
+                {
+                    let lan_instance = format!(
+                        "{}-lan",
+                        &self.instance_name[..self.instance_name.len().min(59)]
+                    );
+                    let packet = build_mdns_response(
+                        &lan_instance,
+                        &self.hostname,
+                        alvr_sockets::CLIENT_PORT,
+                        &protocol_id,
+                        &[address],
+                        None,
+                        MDNS_TTL_SECS,
+                    );
+                    send_wifi_link_local_mdns(&packet, ip, &interface);
+                }
+            }
+        }
 
         {
             let mut registered = self.registered_state.lock();
             if registered.as_ref() != Some(&desired_state) {
-                let properties =
-                    build_mdns_txt_properties(&self.hostname, &protocol_id, &desired_state);
-                let property_refs: Vec<(&str, &str)> = properties
-                    .iter()
-                    .map(|(k, v)| (*k, v.as_str()))
-                    .collect();
+                if desired_state.advertised_addrs.is_empty() {
+                    if registered
+                        .as_ref()
+                        .is_some_and(|prev| !prev.advertised_addrs.is_empty())
+                    {
+                        let fullname =
+                            format!("{}.{}", self.instance_name, alvr_sockets::MDNS_SERVICE_TYPE);
+                        self.daemon.unregister(&fullname).ok();
+                    }
+                } else {
+                    let properties =
+                        build_mdns_txt_properties(&self.hostname, &protocol_id, &desired_state);
+                    let property_refs: Vec<(&str, &str)> =
+                        properties.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-                let mut service_info = ServiceInfo::new(
-                    alvr_sockets::MDNS_SERVICE_TYPE,
-                    &self.instance_name,
-                    &self.hostname,
-                    "",
-                    alvr_sockets::CLIENT_PORT,
-                    property_refs.as_slice(),
-                )?
-                .enable_addr_auto();
-                service_info.set_requires_probe(false);
+                    let mut service_info = ServiceInfo::new(
+                        alvr_sockets::MDNS_SERVICE_TYPE,
+                        &self.instance_name,
+                        &self.hostname,
+                        desired_state.advertised_addrs.as_slice(),
+                        alvr_sockets::CLIENT_PORT,
+                        property_refs.as_slice(),
+                    )?;
+                    service_info.set_requires_probe(false);
 
-                self.daemon.register(service_info)?;
+                    self.daemon.register(service_info)?;
+                }
                 *registered = Some(desired_state);
             }
         }
@@ -204,14 +350,7 @@ fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn write_rr(
-    buf: &mut Vec<u8>,
-    name: &str,
-    rr_type: u16,
-    rr_class: u16,
-    ttl: u32,
-    rdata: &[u8],
-) {
+fn write_rr(buf: &mut Vec<u8>, name: &str, rr_type: u16, rr_class: u16, ttl: u32, rdata: &[u8]) {
     encode_dns_name(buf, name);
     buf.extend_from_slice(&rr_type.to_be_bytes());
     buf.extend_from_slice(&rr_class.to_be_bytes());
@@ -238,6 +377,27 @@ fn build_usb_ncm_mdns_response(
     port: u16,
     protocol_id: &str,
     addrs: &[IpAddr],
+    ttl: u32,
+) -> Vec<u8> {
+    build_mdns_response(
+        instance_name,
+        hostname,
+        port,
+        protocol_id,
+        addrs,
+        Some(addrs),
+        ttl,
+    )
+}
+
+#[cfg(any(target_os = "android", test))]
+fn build_mdns_response(
+    instance_name: &str,
+    hostname: &str,
+    port: u16,
+    protocol_id: &str,
+    addrs: &[IpAddr],
+    ncm_addrs: Option<&[IpAddr]>,
     ttl: u32,
 ) -> Vec<u8> {
     let service_type = alvr_sockets::MDNS_SERVICE_TYPE;
@@ -290,8 +450,8 @@ fn build_usb_ncm_mdns_response(
     let mut txt_rdata = Vec::with_capacity(128);
     push_txt_entry(&mut txt_rdata, alvr_sockets::MDNS_DEVICE_ID_KEY, hostname);
     push_txt_entry(&mut txt_rdata, alvr_sockets::MDNS_PROTOCOL_KEY, protocol_id);
-    if !addrs.is_empty() {
-        let ncm_csv = format_ncm_addrs(addrs);
+    if let Some(ncm_addrs) = ncm_addrs.filter(|addrs| !addrs.is_empty()) {
+        let ncm_csv = format_ncm_addrs(ncm_addrs);
         push_txt_entry(
             &mut txt_rdata,
             alvr_sockets::MDNS_USB_NCM_ADDRS_KEY,
@@ -334,6 +494,37 @@ fn build_usb_ncm_mdns_response(
     }
 
     packet
+}
+
+#[cfg(target_os = "android")]
+fn send_wifi_link_local_mdns(packet: &[u8], source: Ipv6Addr, interface: &str) {
+    use std::{
+        ffi::{CString, c_char},
+        net::{SocketAddrV6, UdpSocket},
+    };
+
+    unsafe extern "C" {
+        fn if_nametoindex(name: *const c_char) -> u32;
+    }
+
+    let Ok(interface) = CString::new(interface) else {
+        return;
+    };
+    let scope = unsafe { if_nametoindex(interface.as_ptr()) };
+    if scope == 0 {
+        return;
+    }
+    let source = SocketAddrV6::new(source, 0, 0, scope);
+    let destination = SocketAddrV6::new(
+        Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb),
+        5353,
+        0,
+        scope,
+    );
+    let result = UdpSocket::bind(source).and_then(|socket| socket.send_to(packet, destination));
+    if let Err(err) = result {
+        debug!("Wi-Fi IPv6 link-local mDNS announcement failed: {err}");
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -667,6 +858,51 @@ mod tests {
                     "fe80::1234:56ff:fe78:9abc".to_owned()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn test_select_mdns_service_addrs_excludes_dummy0_link_local_and_usb0() {
+        let dummy_ll = IpAddr::V6("fe80::6006:7fff:fefa:de43".parse().unwrap());
+        let wlan_ll = IpAddr::V6("fe80::321:36d4:6411:c146".parse().unwrap());
+        let usb_ll = IpAddr::V6("fe80::78ca:284d:434f:2b4".parse().unwrap());
+        let wlan_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 31, 106));
+        let wlan_ula_v6 = IpAddr::V6("fd12:3456:789a::42".parse().unwrap());
+        let apipa_v4 = IpAddr::V4(Ipv4Addr::new(169, 254, 10, 20));
+        let lo_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+        let interfaces = vec![
+            ("lo".to_owned(), lo_v4),
+            ("lo".to_owned(), lo_v6),
+            ("dummy0".to_owned(), dummy_ll),
+            ("dummy0".to_owned(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            (
+                "rmnet_data0".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+            ),
+            ("wlan0".to_owned(), wlan_ll),
+            ("wlan0".to_owned(), wlan_v4),
+            ("wlan0".to_owned(), wlan_ula_v6),
+            ("usb0".to_owned(), usb_ll),
+            ("usb0".to_owned(), apipa_v4),
+        ];
+
+        let selected =
+            select_mdns_service_addrs(&interfaces, Some("usb0"), &[usb_ll], Some(wlan_v4));
+        assert_eq!(selected, vec![wlan_v4, wlan_ula_v6]);
+
+        // When Wi-Fi is off and only dummy0/usb0 remain, mdns-sd gets no LAN addresses
+        // (USB NCM continues announcing exclusively via send_usb_ncm_mdns_packet).
+        let wifi_off = vec![("dummy0".to_owned(), dummy_ll), ("usb0".to_owned(), usb_ll)];
+        assert!(
+            select_mdns_service_addrs(&wifi_off, Some("usb0"), &[usb_ll], Some(usb_ll)).is_empty()
+        );
+
+        // Fallback to JNI WifiManager IPv4 works when getifaddrs returns nothing.
+        assert_eq!(
+            select_mdns_service_addrs(&[], Some("usb0"), &[usb_ll], Some(wlan_v4)),
+            vec![wlan_v4]
         );
     }
 }

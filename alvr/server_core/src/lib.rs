@@ -13,9 +13,11 @@ mod web_server;
 pub use c_api::*;
 pub use connection::align_foveation_center_shift;
 pub use logging_backend::init_logging;
-pub use tracking::HandType;
+pub use tracking::{EyeGazeUpdate, HandType};
 
 use crate::connection::VideoPacket;
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_common::info;
 use alvr_common::{
     AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
     Pose, RelaxedAtomic, ViewParams, dbg_server_core, error,
@@ -24,10 +26,6 @@ use alvr_common::{
     settings_schema::Switch,
     warn,
 };
-#[cfg(feature = "slice-stream-gpl")]
-use alvr_common::info;
-#[cfg(feature = "slice-stream-gpl")]
-use std::sync::atomic::AtomicU32;
 use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
@@ -39,6 +37,8 @@ use alvr_session::{CodecType, H264Profile, OpenvrProperty, Settings, SteamvrHmdI
 use alvr_sockets::StreamSender;
 use bitrate::{BitrateManager, DynamicEncoderParams};
 use statistics::StatisticsManager;
+#[cfg(feature = "slice-stream-gpl")]
+use std::sync::atomic::AtomicU32;
 use std::{
     collections::HashSet,
     env,
@@ -101,11 +101,14 @@ pub enum ServerCoreEvent {
     LocalViewParams([ViewParams; 2]), // In relation to head
     Tracking {
         poll_timestamp: Duration,
+        eye_gaze: EyeGazeUpdate,
     },
     Buttons(Vec<ButtonEntry>), // Note: this is after mapping
     RequestIDR,
     #[cfg(feature = "slice-stream-gpl")]
     RequestSliceIDR(u32),
+    #[cfg(feature = "slice-stream-gpl")]
+    SliceVsyncPhaseShift(i32),
     GameRenderLatencyFeedback(Duration), // only used for SteamVR
     ShutdownPending,
     RestartPending,
@@ -162,6 +165,7 @@ impl VideoRecordingWriter {
 }
 
 pub struct ConnectionContext {
+    startup_restart_settings_hash: u64,
     events_sender: mpsc::Sender<ServerCoreEvent>,
     statistics_manager: RwLock<Option<StatisticsManager>>,
     bitrate_manager: Mutex<BitrateManager>,
@@ -174,8 +178,13 @@ pub struct ConnectionContext {
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
+    active_stream: Mutex<()>,
+    encoder_failed: AtomicBool,
+    failed_encoder_config: Mutex<Option<(u64, CodecType)>>,
     #[cfg(feature = "slice-stream-gpl")]
     slice_stream_config: Mutex<Option<alvr_slice_stream::SliceStreamConfig>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    slice_encoder_failed: AtomicBool,
     #[cfg(feature = "slice-stream-gpl")]
     slice_decoder_configs:
         Mutex<[Option<DecoderInitializationConfig>; alvr_slice_stream::MAX_SLICES]>,
@@ -297,6 +306,23 @@ impl ServerCoreContext {
 
         SESSION_MANAGER.write().clean_client_list();
 
+        // Capture the exact HMD init config + settings this driver process booted with so
+        // connection_pipeline() only requests a SteamVR restart if live negotiated/edited
+        // settings diverge from what DriverProvider::Init() actually loaded.
+        let startup_restart_settings_hash = {
+            let mut session_manager_lock = SESSION_MANAGER.write();
+            let hmd_init_config = session_manager_lock
+                .session()
+                .steamvr_hmd_init_config
+                .clone();
+            let boot_settings = session_manager_lock.settings().clone();
+            let hash = connection::compute_restart_settings_hash(&hmd_init_config, &boot_settings);
+            if session_manager_lock.session().restart_settings_hash != hash {
+                session_manager_lock.session_mut().restart_settings_hash = hash;
+            }
+            hash
+        };
+
         let (events_sender, events_receiver) = mpsc::channel();
 
         // Create a temporary StatisticsManager until a headset connects
@@ -312,6 +338,7 @@ impl ServerCoreContext {
         );
 
         let connection_context = Arc::new(ConnectionContext {
+            startup_restart_settings_hash,
             events_sender,
             statistics_manager: RwLock::new(Some(stats)),
             bitrate_manager: Mutex::new(BitrateManager::new(256, 60.0)),
@@ -326,8 +353,13 @@ impl ServerCoreContext {
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
+            active_stream: Mutex::new(()),
+            encoder_failed: AtomicBool::new(false),
+            failed_encoder_config: Mutex::new(None),
             #[cfg(feature = "slice-stream-gpl")]
             slice_stream_config: Mutex::new(None),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_encoder_failed: AtomicBool::new(false),
             #[cfg(feature = "slice-stream-gpl")]
             slice_decoder_configs: Mutex::new(std::array::from_fn(|_| None)),
             #[cfg(feature = "slice-stream-gpl")]
@@ -496,6 +528,19 @@ impl ServerCoreContext {
         });
     }
 
+    pub fn report_encoder_failure(&self) {
+        self.connection_context
+            .encoder_failed
+            .store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_encoder_failure(&self) {
+        self.connection_context
+            .slice_encoder_failed
+            .store(true, Ordering::Relaxed);
+    }
+
     #[cfg(feature = "slice-stream-gpl")]
     pub fn set_slice_video_config_nals(
         &self,
@@ -546,7 +591,8 @@ impl ServerCoreContext {
         };
 
         if should_push
-            && let Some(control_sender) = self.connection_context.slice_control_sender.lock().clone()
+            && let Some(control_sender) =
+                self.connection_context.slice_control_sender.lock().clone()
         {
             info!(
                 "[slice-stream] Pushing DecoderConfig for slice {slice_id} ({encoded_width}x{encoded_height}, codec={codec:?}, bytes={})",
@@ -597,8 +643,12 @@ impl ServerCoreContext {
         }
 
         let settings = settings();
-        let corrupted =
-            (self.connection_context.slice_corrupted_mask.load(Ordering::SeqCst) & bit) != 0;
+        let corrupted = (self
+            .connection_context
+            .slice_corrupted_mask
+            .load(Ordering::SeqCst)
+            & bit)
+            != 0;
         let buffer_size = nal_buffer.len();
 
         let is_full_range = self
@@ -782,7 +832,8 @@ impl ServerCoreContext {
                 }
 
                 if let Some(buf) = mirror_buf
-                    && let Some(mirror_sender) = &*self.connection_context.video_mirror_sender.lock()
+                    && let Some(mirror_sender) =
+                        &*self.connection_context.video_mirror_sender.lock()
                 {
                     mirror_sender.send(buf).ok();
                 }
@@ -1102,28 +1153,19 @@ mod slice_decoder_config_tests {
 
         // Initial session: first observation must push.
         assert!(update_slice_decoder_config_cache(
-            &mut cache,
-            &sent_mask,
-            0,
-            &cfg0
+            &mut cache, &sent_mask, 0, &cfg0
         ));
         // Simulate send succeeding -> bit 0 set.
         sent_mask.fetch_or(1 << 0, Ordering::SeqCst);
         // Same NALs within the same session -> no duplicate push.
         assert!(!update_slice_decoder_config_cache(
-            &mut cache,
-            &sent_mask,
-            0,
-            &cfg0
+            &mut cache, &sent_mask, 0, &cfg0
         ));
 
         // Simulate disconnect + reconnect: sent_mask resets to 0 while cache is retained.
         sent_mask.store(0, Ordering::SeqCst);
         assert!(update_slice_decoder_config_cache(
-            &mut cache,
-            &sent_mask,
-            0,
-            &cfg0
+            &mut cache, &sent_mask, 0, &cfg0
         ));
 
         // Simulate send succeeding again, then NAL bytes changing -> must push.

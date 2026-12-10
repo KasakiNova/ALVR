@@ -10,10 +10,10 @@ crate-type = ["cdylib"]
 
 [features]
 gpl = [] # Enable for FFmpeg support on Windows. Always enabled on Linux
+default = ["slice-stream-gpl"]
 slice-stream-gpl = [
     "alvr_server_core/slice-stream-gpl",
     "alvr_session/slice-stream-gpl",
-    "dep:alvr_slice_stream",
 ]
 
 [dependencies]
@@ -23,7 +23,7 @@ alvr_packets.workspace = true
 alvr_server_core.workspace = true
 alvr_server_io.workspace = true
 alvr_session.workspace = true
-alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream", optional = true }
+alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream" }
 
 serde_json = "1"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }

@@ -301,7 +301,7 @@ pub unsafe extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent, timeout_ns: 
                     alvr_common::to_capi_view_params(&config[1]),
                 ])
             },
-            ServerCoreEvent::Tracking { poll_timestamp } => unsafe {
+            ServerCoreEvent::Tracking { poll_timestamp, .. } => unsafe {
                 *out_event = AlvrEvent::TrackingUpdated {
                     sample_timestamp_ns: poll_timestamp.as_nanos() as u64,
                 };
@@ -313,6 +313,8 @@ pub unsafe extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent, timeout_ns: 
             ServerCoreEvent::RequestIDR => unsafe { *out_event = AlvrEvent::RequestIDR },
             #[cfg(feature = "slice-stream-gpl")]
             ServerCoreEvent::RequestSliceIDR(_) => unsafe { *out_event = AlvrEvent::RequestIDR },
+            #[cfg(feature = "slice-stream-gpl")]
+            ServerCoreEvent::SliceVsyncPhaseShift(_) => return false,
             ServerCoreEvent::RestartPending => unsafe {
                 *out_event = AlvrEvent::RestartPending;
             },

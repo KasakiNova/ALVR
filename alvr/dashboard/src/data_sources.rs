@@ -343,10 +343,16 @@ impl DataSources {
                             }
                         } else {
                             let get = |path: &str| {
-                                rq.get(format!("{base_uri}/api/{path}"))
-                                    .header("X-ALVR", "true")
-                                    .call()
-                                    .ok();
+                                let url = format!("{base_uri}/api/{path}");
+                                match rq.get(&url).header("X-ALVR", "true").call() {
+                                    Ok(resp) if !resp.status().is_success() => {
+                                        warn!("Dashboard GET {url} returned HTTP {}", resp.status());
+                                    }
+                                    Err(e) => {
+                                        warn!("Dashboard GET {url} failed: {e}");
+                                    }
+                                    Ok(_) => (),
+                                }
                             };
 
                             fn post_body(
@@ -355,13 +361,26 @@ impl DataSources {
                                 path: &str,
                                 body: Option<impl Serialize>,
                             ) {
-                                let builder = rq
-                                    .post(format!("{base_uri}/api/{path}"))
-                                    .header("X-ALVR", "true");
-                                if let Some(body) = body {
-                                    builder.send_json(body).ok();
+                                let url = format!("{base_uri}/api/{path}");
+                                let builder = rq.post(&url).header("X-ALVR", "true");
+                                let res = if let Some(body) = body {
+                                    builder.send_json(body)
                                 } else {
-                                    builder.send_empty().ok();
+                                    builder.send_empty()
+                                };
+                                if path != "log" {
+                                    match res {
+                                        Ok(resp) if !resp.status().is_success() => {
+                                            warn!(
+                                                "Dashboard POST {url} returned HTTP {}",
+                                                resp.status()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            warn!("Dashboard POST {url} failed: {e}");
+                                        }
+                                        Ok(_) => (),
+                                    }
                                 }
                             }
                             let post = |path: &str| post_body(&rq, &base_uri, path, None::<()>);
@@ -393,8 +412,8 @@ impl DataSources {
                                 ServerRequest::InsertIdr => post("insert-idr"),
                                 ServerRequest::StartRecording => post("recording/start"),
                                 ServerRequest::StopRecording => post("recording/stop"),
-                                ServerRequest::RestartSteamvr => post("restart-steamvr"),
-                                ServerRequest::ShutdownSteamvr => post("shutdown-steamvr"),
+                                ServerRequest::RestartSteamvr => post("steamvr/restart"),
+                                ServerRequest::ShutdownSteamvr => post("steamvr/shutdown"),
                             }
                         }
                     }

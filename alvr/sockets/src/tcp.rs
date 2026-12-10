@@ -4,7 +4,8 @@ use super::{
 };
 use crate::canonicalize_socket_addr;
 use alvr_common::{
-    ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, parking_lot::Mutex, warn,
+    ConResult, ConnectionError, HandleTryAgain, ToCon, anyhow::Result, con_bail,
+    parking_lot::Mutex, warn,
 };
 use alvr_packets::CONTROL;
 use alvr_session::SocketTransport;
@@ -22,6 +23,26 @@ use std::{
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE + mem::size_of::<u32>(); // shard size
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
+// Upper bound on the total payload bytes buffered while reassembling one multi-shard packet
+// per stream. Derived from the session max packet size (default 1400 B shards): 16 MiB allows
+// thousands of shards while keeping a hostile prefix (huge shards_count) from pinning memory.
+const TCP_MAX_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+/// Marker text used for a clean TCP peer close (a read returning `Ok(0)`) on the actual
+/// socket read path. Wrapped in the existing `ConnectionError::Other` variant so the
+/// connection loop can tell a graceful shutdown apart from a dead transport (e.g. USB NCM
+/// link loss, which surfaces as an IO error). Use `is_tcp_peer_closed` to detect it.
+pub(crate) const TCP_PEER_CLOSED_MSG: &str = "alvr-tcp-peer-closed";
+
+/// Returns true only for a graceful TCP peer close surfaced by the multiplexed read path.
+/// Transport resets, timeouts and all other errors return false.
+pub fn is_tcp_peer_closed(error: &ConnectionError) -> bool {
+    let ConnectionError::Other(err) = error else {
+        return false;
+    };
+    err.chain()
+        .any(|cause| cause.to_string() == TCP_PEER_CLOSED_MSG)
+}
 
 fn bind_dual_stack_v6(port: u16) -> Result<Socket> {
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
@@ -176,7 +197,7 @@ impl BufferedSocketReader {
 
         let count = (&*self.socket).read(&mut self.buf).handle_try_again()?;
         if count == 0 {
-            con_bail!("Connection closed by peer");
+            con_bail!("{TCP_PEER_CLOSED_MSG}");
         }
         self.filled = count;
         Ok(())
@@ -271,6 +292,21 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                     .unwrap(),
             ) as usize;
 
+            let Some(max_reassembly_bytes) = max_shard_data_size.checked_mul(prefix.shards_count)
+            else {
+                con_bail!(
+                    "Shard geometry overflow for stream {}: {max_shard_data_size} * {}",
+                    prefix.stream_id,
+                    prefix.shards_count
+                );
+            };
+            if max_reassembly_bytes > TCP_MAX_REASSEMBLY_BYTES {
+                con_bail!(
+                    "Reassembly budget exceeded for stream {}: {max_reassembly_bytes} > {TCP_MAX_REASSEMBLY_BYTES}",
+                    prefix.stream_id
+                );
+            }
+
             if prefix.shards_count == 0
                 || prefix.shard_index >= prefix.shards_count
                 || shard_payload_size > max_shard_data_size
@@ -338,6 +374,8 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                     if let Some(mut buffer) = maybe_buffer {
                         // The first shard prefix dictates the upper bound on packet size.
                         buffer.clear();
+                        // Product was already bounds-checked (no overflow, ≤ TCP_MAX_REASSEMBLY_BYTES)
+                        // when this packet's prefix was parsed.
                         buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * shards_count);
                         buffer.resize(SHARD_PREFIX_SIZE, 0);
 
@@ -623,5 +661,56 @@ mod tests {
         let pkt2 = unwrap_con(video_receiver.recv(Duration::from_secs(1)));
         assert!(pkt2.had_packet_loss());
         assert_eq!(&pkt2.buffer[SHARD_PREFIX_SIZE..], b"keep-pkt2");
+    }
+
+    #[test]
+    fn is_tcp_peer_closed_only_matches_graceful_close() {
+        fn eof_marker_err() -> ConResult<()> {
+            con_bail!("{TCP_PEER_CLOSED_MSG}")
+        }
+
+        let Err(eof) = eof_marker_err() else {
+            panic!("expected error")
+        };
+        assert!(is_tcp_peer_closed(&eof));
+
+        let Err(again) = alvr_common::try_again::<()>() else {
+            panic!("expected error")
+        };
+        assert!(!is_tcp_peer_closed(&again));
+
+        let reset = ConnectionError::Other(alvr_common::anyhow::anyhow!("connection reset"));
+        assert!(!is_tcp_peer_closed(&reset));
+    }
+
+    #[test]
+    fn reassembly_budget_rejects_oversized_shard_geometry() {
+        let (mut raw_tx, rx_stream) = make_loopback_pair();
+        let (_writer, mut reader) =
+            split_multiplexed(rx_stream, &test_config(64, Duration::from_secs(2))).unwrap();
+
+        let (queues, _rx, _used_tx) = make_queue(1);
+        let mut stream_queues = HashMap::new();
+        stream_queues.insert(VIDEO, queues);
+
+        // A well-formed shard prefix whose advertised shard count would exceed the reassembly
+        // budget. It must fail fatally (not TryAgain, not published).
+        raw_tx
+            .write_all(&encode_shard(VIDEO, 0, 400_000, 0, b"x"))
+            .unwrap();
+
+        match reader.recv(&stream_queues) {
+            Err(ConnectionError::Other(e)) => {
+                let err = ConnectionError::Other(e);
+                assert!(!is_tcp_peer_closed(&err));
+                assert!(
+                    err.to_string().contains("budget"),
+                    "expected budget error, got {}",
+                    err.to_string()
+                );
+            }
+            Err(ConnectionError::TryAgain(_)) => panic!("budget overflow must be fatal"),
+            Ok(()) => panic!("budget overflow must fail"),
+        }
     }
 }

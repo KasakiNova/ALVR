@@ -6,12 +6,12 @@ authors.workspace = true
 license.workspace = true
 
 [features]
-slice-stream-gpl = ["dep:alvr_slice_stream"]
-
+default = ["slice-stream-gpl"]
+slice-stream-gpl = []
 [dependencies]
 alvr_common.workspace = true
 alvr_session.workspace = true
-alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream", optional = true }
+alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream" }
 
 regex = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

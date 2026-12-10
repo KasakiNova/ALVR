@@ -24,6 +24,31 @@ pub fn version() -> String {
     version
 }
 
+// Mirrors `alvr_common::is_stable()`: a release build with no prerelease tag and no
+// `+nightly` build metadata. Used to pick the GitHub APK package name (stable vs dev).
+pub fn workspace_is_stable() -> bool {
+    is_stable_version(&version())
+}
+
+fn is_stable_version(version: &str) -> bool {
+    let (release, metadata) = version.split_once('+').unwrap_or((version, ""));
+    !release.contains('-') && !metadata.contains("nightly")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_stable_vs_dev_versions() {
+        assert!(is_stable_version("21.0.0"));
+        assert!(is_stable_version("21.0.0+build-release"));
+        assert!(!is_stable_version("21.0.0-dev17-nova"));
+        assert!(!is_stable_version("21.0.0+nightly.2026.12.08"));
+        assert!(!is_stable_version("21.0.0+ci.nightly"));
+    }
+}
+
 fn bump_cargo_version(new_version: &str) {
     let manifest_path = afs::workspace_dir().join("Cargo.toml");
 

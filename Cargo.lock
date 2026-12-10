@@ -409,6 +409,7 @@ dependencies = [
  "alvr_session",
  "alvr_slice_stream",
  "alvr_sockets",
+ "alvr_system_info",
  "ash",
  "axum",
  "chrono",
@@ -515,6 +516,7 @@ name = "alvr_xtask"
 version = "21.0.0-dev17-nova"
 dependencies = [
  "alvr_filesystem",
+ "alvr_system_info",
  "pico-args",
  "pkg-config",
  "serde",

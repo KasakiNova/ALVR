@@ -17,17 +17,17 @@ use alvr_common::{
 };
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_common::{
-    Fov, Pose, ViewParams,
+    Fov, Pose, ToCon, ViewParams,
     glam::{Quat, Vec3},
 };
+#[cfg(feature = "slice-stream-gpl")]
+use alvr_packets::VIDEO_SLICE_TELEMETRY_STREAM_ID;
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientControlPacket, ClientStatistics,
     ConnectionAcceptedInfo, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
     TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
     VideoStreamingCapabilitiesExt,
 };
-#[cfg(feature = "slice-stream-gpl")]
-use alvr_packets::VIDEO_SLICE_TELEMETRY_STREAM_ID;
 use alvr_session::{SocketTransport, settings_schema::Switch};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_slice_stream::{
@@ -41,7 +41,11 @@ use alvr_sockets::{
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -92,12 +96,32 @@ fn connection_timeout_message() -> &'static str {
 
 const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(50);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const USB_NCM_PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn should_hold_listener_for_usb_ncm(state: &alvr_system_info::UsbNcmState) -> bool {
     matches!(state, alvr_system_info::UsbNcmState::Pending { .. })
+}
+
+fn should_trigger_usb_ncm_recovery(
+    used_usb_ncm: bool,
+    abnormal_disconnect: bool,
+    lifecycle_state: &LifecycleState,
+) -> bool {
+    used_usb_ncm && abnormal_disconnect && *lifecycle_state == LifecycleState::Resumed
+}
+
+fn sleep_while_not_shutting_down(lifecycle_state: &RwLock<LifecycleState>, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while *lifecycle_state.read() != LifecycleState::ShuttingDown {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(SHUTDOWN_POLL_SLICE.min(remaining));
+    }
 }
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
@@ -109,7 +133,8 @@ const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 
 #[cfg(feature = "slice-stream-gpl")]
 fn should_request_slice_initial_sync(last_req: Option<Instant>, now: Instant) -> bool {
-    last_req.is_none_or(|prev| now.saturating_duration_since(prev) >= SLICE_INITIAL_SYNC_RETRY_INTERVAL)
+    last_req
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= SLICE_INITIAL_SYNC_RETRY_INTERVAL)
 }
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
@@ -171,6 +196,8 @@ pub struct ConnectionContext {
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
     #[cfg(feature = "slice-stream-gpl")]
     pub slice_decoder_callbacks: [Mutex<Option<Box<DecoderCallback>>>; MAX_SLICES],
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_decoder_failed: AtomicBool,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
 }
@@ -225,7 +252,7 @@ pub fn connection_lifecycle_loop(
         *ctx.state.write() = ConnectionState::Disconnected;
         ctx.disconnected_notif.notify_all();
 
-        thread::sleep(CONNECTION_RETRY_INTERVAL);
+        sleep_while_not_shutting_down(&lifecycle_state, CONNECTION_RETRY_INTERVAL);
     }
 
     dbg_connection!("connection_lifecycle_loop: End");
@@ -246,7 +273,7 @@ fn connection_pipeline(
         let mut last_hud_ip = alvr_system_info::local_ip();
 
         loop {
-            if *lifecycle_state.write() != LifecycleState::Resumed {
+            if *lifecycle_state.read() != LifecycleState::Resumed {
                 return Ok(());
             }
 
@@ -273,7 +300,7 @@ fn connection_pipeline(
             let listener_socket = match &listener_socket {
                 Some(listener) => listener,
                 None => listener_socket.insert(
-                    alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?,
+                    alvr_sockets::get_server_listener(SOCKET_INIT_RETRY_INTERVAL).to_con()?,
                 ),
             };
 
@@ -320,7 +347,9 @@ fn connection_pipeline(
                     }
                     .with_ext(VideoStreamingCapabilitiesExt {
                         #[cfg(feature = "slice-stream-gpl")]
-                        slice_stream: capabilities.slice_capabilities,
+                        slice_stream: capabilities
+                            .slice_capabilities
+                            .filter(|_| !ctx.slice_decoder_failed.load(Ordering::Relaxed)),
                     }),
                 ),
             },
@@ -362,6 +391,10 @@ fn connection_pipeline(
         is_usb_peer.then_some(ncm.net_handle)
     });
 
+    let used_usb_ncm = android_net_handle.is_some();
+    let abnormal_disconnect = Arc::new(AtomicBool::new(false));
+    let clean_disconnect = Arc::new(AtomicBool::new(false));
+
     dbg_connection!("connection_pipeline: Finishing handshake");
     let mut socket = match SocketConnection::from_server_connection(
         handshake_connection,
@@ -399,17 +432,15 @@ fn connection_pipeline(
     ctx.video_frame_metadata_queue.lock().clear();
 
     #[cfg(feature = "slice-stream-gpl")]
-    let negotiated_slice_config = negotiated_config
-        .ext()
-        .ok()
-        .and_then(|ext| ext.slice_stream)
-        .filter(|cfg| match cfg.validate() {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("[slice-stream] invalid negotiated slice config, falling back to stock: {e}");
-                false
-            }
-        });
+    let negotiated_slice_config = if negotiated_config.ext_str.trim().is_empty() {
+        None
+    } else {
+        negotiated_config.ext().to_con()?.slice_stream
+    };
+    #[cfg(feature = "slice-stream-gpl")]
+    if let Some(cfg) = &negotiated_slice_config {
+        cfg.validate().to_con()?;
+    }
 
     #[cfg(feature = "slice-stream-gpl")]
     let mut slice_receive_threads: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -439,7 +470,8 @@ fn connection_pipeline(
         );
         *ctx.slice_telemetry_sender.lock() = Some(slice_telemetry_sender);
 
-        let idr_cooldown = Duration::from_millis(settings.connection.minimum_idr_interval_ms.max(50));
+        let idr_cooldown =
+            Duration::from_millis(settings.connection.minimum_idr_interval_ms.max(50));
         let avoid_video_glitching = settings.connection.avoid_video_glitching;
 
         for slice_id in 0..slice_cfg.slice_count {
@@ -495,10 +527,16 @@ fn connection_pipeline(
                     let data = match slice_receiver.recv(STREAMING_RECV_TIMEOUT) {
                         Ok(data) => data,
                         Err(ConnectionError::TryAgain(_)) => continue,
-                        Err(ConnectionError::Other(_)) => return,
+                        Err(e) => {
+                            warn!("[slice-stream] slice {slice_id} receiver closed: {e}");
+                            *ctx.state.write() = ConnectionState::Disconnecting;
+                            return;
+                        }
                     };
                     let Ok((header, nal)) = data.get() else {
-                        return;
+                        slice_corrupted = true;
+                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_ts_ns);
+                        continue;
                     };
                     if header.slice_id != slice_id {
                         warn!(
@@ -853,6 +891,7 @@ fn connection_pipeline(
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
+        let lifecycle_state = Arc::clone(&lifecycle_state);
 
         let control_sender = socket.request_stream(CONTROL, SocketTransport::Tcp);
         *ctx.control_sender.lock() = Some(control_sender);
@@ -910,6 +949,9 @@ fn connection_pipeline(
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
+        let lifecycle_state = Arc::clone(&lifecycle_state);
+        let abnormal_disconnect = Arc::clone(&abnormal_disconnect);
+        let clean_disconnect = Arc::clone(&clean_disconnect);
         move || {
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             while is_streaming(&ctx) {
@@ -941,10 +983,12 @@ fn connection_pipeline(
                             });
                     }
                     Ok(ServerControlPacket::Restarting) => {
+                        clean_disconnect.store(true, Ordering::Relaxed);
                         let msg = server_restart_message();
                         info!("{msg}");
                         set_hud_message(&event_queue, msg);
                         disconnect_notif.notify_one();
+                        break;
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
                         event_queue
@@ -960,10 +1004,14 @@ fn connection_pipeline(
                     ) => {}
                     Err(ConnectionError::TryAgain(_)) => {
                         if Instant::now() > disconnection_deadline {
+                            if *lifecycle_state.read() == LifecycleState::Resumed {
+                                abnormal_disconnect.store(true, Ordering::Relaxed);
+                            }
                             let msg = connection_timeout_message();
                             info!("{msg}");
                             set_hud_message(&event_queue, msg);
                             disconnect_notif.notify_one();
+                            break;
                         } else {
                             continue;
                         }
@@ -973,6 +1021,7 @@ fn connection_pipeline(
                         info!("{msg} Cause: {e}");
                         set_hud_message(&event_queue, msg);
                         disconnect_notif.notify_one();
+                        break;
                     }
                 }
 
@@ -988,12 +1037,20 @@ fn connection_pipeline(
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
+        let lifecycle_state = Arc::clone(&lifecycle_state);
+        let abnormal_disconnect = Arc::clone(&abnormal_disconnect);
+        let clean_disconnect = Arc::clone(&clean_disconnect);
         move || {
             while is_streaming(&ctx) {
                 match tcp_poller.poll() {
                     Ok(()) => (),
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(e) => {
+                        if alvr_sockets::is_tcp_peer_closed(&e) {
+                            clean_disconnect.store(true, Ordering::Relaxed);
+                        } else if *lifecycle_state.read() == LifecycleState::Resumed {
+                            abnormal_disconnect.store(true, Ordering::Relaxed);
+                        }
                         info!("Disconnected from server. Cause: {e}");
                         set_hud_message(&event_queue, server_disconnected_message());
                         disconnect_notif.notify_one();
@@ -1077,6 +1134,14 @@ fn connection_pipeline(
         thread.join().ok();
     }
 
+    if should_trigger_usb_ncm_recovery(
+        used_usb_ncm,
+        abnormal_disconnect.load(Ordering::Relaxed) && !clean_disconnect.load(Ordering::Relaxed),
+        &lifecycle_state.read(),
+    ) {
+        alvr_system_info::notify_usb_ncm_transport_failure();
+    }
+
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
@@ -1112,6 +1177,43 @@ mod tests {
                 bandwidth_kbps: Some(5_000_000),
             }
         )));
+    }
+
+    #[test]
+    fn test_should_trigger_usb_ncm_recovery_conditions() {
+        assert!(should_trigger_usb_ncm_recovery(
+            true,
+            true,
+            &LifecycleState::Resumed
+        ));
+        assert!(!should_trigger_usb_ncm_recovery(
+            false,
+            true,
+            &LifecycleState::Resumed
+        ));
+        assert!(!should_trigger_usb_ncm_recovery(
+            true,
+            false,
+            &LifecycleState::Resumed
+        ));
+        assert!(!should_trigger_usb_ncm_recovery(
+            true,
+            true,
+            &LifecycleState::Idle
+        ));
+        assert!(!should_trigger_usb_ncm_recovery(
+            true,
+            true,
+            &LifecycleState::ShuttingDown
+        ));
+    }
+
+    #[test]
+    fn test_sleep_while_not_shutting_down_exits_promptly() {
+        let state = RwLock::new(LifecycleState::ShuttingDown);
+        let start = Instant::now();
+        sleep_while_not_shutting_down(&state, Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[cfg(feature = "slice-stream-gpl")]

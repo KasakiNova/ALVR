@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [features]
+default = ["slice-stream-gpl"]
 slice-stream-gpl = [
     "alvr_session/slice-stream-gpl",
     "alvr_events/slice-stream-gpl",

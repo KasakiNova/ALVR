@@ -31,13 +31,16 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     mem,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket},
+    net::{
+        IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
+    },
     ops::{Deref, DerefMut},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 pub use handshake::*;
+pub use tcp::is_tcp_peer_closed;
 
 pub const LOCAL_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 pub const SERVER_PORT: u16 = 9943;
@@ -69,9 +72,12 @@ pub fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
 pub fn with_port(addr: SocketAddr, port: u16) -> SocketAddr {
     match addr {
         SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), port)),
-        SocketAddr::V6(v6) => {
-            SocketAddr::V6(SocketAddrV6::new(*v6.ip(), port, v6.flowinfo(), v6.scope_id()))
-        }
+        SocketAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(
+            *v6.ip(),
+            port,
+            v6.flowinfo(),
+            v6.scope_id(),
+        )),
     }
 }
 
@@ -216,22 +222,6 @@ fn configure_socket(
     socket.set_read_timeout(Some(config.timeout))?;
 
     Ok(())
-}
-
-// connect_to_client should be used on the server side.
-// At the moment, the TcpListener is implemened on the client side so the API for this function
-// is non-standard
-// todo: convert to class when storing a TcpListener
-pub fn connect_to_client<T: DeserializeOwned>(
-    client_addrs: Vec<SocketAddr>,
-    timeout: Duration,
-) -> ConResult<(HandshakeConnection, SocketAddr, T)> {
-    let (mut handshake_connection, client_addr) =
-        HandshakeConnection::connect_to(timeout, PeerType::AnyClient(client_addrs))?;
-
-    let res = handshake_connection.recv(timeout)?;
-
-    Ok((handshake_connection, client_addr, res))
 }
 
 pub fn listen_to_server<T: DeserializeOwned>(
@@ -565,6 +555,9 @@ impl SocketConnection {
         maybe_udp_socket: Option<UdpSocket>,
         config: &SocketConnectionConfig,
     ) -> ConResult<Self> {
+        if config.max_packet_size <= tcp::SHARD_PREFIX_SIZE {
+            con_bail!("Packet size must exceed the transport header size");
+        }
         let (tcp_writer, tcp_reader) = tcp::split_multiplexed(tcp_stream, config).to_con()?;
 
         let (maybe_udp_writer, maybe_udp_poller) = match maybe_udp_socket {
@@ -599,7 +592,8 @@ impl SocketConnection {
         stream_config_packet: impl Serialize,
         config: SocketConnectionConfig,
     ) -> ConResult<Self> {
-        let client_addr = canonicalize_socket_addr(handshake_connection.inner.peer_addr().to_con()?);
+        let client_addr =
+            canonicalize_socket_addr(handshake_connection.inner.peer_addr().to_con()?);
 
         handshake_connection.send(&stream_config_packet).to_con()?;
 
@@ -646,7 +640,8 @@ impl SocketConnection {
         config: SocketConnectionConfig,
         android_net_handle: Option<u64>,
     ) -> ConResult<ServerConnectionResult> {
-        let server_addr = canonicalize_socket_addr(handshake_connection.inner.peer_addr().to_con()?);
+        let server_addr =
+            canonicalize_socket_addr(handshake_connection.inner.peer_addr().to_con()?);
 
         #[cfg(target_os = "android")]
         if let Some(net_handle) = android_net_handle {
@@ -655,9 +650,7 @@ impl SocketConnection {
             if let Err(e) =
                 bind_socket_to_android_network(handshake_connection.inner.as_raw_fd(), net_handle)
             {
-                warn!(
-                    "Failed to bind accepted TCP socket to Android network {net_handle}: {e}"
-                );
+                warn!("Failed to bind accepted TCP socket to Android network {net_handle}: {e}");
             }
         }
 

@@ -331,12 +331,7 @@ impl ClientCoreContext {
     }
 
     #[cfg(feature = "slice-stream-gpl")]
-    pub fn report_slice_decoded(
-        &self,
-        timestamp: Duration,
-        slice_id: u8,
-        frame_completed: bool,
-    ) {
+    pub fn report_slice_decoded(&self, timestamp: Duration, slice_id: u8, frame_completed: bool) {
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
             stats.report_slice_decoded(timestamp, slice_id, frame_completed);
         }
@@ -361,6 +356,27 @@ impl ClientCoreContext {
             .find_map(|(frame_timestamp, metadata)| {
                 (*frame_timestamp == timestamp).then_some(*metadata)
             })
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_deadline_missed(&self, predicted_display_time: Duration) {
+        if let Some(sender) = &mut *self.connection_context.slice_telemetry_sender.lock() {
+            sender
+                .send_header(
+                    &alvr_slice_stream::SliceClientFrameMetrics::missed_deadline(
+                        predicted_display_time.as_nanos() as u64,
+                    ),
+                )
+                .ok();
+        }
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_decoder_failure(&self, error: &str) {
+        self.connection_context
+            .slice_decoder_failed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.report_fatal_decoder_error(error);
     }
 
     pub fn report_frame_decoded(&self, timestamp: Duration) {

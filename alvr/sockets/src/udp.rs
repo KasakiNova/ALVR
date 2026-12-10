@@ -22,6 +22,11 @@ const PROBE_ACK_PACKET: &[u8] = b"ALVR_ACK";
 const PROBE_SEND_INTERVAL: Duration = Duration::from_millis(50);
 const PROBE_ANSWER_INTERVAL: Duration = Duration::from_millis(250);
 
+// Upper bound on the total bytes buffered while reassembling one packet. A hostile shards_count
+// could otherwise pin an arbitrarily large allocation for a packet whose remaining shards
+// never arrive. 16 MiB covers realistic shard counts (default shard ~1.4 KiB) with headroom.
+const UDP_MAX_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE;
 
 fn socket_peek(socket: &Socket, buffer: &mut [u8]) -> ConResult<usize> {
@@ -200,6 +205,13 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             return discard_and_try_again(&self.inner);
         }
 
+        let Some(max_packet_bytes) = max_shard_data_size.checked_mul(maybe_shards_count) else {
+            return discard_and_try_again(&self.inner);
+        };
+        if max_packet_bytes > UDP_MAX_REASSEMBLY_BYTES {
+            return discard_and_try_again(&self.inner);
+        }
+
         let Some(queues) = stream_queues.get(&stream_id) else {
             return discard_and_try_again(&self.inner);
         };
@@ -218,7 +230,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             // reserved capacity is an upper bound: we don't know yet the exact size, the last
             // shard could be smaller than max_shard_data_size
             buffer.clear();
-            buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * maybe_shards_count);
+            buffer.reserve(SHARD_PREFIX_SIZE + max_packet_bytes);
 
             in_progress_packets
                 .entry(packet_index)
@@ -234,7 +246,8 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             return discard_and_try_again(&self.inner);
         };
 
-        if shard_index >= in_progress_packet.shards_count
+        if maybe_shards_count != in_progress_packet.shards_count
+            || shard_index >= in_progress_packet.shards_count
             || in_progress_packet
                 .received_shard_indices
                 .contains(&shard_index)
@@ -245,8 +258,12 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         // Note: there is no prefix offset, since we want to write the prefix too.
         let packet_start_index = shard_index * max_shard_data_size;
 
-        // Note: this is a MaybeUninit slice
-        let sub_buffer = &mut in_progress_packet.buffer.spare_capacity_mut()[packet_start_index..];
+        // Note: this is a MaybeUninit slice. Cap the recv window to one tile (prefix + a full
+        // shard) so an oversize datagram is truncated by the kernel instead of overflowing the
+        // tile grid.
+        let tile_len = SHARD_PREFIX_SIZE + max_shard_data_size;
+        let sub_buffer =
+            &mut in_progress_packet.buffer.spare_capacity_mut()[packet_start_index..][..tile_len];
 
         // Safety: bound checks lead from the previous code
         let overwritten_data_backup: [_; SHARD_PREFIX_SIZE] =
@@ -258,8 +275,25 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         // NB: the received_size contains the prefix
         let received_size = self.inner.recv(sub_buffer).to_con()?;
 
-        // Restore backed up bytes
-        sub_buffer[..SHARD_PREFIX_SIZE].copy_from_slice(&overwritten_data_backup);
+        // Shard geometry: send_sharded tiles every non-last shard at exactly
+        // max_shard_data_size bytes, so a short/long non-last shard (or a truncated hostile
+        // datagram) cannot line up with the tile grid. Drop it together with the overlap we
+        // just wrote over the previous tile, leaving reconstruction state untouched.
+        let is_last_shard = shard_index + 1 == in_progress_packet.shards_count;
+        let tile_size = SHARD_PREFIX_SIZE + max_shard_data_size;
+        if received_size < SHARD_PREFIX_SIZE || (!is_last_shard && received_size != tile_size) {
+            sub_buffer[..SHARD_PREFIX_SIZE].copy_from_slice(&overwritten_data_backup);
+            return alvr_common::try_again();
+        }
+
+        if shard_index == 0 {
+            // The hidden prefix region is not payload; publish zeros rather than the
+            // uninitialized spare capacity this buffer may have been recycled with.
+            sub_buffer[..SHARD_PREFIX_SIZE].fill(MaybeUninit::new(0u8));
+        } else {
+            // Restore backed up bytes (the prefix overlaps the previous tile's tail)
+            sub_buffer[..SHARD_PREFIX_SIZE].copy_from_slice(&overwritten_data_backup);
+        }
 
         in_progress_packet.buffer_size = usize::max(
             in_progress_packet.buffer_size,
@@ -321,4 +355,155 @@ pub fn split_multiplexed(
     };
 
     Ok((writer, reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ConnectionError;
+    use alvr_packets::VIDEO;
+    use alvr_session::{SocketBufferConfig, SocketBufferSize};
+    use std::{net::UdpSocket, sync::mpsc, time::Duration};
+
+    fn test_config(max_packet_size: usize) -> SocketConnectionConfig {
+        SocketConnectionConfig {
+            timeout: Duration::from_secs(2),
+            buffer_config: SocketBufferConfig {
+                send_size_bytes: SocketBufferSize::Default,
+                recv_size_bytes: SocketBufferSize::Default,
+            },
+            max_packet_size,
+            dscp: None,
+        }
+    }
+
+    fn make_pair() -> (MultiplexedUdpReader, UdpSocket) {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client.connect(server.local_addr().unwrap()).unwrap();
+        let (_, reader) = split_multiplexed(server, &test_config(64)).unwrap();
+        (reader, client)
+    }
+
+    fn encode_shard(
+        stream_id: u16,
+        packet_index: u32,
+        shards_count: usize,
+        shard_index: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; SHARD_PREFIX_SIZE + payload.len()];
+        ShardPrefix {
+            stream_id,
+            packet_index,
+            shards_count,
+            shard_index,
+        }
+        .write(&mut out);
+        out[SHARD_PREFIX_SIZE..].copy_from_slice(payload);
+        out
+    }
+
+    fn make_queue(max_buffers: usize) -> (StreamRecvQueues, mpsc::Receiver<ReconstructedPacket>) {
+        let (packet_tx, packet_rx) = mpsc::channel();
+        let (used_tx, used_rx) = mpsc::channel();
+        for _ in 0..max_buffers {
+            used_tx.send(vec![]).unwrap();
+        }
+        (
+            StreamRecvQueues {
+                used_buffer_sender: used_tx,
+                used_buffer_receiver: used_rx,
+                packet_queue: packet_tx,
+            },
+            packet_rx,
+        )
+    }
+
+    fn expect_try_again(res: ConResult) {
+        match res {
+            Err(ConnectionError::TryAgain(_)) => {}
+            Err(e) => panic!("expected TryAgain, got {}", e.to_string()),
+            Ok(()) => panic!("expected TryAgain, got Ok"),
+        }
+    }
+
+    #[test]
+    fn udp_assembles_valid_tile_geometry_with_zeroed_hidden_prefix() {
+        let (mut reader, client) = make_pair();
+        let (queues, packet_rx) = make_queue(2);
+        let mut stream_queues = HashMap::new();
+        stream_queues.insert(VIDEO, queues);
+
+        // max_shard_data_size = 64 - SHARD_PREFIX_SIZE = 50
+        client
+            .send(&encode_shard(VIDEO, 3, 2, 0, &[7u8; 50]))
+            .unwrap();
+        client.send(&encode_shard(VIDEO, 3, 2, 1, b"tail")).unwrap();
+
+        reader.recv(&stream_queues).unwrap();
+        reader.recv(&stream_queues).unwrap();
+
+        let packet = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(packet.index, 3);
+        assert_eq!(
+            &packet.buffer[..SHARD_PREFIX_SIZE],
+            &[0u8; SHARD_PREFIX_SIZE]
+        );
+        assert_eq!(
+            &packet.buffer[SHARD_PREFIX_SIZE..SHARD_PREFIX_SIZE + 50],
+            &[7u8; 50]
+        );
+        assert_eq!(&packet.buffer[SHARD_PREFIX_SIZE + 50..], b"tail");
+    }
+
+    #[test]
+    fn udp_rejects_short_non_last_shard_then_assembles_valid_retry() {
+        let (mut reader, client) = make_pair();
+        let (queues, packet_rx) = make_queue(2);
+        let mut stream_queues = HashMap::new();
+        stream_queues.insert(VIDEO, queues);
+
+        // A short non-last shard (5 B instead of 50 B) breaks the tile grid: it is consumed
+        // and dropped without touching reconstruction state.
+        client
+            .send(&encode_shard(VIDEO, 5, 2, 0, b"short"))
+            .unwrap();
+        expect_try_again(reader.recv(&stream_queues));
+
+        // Same packet index, proper tiles: must still assemble cleanly.
+        client
+            .send(&encode_shard(VIDEO, 5, 2, 0, &[9u8; 50]))
+            .unwrap();
+        client.send(&encode_shard(VIDEO, 5, 2, 1, b"end")).unwrap();
+
+        reader.recv(&stream_queues).unwrap();
+        reader.recv(&stream_queues).unwrap();
+
+        let packet = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            &packet.buffer[..SHARD_PREFIX_SIZE],
+            &[0u8; SHARD_PREFIX_SIZE]
+        );
+        assert_eq!(
+            &packet.buffer[SHARD_PREFIX_SIZE..SHARD_PREFIX_SIZE + 50],
+            &[9u8; 50]
+        );
+        assert_eq!(&packet.buffer[SHARD_PREFIX_SIZE + 50..], b"end");
+    }
+
+    #[test]
+    fn udp_rejects_shards_count_over_budget() {
+        let (mut reader, client) = make_pair();
+        let (queues, packet_rx) = make_queue(2);
+        let mut stream_queues = HashMap::new();
+        stream_queues.insert(VIDEO, queues);
+
+        // 50 B * 400_000 > 16 MiB reassembly budget: datagram consumed, nothing allocated.
+        client
+            .send(&encode_shard(VIDEO, 9, 400_000, 0, b"x"))
+            .unwrap();
+        expect_try_again(reader.recv(&stream_queues));
+        assert!(packet_rx.try_recv().is_err());
+    }
 }

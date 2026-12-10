@@ -116,6 +116,8 @@ pub struct StreamContext {
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
     #[cfg(feature = "slice-stream-gpl")]
     slice_decoder_pool: Option<SliceDecoderPoolSource>,
+    #[cfg(feature = "slice-stream-gpl")]
+    has_presented_slice_frame: bool,
     use_custom_reprojection: bool,
 }
 
@@ -263,6 +265,8 @@ impl StreamContext {
             decoder: None,
             #[cfg(feature = "slice-stream-gpl")]
             slice_decoder_pool: None,
+            #[cfg(feature = "slice-stream-gpl")]
+            has_presented_slice_frame: false,
         };
 
         this.update_reference_space();
@@ -404,13 +408,14 @@ impl StreamContext {
                     }
                 }
                 SliceDecoderEvent::FatalError(err) => {
-                    ctx.report_fatal_decoder_error(&err);
+                    ctx.report_slice_decoder_failure(&err);
                 }
             }) {
                 Ok(pool) => self.slice_decoder_pool = Some(pool),
                 Err(e) => {
-                    self.core_context
-                        .report_fatal_decoder_error(&format!("slice decoder pool init failed: {e}"));
+                    self.core_context.report_slice_decoder_failure(&format!(
+                        "slice decoder pool init failed: {e}"
+                    ));
                     return;
                 }
             }
@@ -435,7 +440,7 @@ impl StreamContext {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    self.core_context.report_fatal_decoder_error(&format!(
+                    self.core_context.report_slice_decoder_failure(&format!(
                         "slice {slice_id} decoder init failed: {e}"
                     ));
                 }
@@ -641,7 +646,10 @@ impl StreamContext {
         #[cfg(feature = "slice-stream-gpl")]
         if let Some(slice_cfg) = &self.config.slice_config {
             let (surfaces, partial_carryover) = match &slice_frame_to_render {
-                Some(assembled) => (assembled.surfaces.as_slice(), assembled.is_carryover_partial),
+                Some(assembled) => (
+                    assembled.surfaces.as_slice(),
+                    assembled.is_carryover_partial,
+                ),
                 None => (&[][..], false),
             };
             self.renderer.render_slices(
@@ -672,9 +680,16 @@ impl StreamContext {
         self.swapchains[0].release_image().unwrap();
         self.swapchains[1].release_image().unwrap();
 
-        if has_new_frame
-            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
-        {
+        #[cfg(feature = "slice-stream-gpl")]
+        if self.config.slice_config.is_some() {
+            if has_new_frame {
+                self.has_presented_slice_frame = true;
+            } else if self.has_presented_slice_frame {
+                self.core_context.report_slice_deadline_missed(vsync_time);
+            }
+        }
+
+        if has_new_frame && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
             self.core_context.report_submit(
                 timestamp,
                 vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),

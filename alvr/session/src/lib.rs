@@ -549,6 +549,33 @@ mod tests {
     }
 
     #[test]
+    fn test_vrc_native_osc_setting_preserves_existing_sessions() {
+        let mut legacy = json::to_value(SessionConfig::default()).unwrap();
+        let face_tracking = &mut legacy["session_settings"]["headset"]["face_tracking"];
+        face_tracking["enabled"] = json::json!(true);
+        let osc = &mut face_tracking["content"]["eye_tracking_osc_override"];
+        osc["enabled"] = json::json!(true);
+        osc["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("accept_vrc_native");
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&legacy).unwrap();
+        let settings = session.to_settings();
+        let osc = settings
+            .headset
+            .face_tracking
+            .as_option()
+            .unwrap()
+            .eye_tracking_osc_override
+            .as_option()
+            .unwrap();
+        assert_eq!(osc.port, 9945);
+        assert!(osc.accept_vrc_native);
+    }
+
+    #[test]
     fn test_session_extrapolation_trivial() {
         SessionConfig::default()
             .merge_from_json(&json::to_value(SessionConfig::default()).unwrap())

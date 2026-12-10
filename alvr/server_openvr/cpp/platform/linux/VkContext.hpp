@@ -11,7 +11,9 @@
 #include <mutex>
 #endif
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -34,6 +36,9 @@
 extern "C" {
 #include <libavutil/log.h>
 }
+
+extern "C" uint32_t GetSteamVrVulkanInstanceExtensions(char* extensions, uint32_t capacity);
+extern "C" void* GetSteamVrVulkanPhysicalDevice(void* instance);
 
 namespace alvr {
 
@@ -80,21 +85,40 @@ private:
     }
 
 public:
-    VkContext(std::vector<u8> deviceUUID) {
-        std::vector<std::string_view> wantedInstExts = {
-            VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
-        };
+    bool initialized = false;
+
+    void init() {
+        std::vector<std::string> wantedInstExts
+            = { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME };
+        const auto length = GetSteamVrVulkanInstanceExtensions(nullptr, 0);
+        if (length != 0) {
+            std::string extensions(length, '\0');
+            const auto written = GetSteamVrVulkanInstanceExtensions(extensions.data(), length);
+            if (written > length) {
+                throw std::runtime_error(
+                    "SteamVR Vulkan extension list changed during initialization"
+                );
+            }
+            extensions.resize(written == 0 ? 0 : written - 1);
+            std::istringstream names(extensions);
+            for (std::string name; names >> name;) {
+                if (std::find(wantedInstExts.begin(), wantedInstExts.end(), name)
+                    == wantedInstExts.end()) {
+                    wantedInstExts.push_back(std::move(name));
+                }
+            }
+        }
 
         auto availInstExts = vk::enumerateInstanceExtensionProperties();
         std::vector<const char*> acquiredInstExts;
-        for (auto wantedName : wantedInstExts) {
+        for (auto const& wantedName : wantedInstExts) {
             auto it = std::find_if(availInstExts.begin(), availInstExts.end(), [&](auto& ext) {
-                return wantedName == ext.extensionName;
+                return wantedName == ext.extensionName.data();
             });
-            if (it != availInstExts.end())
-                acquiredInstExts.push_back(wantedName.data());
-            else
-                assert(false);
+            if (it == availInstExts.end()) {
+                throw std::runtime_error("Missing Vulkan instance extension: " + wantedName);
+            }
+            acquiredInstExts.push_back(wantedName.c_str());
         }
 
         vk::ApplicationInfo appInfo {
@@ -109,27 +133,27 @@ public:
         instance = vk::createInstance(instanceCI);
         auto physDevs = instance.enumeratePhysicalDevices();
 
-        physDev = physDevs[0];
-        //    for (auto dev : physDevs) {
-        //        vk::PhysicalDeviceVulkan11Properties props11{};
-        //        vk::PhysicalDeviceProperties2 props {
-        //            .pNext = &props11,
-        //        };
-        //        dev.getProperties2(&props);
+        const auto selected = vk::PhysicalDevice(
+            reinterpret_cast<VkPhysicalDevice>(
+                GetSteamVrVulkanPhysicalDevice(static_cast<VkInstance>(instance))
+            )
+        );
+        if (selected && std::find(physDevs.begin(), physDevs.end(), selected) != physDevs.end()) {
+            physDev = selected;
+        } else if (!selected && physDevs.size() == 1) {
+            physDev = physDevs.front();
+        } else {
+            throw std::runtime_error(
+                "SteamVR did not identify the Vulkan device for shared textures"
+            );
+        }
 
-        // assert(deviceUUID.size() ==  VK_UUID_SIZE);
-        //        if (memcmp(props11.deviceUUID, deviceUUID.data(), VK_UUID_SIZE) == 0) {
-        //            physDev = dev;
-        //            break;
-        //        }
-        //    }
-        //    if (!physDev && !physDevs.empty()) {
-        //        Warn("Falling back to first physical device");
-        //        physDev = physDevs[0];
-        //    }
-        //    if (!physDev) {
-        //        throw std::runtime_error("Failed to find vulkan device");
-        //    }
+        auto devProps = physDev.getProperties2();
+        Info(
+            "Vulkan physical device: %s (vendorID=0x%04x)",
+            devProps.properties.deviceName.data(),
+            (unsigned)devProps.properties.vendorID
+        );
 
         auto queueFamilyProps = physDev.getQueueFamilyProperties();
 
@@ -204,6 +228,7 @@ public:
         queue = dev.getQueue(wantedQueueFamily.value(), meta.queueIndex);
 
         sharedInit();
+        initialized = true;
     }
 
     void useQueue(std::function<void(vk::Queue&)> fn) {
@@ -214,8 +239,15 @@ public:
     }
 
     void destroy() {
-        dev.destroy();
-        instance.destroy();
+        if (dev) {
+            dev.destroy();
+            dev = nullptr;
+        }
+        if (instance) {
+            instance.destroy();
+            instance = nullptr;
+        }
+        initialized = false;
     }
 };
 

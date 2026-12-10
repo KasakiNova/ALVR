@@ -23,6 +23,8 @@ Hmd::Hmd()
           Settings_Instance()->m_trackingRefOnly ? vr::TrackedDeviceClass_TrackingReference
                                                  : vr::TrackedDeviceClass_HMD
       )
+    , m_recommendedEyeWidth(Settings_Instance()->m_recommendedEyeWidth)
+    , m_recommendedEyeHeight(Settings_Instance()->m_recommendedEyeHeight)
     , m_baseComponentsInitialized(false)
     , m_streamComponentsInitialized(false) {
     Debug("Hmd::constructor");
@@ -93,6 +95,22 @@ bool Hmd::activate() {
 #endif
 
     vr::VRDriverInput()->CreateBooleanComponent(this->prop_container, "/proximity", &m_proximity);
+    m_eyeGaze = vr::k_ulInvalidInputComponentHandle;
+    if (this->device_class == vr::TrackedDeviceClass_HMD
+        && Settings_Instance()->m_enableNativeEyeTracking) {
+        vr::VRInputComponentHandle_t eyeGaze = vr::k_ulInvalidInputComponentHandle;
+        auto result = vr::VRDriverInput()->CreateEyeTrackingComponent(
+            this->prop_container, "/eyetracking", &eyeGaze
+        );
+        if (result == vr::VRInputError_None && eyeGaze != vr::k_ulInvalidInputComponentHandle) {
+            vr_properties->SetBoolProperty(
+                this->prop_container, vr::Prop_SupportsXrEyeGazeInteraction_Bool, true
+            );
+            m_eyeGaze.store(eyeGaze);
+        } else {
+            Warn("Could not register SteamVR eye tracking: %d", static_cast<int>(result));
+        }
+    }
 
     HmdMatrix_SetIdentity(&m_eyeToHeadLeft);
     HmdMatrix_SetIdentity(&m_eyeToHeadRight);
@@ -137,7 +155,11 @@ bool Hmd::activate() {
             m_directModeComponent
                 = std::make_shared<OvrDirectModeComponent>(m_D3DRender, m_poseHistory);
 #elif __linux__
+            std::lock_guard<std::mutex> lock(m_linuxStreamMutex);
             m_directModeComponent = std::make_shared<OvrDirectModeComponent>(m_poseHistory);
+            if (m_linuxStreamRequested) {
+                m_directModeComponent->RequestEncoderReset();
+            }
 #endif
         }
 
@@ -148,7 +170,7 @@ bool Hmd::activate() {
         vr_properties->SetFloatProperty(
             this->prop_container, vr::Prop_UserIpdMeters_Float, m_lastIpd
         );
-        vr::VREvent_Data_t eventData {};
+        vr::VREvent_Data_t eventData { };
         eventData.ipd.ipdMeters = m_lastIpd;
         vr::VRServerDriverHost()->VendorSpecificEvent(
             this->object_id, vr::VREvent_IpdChanged, eventData, 0
@@ -183,7 +205,7 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
     if (this->object_id == vr::k_unTrackedDeviceIndexInvalid) {
         return;
     }
-    auto pose = vr::DriverPose_t {};
+    auto pose = vr::DriverPose_t { };
     pose.poseIsValid = true;
     pose.result = vr::TrackingResult_Running_OK;
     pose.deviceIsConnected = true;
@@ -204,9 +226,10 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
 
     // Intentionally leave vecVelocity, vecAngularVelocity, and poseTimeOffset at zero:
     // ALVR already predicts the HMD pose to motion_to_photon_latency in Rust and records that
-    // exact pose in HEAD_POSE_QUEUE and m_poseHistory. Per openvr_driver.h (Prop_DoNotApplyPrediction_Bool),
-    // SteamVR predicts whenever velocity is non-zero, which would double-predict HMD motion and
-    // diverge submitted mHmdPose from m_poseHistory / client ATW poses.
+    // exact pose in HEAD_POSE_QUEUE and m_poseHistory. Per openvr_driver.h
+    // (Prop_DoNotApplyPrediction_Bool), SteamVR predicts whenever velocity is non-zero, which would
+    // double-predict HMD motion and diverge submitted mHmdPose from m_poseHistory / client ATW
+    // poses.
 
     this->submit_pose(pose);
 
@@ -218,6 +241,21 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
 
 void Hmd::StartStreaming() {
     Debug("Hmd::StartStreaming");
+
+    const auto width = Settings_Instance()->m_recommendedEyeWidth;
+    const auto height = Settings_Instance()->m_recommendedEyeHeight;
+    bool sizeChanged;
+    {
+        std::lock_guard lock(m_recommendedSizeMutex);
+        sizeChanged = width != m_recommendedEyeWidth || height != m_recommendedEyeHeight;
+        m_recommendedEyeWidth = width;
+        m_recommendedEyeHeight = height;
+    }
+    // If activation is deferred, SteamVR will query the cached size when the HMD is ready.
+    if (sizeChanged && device_class == vr::TrackedDeviceClass_HMD
+        && object_id != vr::k_unTrackedDeviceIndexInvalid) {
+        vr::VRServerDriverHost()->SetRecommendedRenderTargetSize(object_id, width, height);
+    }
 
 #ifndef __APPLE__
     if (this->prop_container != vr::k_ulInvalidPropertyContainer) {
@@ -232,20 +270,26 @@ void Hmd::StartStreaming() {
         // so link latency deliberately is not folded in.
         if (refreshRate > 0.0f) {
             vr::VRProperties()->SetFloatProperty(
-                this->prop_container,
-                vr::Prop_SecondsFromVsyncToPhotons_Float,
-                1.0f / refreshRate
+                this->prop_container, vr::Prop_SecondsFromVsyncToPhotons_Float, 1.0f / refreshRate
             );
         }
         vr::VRProperties()->SetBoolProperty(
-            this->prop_container,
-            vr::Prop_Hmd_SupportsHDR10_Bool,
-            Settings_Instance()->m_enableHdr
+            this->prop_container, vr::Prop_Hmd_SupportsHDR10_Bool, Settings_Instance()->m_enableHdr
         );
     }
 #endif
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
+
+#ifdef __linux__
+    {
+        std::lock_guard<std::mutex> lock(m_linuxStreamMutex);
+        m_linuxStreamRequested = true;
+        if (m_directModeComponent) {
+            m_directModeComponent->RequestEncoderReset();
+        }
+    }
+#endif
 
     if (m_streamComponentsInitialized) {
 #if defined(_WIN32) || defined(__APPLE__)
@@ -270,11 +314,27 @@ void Hmd::StartStreaming() {
                 "Failed to initialize CEncoder:",
                 e.what()
             );
+            m_encoder.reset();
+#ifdef ALVR_SLICE_STREAM_GPL
+            if (Settings_Instance()->m_sliceConfig.enabled) {
+                ReportSliceEncoderFailure();
+            } else
+#endif
+            {
+                ReportEncoderFailure();
+            }
+            return;
         }
-        m_encoder->Start();
-
-        m_directModeComponent->SetEncoder(m_encoder);
-        m_encoder->OnStreamStart();
+        // Only start/publish the encoder if a backend actually initialized. If negotiated
+        // slice mode failed, ReportSliceEncoderFailure was already called inside Initialize
+        // and the encoder is inert; leave it unpublished so DirectMode skips encoding.
+        if (m_encoder->IsFunctional()) {
+            m_encoder->Start();
+            m_directModeComponent->SetEncoder(m_encoder);
+            m_encoder->OnStreamStart();
+        } else {
+            Warn("Encoder backend unavailable; staying idle until host renegotiation.");
+        }
 
 #elif __APPLE__
         m_encoder = std::make_shared<CEncoder>();
@@ -289,6 +349,32 @@ void Hmd::StopStreaming() {
     Debug("Hmd::StopStreaming");
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+
+#ifdef __linux__
+    {
+        std::lock_guard<std::mutex> lock(m_linuxStreamMutex);
+        m_linuxStreamRequested = false;
+        if (m_directModeComponent) {
+            m_directModeComponent->RequestEncoderShutdown();
+        }
+    }
+#endif
+
+#ifdef _WIN32
+    // Detach DirectMode from the encoder BEFORE stopping it so Present cannot enter
+    // WaitForEncode/CopyToStaging on a thread we are about to join. Then stop the
+    // encoder thread and release its D3D resources. Resetting the init flag forces the
+    // next StartStreaming to rebuild from the freshly negotiated slice/stock config
+    // instead of reusing incompatible pool/encoder resources.
+    if (m_directModeComponent) {
+        m_directModeComponent->SetEncoder(nullptr);
+    }
+    if (m_encoder) {
+        m_encoder->Stop();
+    }
+    m_encoder.reset();
+    m_streamComponentsInitialized = false;
+#endif
 }
 
 void Hmd::SetViewParams(const FfiViewParams params[2]) {
@@ -323,7 +409,7 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
         vr::VRProperties()->SetFloatProperty(
             this->prop_container, vr::Prop_UserIpdMeters_Float, ipd
         );
-        vr::VREvent_Data_t eventData {};
+        vr::VREvent_Data_t eventData { };
         eventData.ipd.ipdMeters = ipd;
         vr::VRServerDriverHost()->VendorSpecificEvent(
             this->object_id, vr::VREvent_IpdChanged, eventData, 0
@@ -345,12 +431,27 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
 
     // todo: check if this is still needed
     vr::VRServerDriverHost()->VendorSpecificEvent(
-        object_id, vr::VREvent_LensDistortionChanged, {}, 0
+        object_id, vr::VREvent_LensDistortionChanged, { }, 0
     );
 }
 
 void Hmd::SetProximityState(bool headsetIsWorn) {
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, headsetIsWorn, 0.0);
+}
+
+void Hmd::SetEyeGaze(bool valid, float x, float y, float z) {
+    auto eyeGaze = m_eyeGaze.load();
+    if (object_id == vr::k_unTrackedDeviceIndexInvalid
+        || eyeGaze == vr::k_ulInvalidInputComponentHandle) {
+        return;
+    }
+
+    vr::VREyeTrackingData_t gaze { };
+    gaze.bActive = gaze.bValid = gaze.bTracked = valid;
+    // Only a head-local direction is available; the ray starts at the head center.
+    gaze.vGazeTarget = { { x, y, z } };
+    // ALVR has no eye sample timestamp in the SteamVR clock domain.
+    vr::VRDriverInput()->UpdateEyeTrackingComponent(eyeGaze, &gaze, 0.0);
 }
 
 void Hmd::GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) {
@@ -371,8 +472,9 @@ void Hmd::GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_
 bool Hmd::IsDisplayRealDisplay() { return false; }
 
 void Hmd::GetRecommendedRenderTargetSize(uint32_t* pnWidth, uint32_t* pnHeight) {
-    *pnWidth = Settings_Instance()->m_recommendedTargetWidth / 2;
-    *pnHeight = Settings_Instance()->m_recommendedTargetHeight;
+    std::lock_guard lock(m_recommendedSizeMutex);
+    *pnWidth = m_recommendedEyeWidth;
+    *pnHeight = m_recommendedEyeHeight;
     Debug("Hmd::GetRecommendedRenderTargetSize %dx%d\n", *pnWidth, *pnHeight);
 }
 

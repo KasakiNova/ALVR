@@ -10,11 +10,11 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 trace-performance = ["profiling/profile-with-tracy"]
+default = ["slice-stream-gpl"]
 slice-stream-gpl = [
     "alvr_packets/slice-stream-gpl",
     "alvr_session/slice-stream-gpl",
     "alvr_events/slice-stream-gpl",
-    "dep:alvr_slice_stream",
 ]
 
 [dependencies]
@@ -27,7 +27,8 @@ alvr_packets.workspace = true
 alvr_server_io.workspace = true
 alvr_session.workspace = true
 alvr_sockets.workspace = true
-alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream", optional = true }
+alvr_slice_stream = { path = "../../alvr-modules/crates/alvr_slice_stream" }
+alvr_system_info.workspace = true
 
 ash = "0.38"
 axum = { version = "0.8", features = ["ws"] }

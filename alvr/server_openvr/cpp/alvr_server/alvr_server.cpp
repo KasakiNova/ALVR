@@ -142,8 +142,10 @@ public:
                 if (this->left_controller
                     && haptics.containerHandle == this->left_controller->prop_container) {
                     id = HAND_LEFT_ID;
-                } else if (this->right_controller
-                           && haptics.containerHandle == this->right_controller->prop_container) {
+                } else if (
+                    this->right_controller
+                    && haptics.containerHandle == this->right_controller->prop_container
+                ) {
                     id = HAND_RIGHT_ID;
                 }
 
@@ -151,14 +153,16 @@ public:
             }
 
 #ifndef __APPLE__
-            else if (event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
-                     || event.eventType == vr::VREvent_ChaperoneRoomSetupCommitted
-                     || event.eventType == vr::VREvent_ChaperoneFlushCache
-                     || event.eventType == vr::VREvent_ChaperoneSettingsHaveChanged
-                     || event.eventType == vr::VREvent_SeatedZeroPoseReset
-                     || event.eventType == vr::VREvent_StandingZeroPoseReset
-                     || event.eventType == vr::VREvent_SceneApplicationChanged
-                     || event.eventType == VendorEvent_ALVRDriverResync) {
+            else if (
+                event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
+                || event.eventType == vr::VREvent_ChaperoneRoomSetupCommitted
+                || event.eventType == vr::VREvent_ChaperoneFlushCache
+                || event.eventType == vr::VREvent_ChaperoneSettingsHaveChanged
+                || event.eventType == vr::VREvent_SeatedZeroPoseReset
+                || event.eventType == vr::VREvent_StandingZeroPoseReset
+                || event.eventType == vr::VREvent_SceneApplicationChanged
+                || event.eventType == VendorEvent_ALVRDriverResync
+            ) {
                 if (hmd && hmd->m_poseHistory) {
                     auto rawZeroPose = GetRawZeroPose();
                     if (rawZeroPose != nullptr) {
@@ -237,12 +241,6 @@ static bool apply_device_battery(TrackedDevice* device, float gauge_value, bool 
 
 bool InitializeStreaming(Settings settings) {
     g_settings = settings;
-
-#ifdef __linux__
-    if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
-        g_driver_provider.hmd->m_directModeComponent->RequestEncoderReset();
-    }
-#endif
 
     if (!g_driver_provider.devices_initialized) {
         if (!g_driver_provider.early_hmd_initialization) {
@@ -389,12 +387,6 @@ bool InitializeStreaming(Settings settings) {
 
 void DeinitializeStreaming() {
     g_driver_provider.pending_batteries.clear();
-#ifdef __linux__
-    if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {
-        g_driver_provider.hmd->m_directModeComponent->RequestEncoderShutdown();
-    }
-#endif
-
     if (g_driver_provider.hmd) {
         g_driver_provider.hmd->StopStreaming();
     }
@@ -489,7 +481,7 @@ void SetTracking(
 void RequestDriverResync() {
     if (g_driver_provider.hmd) {
         vr::VRServerDriverHost()->VendorSpecificEvent(
-            g_driver_provider.hmd->object_id, VendorEvent_ALVRDriverResync, {}, 0
+            g_driver_provider.hmd->object_id, VendorEvent_ALVRDriverResync, { }, 0
         );
     }
 }
@@ -497,7 +489,7 @@ void RequestDriverResync() {
 void ShutdownSteamvr() {
     if (g_driver_provider.hmd) {
         vr::VRServerDriverHost()->VendorSpecificEvent(
-            g_driver_provider.hmd->object_id, vr::VREvent_DriverRequestedQuit, {}, 0
+            g_driver_provider.hmd->object_id, vr::VREvent_DriverRequestedQuit, { }, 0
         );
     }
 }
@@ -537,9 +529,7 @@ static bool apply_device_battery(TrackedDevice* device, float gauge_value, bool 
     props->SetFloatProperty(
         device->prop_container, vr::Prop_DeviceBatteryPercentage_Float, gauge_value
     );
-    props->SetBoolProperty(
-        device->prop_container, vr::Prop_DeviceIsCharging_Bool, is_plugged
-    );
+    props->SetBoolProperty(device->prop_container, vr::Prop_DeviceIsCharging_Bool, is_plugged);
 
     vr::ETrackedPropertyError err = vr::TrackedProp_Success;
     const bool had_battery_status = props->GetBoolProperty(
@@ -577,8 +567,9 @@ void SetButton(unsigned long long buttonID, FfiButtonValue value) {
         if (g_driver_provider.left_hand_tracker) {
             g_driver_provider.left_hand_tracker->SetButton(buttonID, value);
         }
-    } else if (RIGHT_CONTROLLER_BUTTON_MAPPING.find(buttonID)
-               != RIGHT_CONTROLLER_BUTTON_MAPPING.end()) {
+    } else if (
+        RIGHT_CONTROLLER_BUTTON_MAPPING.find(buttonID) != RIGHT_CONTROLLER_BUTTON_MAPPING.end()
+    ) {
         if (g_driver_provider.right_controller) {
             g_driver_provider.right_controller->SetButton(buttonID, value);
         }
@@ -591,6 +582,12 @@ void SetButton(unsigned long long buttonID, FfiButtonValue value) {
 void SetProximityState(bool headset_is_worn) {
     if (g_driver_provider.hmd) {
         g_driver_provider.hmd->SetProximityState(headset_is_worn);
+    }
+}
+
+void SetEyeGaze(bool valid, float x, float y, float z) {
+    if (g_driver_provider.hmd) {
+        g_driver_provider.hmd->SetEyeGaze(valid, x, y, z);
     }
 }
 

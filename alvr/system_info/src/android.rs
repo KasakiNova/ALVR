@@ -13,7 +13,8 @@ use std::{
     ffi::CStr,
     net::{IpAddr, Ipv4Addr},
     sync::OnceLock,
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 const TRANSPORT_USB: i32 = 8; // NetworkCapabilities.TRANSPORT_USB (API 31+)
@@ -28,6 +29,7 @@ struct UsbNcmRequestTracker {
     resumed: bool,
     last_usb_attached: Option<bool>,
     last_logged_ready_handle: Option<u64>,
+    last_recovery_refresh_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -42,6 +44,7 @@ static USB_NCM_TRACKER: Mutex<UsbNcmRequestTracker> = Mutex::new(UsbNcmRequestTr
     resumed: false,
     last_usb_attached: None,
     last_logged_ready_handle: None,
+    last_recovery_refresh_at: None,
 });
 static USB_NCM_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
@@ -515,10 +518,8 @@ pub fn request_usb_ncm() {
         let mut tracker = USB_NCM_TRACKER.lock();
         tracker.resumed = true;
         tracker.last_usb_attached = Some(usb_attached);
-        let action = crate::decide_usb_ncm_resume_action(
-            tracker.callback.is_some(),
-            existing_info.as_ref(),
-        );
+        let action =
+            crate::decide_usb_ncm_resume_action(tracker.callback.is_some(), existing_info.as_ref());
         let stale_cb = match action {
             crate::UsbNcmResumeAction::KeepAlive => None,
             crate::UsbNcmResumeAction::RefreshStaleCallback => {
@@ -583,11 +584,70 @@ pub fn release_usb_ncm() {
         tracker.requested_at = None;
         tracker.last_usb_attached = None;
         tracker.last_logged_ready_handle = None;
+        tracker.last_recovery_refresh_at = None;
         tracker.callback.take()
     };
 
     if let Some(callback) = callback {
         unregister_usb_ncm_callback_jni(callback);
+    }
+}
+
+/// Refreshes the Android `TRANSPORT_USB` `NetworkRequest` after an abnormal USB NCM streaming
+/// disconnect (e.g., TCP KeepAlive timeout on a wedged NCM bulk pipe while `ConnectivityManager`
+/// still reports the interface Ready). Rate-limited by `USB_NCM_RECOVERY_COOLDOWN`.
+pub fn notify_usb_ncm_transport_failure() {
+    if !is_usb_ncm_supported() {
+        return;
+    }
+
+    let usb = query_usb_attachment_status();
+    let usb_attached = usb.connected || usb.ncm_function_active;
+    let network_ready = usb_ncm_network_info().is_some_and(|info| info.is_ready());
+
+    let old_callback = {
+        let mut tracker = USB_NCM_TRACKER.lock();
+        let action = crate::decide_usb_ncm_recovery_action(
+            tracker.resumed,
+            usb_attached,
+            network_ready,
+            tracker.last_recovery_refresh_at.map(|t| t.elapsed()),
+        );
+        match action {
+            crate::UsbNcmRecoveryAction::Skip => return,
+            crate::UsbNcmRecoveryAction::RefreshNetworkRequest => {
+                tracker.last_recovery_refresh_at = Some(Instant::now());
+                tracker.requested_at = None;
+                tracker.last_logged_ready_handle = None;
+                tracker.callback.take()
+            }
+        }
+    };
+
+    warn!(
+        "USB NCM transport failed mid-session (network_ready={network_ready}); refreshing Android USB NCM network request"
+    );
+
+    if let Some(cb) = old_callback {
+        unregister_usb_ncm_callback_jni(cb);
+        // Give ConnectivityService a brief window to tear down the wedged TRANSPORT_USB link
+        // before re-requesting it so a fresh netId / NCM link is negotiated.
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    if !USB_NCM_TRACKER.lock().resumed {
+        return;
+    }
+
+    if let Some(global_callback) = register_usb_ncm_callback_jni() {
+        let mut tracker = USB_NCM_TRACKER.lock();
+        if tracker.resumed && tracker.callback.is_none() {
+            tracker.callback = Some(global_callback);
+            tracker.requested_at = Some(Instant::now());
+        } else {
+            drop(tracker);
+            unregister_usb_ncm_callback_jni(global_callback);
+        }
     }
 }
 
@@ -609,6 +669,7 @@ pub fn usb_ncm_state() -> UsbNcmState {
             if prev == Some(false) && usb_attached {
                 tracker.requested_at = None;
                 tracker.last_logged_ready_handle = None;
+                tracker.last_recovery_refresh_at = None;
                 Some(tracker.callback.take())
             } else {
                 None
@@ -647,15 +708,24 @@ pub fn usb_ncm_state() -> UsbNcmState {
     );
 
     if should_clear_expired {
-        // Per Meta Horizon OS docs, onUnavailable auto-unregisters the callback after 30s;
-        // drop the stale global ref without calling unregisterNetworkCallback().
-        let _ = tracker.callback.take();
+        // Once Meta's 30s window (or the partial-link timeout) expires, drop the stale global
+        // ref. For a wedged *partial* TRANSPORT_USB link the network keeps existing otherwise,
+        // so actively unregister the request: ConnectivityManager then tears the degenerate
+        // link down and `usb_ncm_network_info()` settles at `None`. Unregistering an
+        // already auto-unregistered (Meta onUnavailable) callback throws IllegalArgumentException,
+        // which `unregister_usb_ncm_callback_jni` swallows.
+        let old_callback = tracker.callback.take();
         tracker.requested_at = None;
         tracker.last_logged_ready_handle = None;
+        drop(tracker);
+        if let Some(callback) = old_callback {
+            unregister_usb_ncm_callback_jni(callback);
+        }
         warn!(
             "USB NCM request timed out after {}s (Horizon OS onUnavailable); falling back to Wi-Fi",
             crate::USB_NCM_REQUEST_TIMEOUT.as_secs()
         );
+        return state;
     }
 
     match &state {

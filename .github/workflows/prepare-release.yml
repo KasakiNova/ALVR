@@ -19,6 +19,8 @@ jobs:
       version_tag: ${{ steps.bump_version.outputs.version_tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
 
       - name: Bump version
         id: bump_version
@@ -58,7 +60,7 @@ jobs:
         env:
           RUST_BACKTRACE: 1
         run: |
-          cargo xtask package-streamer --gpl --ci
+          cargo xtask package-streamer --ci
           cargo xtask package-launcher --ci
 
       - name: Upload artifacts
@@ -168,7 +170,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: android-client
-          path: ${{ steps.sign_apk.outputs.signedFile }}
+          path: |
+            ${{ steps.sign_apk.outputs.signedFile }}
+            build/alvr_client_android/licenses
+            build/alvr_client_android/source
 
   publish_release:
     runs-on: ubuntu-latest

@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Upper bound for a single handshake frame (payload + prefix). The handshake only carries
+// small negotiation packets plus StreamConfigPacket's full-session JSON; 1 MiB is generous
+// and keeps a hostile peer from forcing an unbounded allocation or a runaway decode.
+const HANDSHAKE_MAX_PAYLOAD_SIZE: usize = 1024 * 1024; // 1 MiB
+
 // This corresponds to the length of the payload
 const FRAMED_PREFIX_LENGTH: usize = mem::size_of::<u32>();
 
@@ -55,7 +60,12 @@ fn framed_recv<R: DeserializeOwned>(
             }
         }
 
-        let size = FRAMED_PREFIX_LENGTH + u32::from_le_bytes(payload_size_bytes) as usize;
+        let payload_size = u32::from_le_bytes(payload_size_bytes) as usize;
+        if payload_size > HANDSHAKE_MAX_PAYLOAD_SIZE {
+            con_bail!("Handshake frame too large: {payload_size} bytes");
+        }
+
+        let size = FRAMED_PREFIX_LENGTH + payload_size;
         buffer.resize(size, 0);
 
         recv_cursor.insert(0)
@@ -78,9 +88,11 @@ fn framed_recv<R: DeserializeOwned>(
         }
     }
 
-    let (packet, _) =
-        bincode::serde::decode_from_slice(&buffer[FRAMED_PREFIX_LENGTH..], config::standard())
-            .to_con()?;
+    let (packet, _) = bincode::serde::decode_from_slice(
+        &buffer[FRAMED_PREFIX_LENGTH..],
+        config::standard().with_limit::<HANDSHAKE_MAX_PAYLOAD_SIZE>(),
+    )
+    .to_con()?;
 
     *recv_cursor = None;
 
@@ -122,5 +134,33 @@ impl HandshakeConnection {
 
     pub fn recv<R: DeserializeOwned>(&mut self, timeout: Duration) -> ConResult<R> {
         framed_recv(&mut self.inner, &mut vec![], &mut None, timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_bincode_limit_accepts_normal_rejects_oversize() {
+        let payload = vec![7u8; 1024];
+        let encoded = bincode::serde::encode_to_vec(&payload, config::standard()).unwrap();
+
+        // The real handshake cap accepts a normal negotiation payload.
+        let (decoded, _) = bincode::serde::decode_from_slice::<Vec<u8>, _>(
+            &encoded,
+            config::standard().with_limit::<HANDSHAKE_MAX_PAYLOAD_SIZE>(),
+        )
+        .unwrap();
+        assert_eq!(decoded, payload);
+
+        // A tighter limit rejects the same bytes, proving the decode cap is enforced.
+        assert!(
+            bincode::serde::decode_from_slice::<Vec<u8>, _>(
+                &encoded,
+                config::standard().with_limit::<128>()
+            )
+            .is_err()
+        );
     }
 }

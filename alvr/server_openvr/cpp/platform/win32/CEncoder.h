@@ -66,6 +66,10 @@ public:
 
     void OnStreamStart();
 
+    // True when a usable backend (slice pool or stock encoder) was initialized.
+    // False when negotiated slice mode failed and was reported; the encoder is inert.
+    bool IsFunctional() const;
+
     void InsertIDR();
 
 #ifdef ALVR_SLICE_STREAM_GPL

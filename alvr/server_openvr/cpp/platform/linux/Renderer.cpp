@@ -47,7 +47,7 @@ RenderPipeline::RenderPipeline(
         .stage = stageCI,
         .layout = pipeLayout,
     };
-    auto [result, pipes] = ctx.dev.createComputePipelines({}, pipeCI);
+    auto [result, pipes] = ctx.dev.createComputePipelines({ }, pipeCI);
 
     assert(result == vk::Result::eSuccess);
     pipe = pipes[0];
@@ -177,7 +177,7 @@ inline Image createImage(
         .layout = imageCI.initialLayout,
     };
 
-    vk::MemoryDedicatedRequirements dedicatedReqs {};
+    vk::MemoryDedicatedRequirements dedicatedReqs { };
     vk::MemoryRequirements2 memReqs {
         .pNext = &dedicatedReqs,
     };
@@ -250,14 +250,15 @@ Output createOutputImage(
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
-        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled
+            | vk::ImageUsageFlagBits::eTransferSrc,
         .sharingMode = vk::SharingMode::eExclusive,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
 
     img.layout = imgCI.initialLayout;
 
-    vk::ExternalMemoryImageCreateInfo extImgCI {};
+    vk::ExternalMemoryImageCreateInfo extImgCI { };
 
     // Lifetime
     std::vector<uint64_t> imageModifiers;
@@ -270,7 +271,7 @@ Output createOutputImage(
     if (haveDrmModifiers && handleType == HandleType::DmaBuf) {
         imgCI.tiling = vk::ImageTiling::eDrmFormatModifierEXT;
 
-        vk::DrmFormatModifierPropertiesListEXT modPropList {};
+        vk::DrmFormatModifierPropertiesListEXT modPropList { };
         vk::FormatProperties2 formatProps {
             .pNext = &modPropList,
         };
@@ -336,7 +337,7 @@ Output createOutputImage(
         img.image = ctx.dev.createImage(imgCI);
     }
 
-    vk::MemoryDedicatedRequirements dedicatedReqs {};
+    vk::MemoryDedicatedRequirements dedicatedReqs { };
     vk::MemoryRequirements2 memReqs {
         .pNext = &dedicatedReqs,
     };
@@ -488,7 +489,7 @@ Renderer::Renderer(
     // copy moves raw bytes, the shaders imageStore through rgba8, and the
     // encoder consumes raw bytes with no notion of sRGB.
     auto stagingImgCI = inputImgCI;
-    stagingImgCI.flags = {};
+    stagingImgCI.flags = { };
     stagingImgCI.format = unormFormat;
     stagingImgCI.extent.width = eyeExtent.width * 2;
     stagingImgCI.usage = inputImgCI.usage | vk::ImageUsageFlagBits::eTransferDst
@@ -577,21 +578,21 @@ Renderer::Renderer(
     };
     // renderFinishedSem = vkCtx.dev.createSemaphore(semCI);
 
-    fence = vkCtx.dev.createFence({});
+    fence = vkCtx.dev.createFence({ });
 }
 
 void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const waitFds[2]) {
     // Import the input writers' sync files as temporary binary semaphores;
     // the submission below waits on them at the transfer stage, so the eye
     // copies start exactly when the writes complete.
-    vk::Semaphore importedSems[2] = {};
+    vk::Semaphore importedSems[2] = { };
     u32 importedCount = 0;
     if (waitFds != nullptr) {
         for (int e = 0; e < 2; ++e) {
             if (waitFds[e] < 0) {
                 continue;
             }
-            vk::Semaphore sem = vkCtx.dev.createSemaphore({});
+            vk::Semaphore sem = vkCtx.dev.createSemaphore({ });
             vk::ImportSemaphoreFdInfoKHR importInfo {
                 .semaphore = sem,
                 .flags = vk::SemaphoreImportFlagBits::eTemporary,
@@ -608,7 +609,7 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
         }
     }
 
-    vk::CommandBufferBeginInfo beginInfo {};
+    vk::CommandBufferBeginInfo beginInfo { };
     cmdBuf.begin(beginInfo);
 
     cmdBuf.resetQueryPool(timestampPool, 0, 2);
@@ -618,7 +619,7 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
                              vk::PipelineStageFlags srcStage,
                              vk::PipelineStageFlags dstStage) {
         if (!barriers.empty()) {
-            cmdBuf.pipelineBarrier(srcStage, dstStage, {}, {}, {}, barriers);
+            cmdBuf.pipelineBarrier(srcStage, dstStage, { }, { }, { }, barriers);
             barriers.clear();
         }
     };
@@ -632,22 +633,24 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
             return;
         }
 
-        barriers.push_back(vk::ImageMemoryBarrier {
-            .srcAccessMask = srcAccessMask,
-            .dstAccessMask = dstAccessMask,
-            .oldLayout = image.layout,
-            .newLayout = newLayout,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = image.image,
-            .subresourceRange {
-                .aspectMask = vk::ImageAspectFlagBits::eColor,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-        });
+        barriers.push_back(
+            vk::ImageMemoryBarrier {
+                .srcAccessMask = srcAccessMask,
+                .dstAccessMask = dstAccessMask,
+                .oldLayout = image.layout,
+                .newLayout = newLayout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image.image,
+                .subresourceRange {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            }
+        );
         image.layout = newLayout;
     };
 

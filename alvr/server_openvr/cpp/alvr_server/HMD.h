@@ -3,7 +3,9 @@
 #include "ALVR-common/packet_types.h"
 #include "TrackedDevice.h"
 #include "openvr_driver_wrap.h"
+#include <atomic>
 #include <memory>
+#include <mutex>
 #ifdef _WIN32
 #include "platform/win32/OvrDirectModeComponent.h"
 #elif __linux__
@@ -34,14 +36,23 @@ public:
     void StopStreaming();
     void SetViewParams(const FfiViewParams params[2]);
     void SetProximityState(bool headsetIsWorn);
+    void SetEyeGaze(bool valid, float x, float y, float z);
 
 private:
     vr::VRInputComponentHandle_t m_proximity;
+    std::atomic<vr::VRInputComponentHandle_t> m_eyeGaze { vr::k_ulInvalidInputComponentHandle };
 
     FfiViewParams m_viewParams[2];
+    std::mutex m_recommendedSizeMutex;
+    uint32_t m_recommendedEyeWidth;
+    uint32_t m_recommendedEyeHeight;
 
     bool m_baseComponentsInitialized;
     bool m_streamComponentsInitialized;
+#ifdef __linux__
+    std::mutex m_linuxStreamMutex;
+    bool m_linuxStreamRequested = false;
+#endif
     float m_lastIpd = 0.063f;
 
     vr::HmdMatrix34_t m_eyeToHeadLeft;

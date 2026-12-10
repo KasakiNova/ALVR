@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+default = ["slice-stream-gpl"]
 slice-stream-gpl = [
     "alvr_client_core/slice-stream-gpl",
     "alvr_graphics/slice-stream-gpl",
@@ -33,7 +34,7 @@ libc = "0.2"
 ndk-context = "0.1"
 
 [package.metadata.android]
-package = "alvr.client.novadev"            # Changed for Meta Store
+package = "alvr.client.novadev"            # GitHub dev default; xtask package-client swaps this to alvr.client.stable (GitHub stable) or alvr.client (Meta/Pico store), then restores it.
 install_location = "auto"
 build_targets = ["aarch64-linux-android"]
 runtime_libs = "../../tmp/android_openxr"
@@ -152,7 +153,6 @@ value = "HIGH"
 [[package.metadata.android.application.meta_data]]
 name = "com.oculus.handtracking.version"
 value = "V2.0"
-
 # Vive entries
 [[package.metadata.android.uses_feature]]
 name = "wave.feature.eyetracking"

@@ -54,7 +54,7 @@ static std::chrono::nanoseconds frameInterval() {
 // on or the kernel lacks the ioctl. The caller owns the returned fd.
 static int exportReadSyncFile(int dmabufFd) {
 #if defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)
-    struct dma_buf_export_sync_file exportInfo = {};
+    struct dma_buf_export_sync_file exportInfo = { };
     exportInfo.flags = DMA_BUF_SYNC_READ;
     exportInfo.fd = -1;
     if (ioctl(dmabufFd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exportInfo) != 0) {
@@ -160,14 +160,15 @@ OvrDirectModeComponent::~OvrDirectModeComponent() {
     {
         std::lock_guard<std::mutex> lock(m_jobMutex);
         m_workerExit = true;
+        if (m_jobPending) {
+            closeWaitFds(m_job.waitFds);
+        }
         m_jobPending = false;
     }
     m_jobCv.notify_one();
     if (m_encodeWorker.joinable()) {
         m_encodeWorker.join();
     }
-    // The worker is gone; whatever job was pending will never present.
-    closeWaitFds(m_job.waitFds);
     for (int fd : m_syncFds) {
         if (fd >= 0) {
             close(fd);
@@ -193,6 +194,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 break;
             }
             job = m_job;
+            m_job.waitFds[0] = m_job.waitFds[1] = -1;
             m_jobPending = false;
         }
 
@@ -209,7 +211,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
         if (job.waitFds[0] >= 0 || job.waitFds[1] >= 0) {
             bool dropFds = m_gpuWaitPollDisarmed;
             if (!dropFds) {
-                struct pollfd pfds[2] = {};
+                struct pollfd pfds[2] = { };
                 nfds_t count = 0;
                 for (int e = 0; e < 2; ++e) {
                     if (job.waitFds[e] >= 0) {
@@ -277,7 +279,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
             // one without the other is what breaks world lock. Sampled here
             // rather than in Present so the target is as fresh as possible.
             uint64_t stampTimestampNs = job.targetTimestampNs;
-            alvr::render::WarpParams warpParams {};
+            alvr::render::WarpParams warpParams { };
             if (enc.warpCapable()) {
                 auto latest = m_poseHistory->GetLatestPose();
 
@@ -393,9 +395,8 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         | vk::ImageUsageFlagBits::eInputAttachment
     );
 
-    uint32_t creationFlags = isDepthStencil
-        ? 0
-        : static_cast<uint32_t>(vk::ImageCreateFlagBits::eMutableFormat);
+    uint32_t creationFlags
+        = isDepthStencil ? 0 : static_cast<uint32_t>(vk::ImageCreateFlagBits::eMutableFormat);
 
     auto cleanupPartial = [&]() {
         for (int j = 0; j < 3; j++) {
@@ -466,7 +467,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         m_swapchainIndices[processResource] = 0;
         for (int i = 0; i < 3; i++) {
             m_handleMap.insert(
-                std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
+                std::make_pair(
+                    processResource->sharedHandles[i], std::make_pair(processResource, i)
+                )
             );
         }
     }
@@ -591,9 +594,9 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     (void)syncTexture;
 
     int layerCount = 0;
-    SubmitLayerPerEye_t submittedLayers[MAX_LAYERS][2] {};
+    SubmitLayerPerEye_t submittedLayers[MAX_LAYERS][2] { };
     uint64_t targetTimestampNs = 0;
-    vr::HmdQuaternion_t framePoseRotation {};
+    vr::HmdQuaternion_t framePoseRotation { };
     {
         std::lock_guard<std::mutex> lock(m_presentMutex);
         layerCount = m_submitLayer;
@@ -698,9 +701,9 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     }
 
     if (!leftIdx.has_value() || !rightIdx.has_value()) {
-        std::array<int, 6> fds {};
+        std::array<int, 6> fds { };
         fds.fill(-1);
-        SwapTextureSetDesc_t desc {};
+        SwapTextureSetDesc_t desc { };
         {
             std::lock_guard<std::mutex> lock(m_presentMutex);
             auto leftIt = m_handleMap.find(leftHandle);
@@ -761,8 +764,8 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                 .height = desc.nHeight,
             },
             .outputExtent {
-                .width = settings->m_recommendedTargetWidth,
-                .height = settings->m_recommendedTargetHeight,
+                .width = settings->m_renderWidth,
+                .height = settings->m_renderHeight,
             },
             .inputImgFds = fds,
         };
@@ -784,13 +787,21 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
             enc.shutdown();
             layer0Texts.fill(0);
             m_encoderState = EncoderState::Idle;
+#ifdef ALVR_SLICE_STREAM_GPL
+            if (settings->m_sliceConfig.enabled) {
+                ReportSliceEncoderFailure();
+            } else
+#endif
+            {
+                ReportEncoderFailure();
+            }
         }
 
         // We'll get em next time
         return;
     }
 
-    FrameJob job {};
+    FrameJob job { };
     job.leftIdx = leftIdx.value();
     job.rightIdx = rightIdx.value();
     job.targetTimestampNs = targetTimestampNs;

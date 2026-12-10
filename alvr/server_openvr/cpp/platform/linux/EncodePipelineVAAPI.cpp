@@ -250,7 +250,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     Info("VAAPI init bitrate: %.1f Mbps\n", params.bitrate_bps / 1e6);
     SetParams(params);
 
-    vlVaQualityBits quality = {};
+    vlVaQualityBits quality = { };
     quality.vbaq_mode
         = Settings_Instance()
               ->m_enableVbaq; // No noticable performance difference and should improve subjective
@@ -305,16 +305,10 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     }
 
     encoder_frame = av_frame_alloc();
-    if (vendor == Vendor::Intel || getenv("ALVR_VAAPI_IMPORT_SURFACE")) {
-        // TODO: Fix output import
-        Info("Importing VA surface");
-        DrmImage drm;
-        mapped_frame = import_frame(hw_frames_ref, drm);
-        // r->ImportOutput(drm);
-    } else {
-        mapped_frame = map_frame(hw_frames_ref, drm_ctx, input_frame);
-        // std::cout << "mapped frame" << std::endl;
-    }
+    // Always map the actual Vulkan input frame into VAAPI. The previous
+    // import_frame path allocated a fresh empty VA surface and exported its
+    // fd, producing an orphan frame with no input pixels on Intel.
+    mapped_frame = map_frame(hw_frames_ref, drm_ctx, input_frame);
 
     filter_graph = avfilter_graph_alloc();
 
@@ -382,8 +376,10 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
 
     AVBufferRef* out_hw_frames = av_buffersink_get_hw_frames_ctx(filter_out);
     if (!out_hw_frames) {
-        throw std::runtime_error("Failed to get hw_frames_ctx from buffersink. scale_vaapi failed "
-                                 "to output a hardware frame.");
+        throw std::runtime_error(
+            "Failed to get hw_frames_ctx from buffersink. scale_vaapi failed "
+            "to output a hardware frame."
+        );
     }
 
     encoder_ctx->hw_frames_ctx = av_buffer_ref(out_hw_frames);

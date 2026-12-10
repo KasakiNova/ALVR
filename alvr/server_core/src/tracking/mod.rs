@@ -4,6 +4,7 @@ mod face;
 mod vmc;
 
 pub use body::*;
+pub use eye_gaze::EyeGazeUpdate;
 pub use face::*;
 pub use vmc::*;
 
@@ -30,7 +31,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     f32::consts::PI,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEG_TO_RAD: f32 = PI / 180.0;
@@ -301,17 +302,19 @@ pub fn tracking_loop(
                 )
             });
 
-    let eye_tracking_osc_port = initial_settings
+    let eye_tracking_osc_config = initial_settings
         .headset
         .face_tracking
         .as_option()
-        .and_then(|config| config.eye_tracking_osc_override.as_option())
-        .map(|config| config.port);
-    let mut eye_gaze_receiver = eye_tracking_osc_port.and_then(|port| {
-        EyeGazeReceiver::new(port)
+        .and_then(|config| config.eye_tracking_osc_override.as_option());
+    let use_external_gaze = eye_tracking_osc_config.is_some();
+    let mut eye_gaze_receiver = eye_tracking_osc_config.and_then(|config| {
+        let port = config.port;
+        EyeGazeReceiver::new(port, config.accept_vrc_native)
             .inspect_err(|error| warn!("Failed to bind external gaze OSC port {port}: {error}"))
             .ok()
     });
+    let forward_steamvr_gaze = initial_settings.headset.steamvr_eye_tracking_enabled();
 
     let mut face_tracking_sink = initial_settings
         .headset
@@ -350,24 +353,28 @@ pub fn tracking_loop(
 
         let timestamp = tracking.poll_timestamp;
 
-        if eye_tracking_osc_port.is_some() {
-            // Select one eye input before foveation and social output consume it. Do not fall
-            // back to headset eyes when OSC input is missing, invalid or unavailable.
-            tracking.face.eyes_social = [None; 2];
-            tracking.face.eyes_combined = if let Some(receiver) = &mut eye_gaze_receiver {
+        let eye_gaze = if use_external_gaze {
+            // Never fall back to headset gaze when the external source is silent or unavailable.
+            let update = if let Some(receiver) = &mut eye_gaze_receiver {
                 match receiver.receive(timestamp) {
-                    Ok(gaze) => gaze,
+                    Ok(update) => update,
                     Err(error) => {
                         warn!("External gaze OSC receiver stopped: {error}");
                         eye_gaze_receiver = None;
-
-                        None
+                        EyeGazeUpdate::Invalid
                     }
                 }
             } else {
-                None
+                EyeGazeUpdate::Invalid
             };
-        }
+            tracking.face.eyes_social = [None; 2];
+            tracking.face.eyes_combined = update.orientation();
+            update
+        } else if forward_steamvr_gaze {
+            EyeGazeUpdate::from_headset(tracking.face.eyes_combined, Instant::now())
+        } else {
+            EyeGazeUpdate::NoSample
+        };
 
         if let Some(stats) = &mut *ctx.statistics_manager.write() {
             stats.report_tracking_received(timestamp);
@@ -493,6 +500,11 @@ pub fn tracking_loop(
         ctx.events_sender
             .send(ServerCoreEvent::Tracking {
                 poll_timestamp: tracking.poll_timestamp,
+                eye_gaze: if forward_steamvr_gaze {
+                    eye_gaze
+                } else {
+                    EyeGazeUpdate::NoSample
+                },
             })
             .ok();
 

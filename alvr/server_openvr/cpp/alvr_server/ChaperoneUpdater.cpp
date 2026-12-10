@@ -49,6 +49,29 @@ void InitOpenvrClient() {
 #endif
 }
 
+#ifdef __linux__
+extern "C" uint32_t GetSteamVrVulkanInstanceExtensions(char* extensions, uint32_t capacity) {
+    InitOpenvrClient();
+    std::lock_guard<std::mutex> lock(chaperone_mutex);
+    auto* compositor = isOpenvrInit ? chaperone_vr::VRCompositor() : nullptr;
+    return compositor ? compositor->GetVulkanInstanceExtensionsRequired(extensions, capacity) : 0;
+}
+
+extern "C" void* GetSteamVrVulkanPhysicalDevice(void* instance) {
+    std::lock_guard<std::mutex> lock(chaperone_mutex);
+    auto* system = isOpenvrInit ? chaperone_vr::VRSystem() : nullptr;
+    uint64_t device = 0;
+    if (system) {
+        system->GetOutputDevice(
+            &device,
+            chaperone_vr::TextureType_Vulkan,
+            static_cast<alvr_chaperone::VkInstance_T*>(instance)
+        );
+    }
+    return reinterpret_cast<void*>(device);
+}
+#endif
+
 void ShutdownOpenvrClient() {
     Debug("ShutdownOpenvrClient");
 
@@ -96,13 +119,13 @@ void _SetChaperoneArea(float areaWidth, float areaHeight) {
 
         // Preserve any existing user calibration (e.g. SteamVR room setup or Space Calibrator)
         // and only initialize identity zero poses if none are configured yet.
-        chaperone_vr::HmdMatrix34_t existingStandingZeroPose {};
+        chaperone_vr::HmdMatrix34_t existingStandingZeroPose { };
         if (!setup->GetWorkingStandingZeroPoseToRawTrackingPose(&existingStandingZeroPose)) {
             setup->SetWorkingStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
             setup->SetWorkingSetupStandingZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
         }
 
-        chaperone_vr::HmdMatrix34_t existingSeatedZeroPose {};
+        chaperone_vr::HmdMatrix34_t existingSeatedZeroPose { };
         if (!setup->GetWorkingSeatedZeroPoseToRawTrackingPose(&existingSeatedZeroPose)) {
             setup->SetWorkingSeatedZeroPoseToRawTrackingPose(&MATRIX_IDENTITY);
         }
@@ -130,7 +153,7 @@ std::unique_ptr<::vr::HmdMatrix34_t> GetInvZeroPose() {
     if (setup == nullptr || compositor == nullptr) {
         return nullptr;
     }
-    chaperone_vr::HmdMatrix34_t rawMat {};
+    chaperone_vr::HmdMatrix34_t rawMat { };
     // revert pulls live into working copy
     setup->RevertWorkingCopy();
     bool ok = false;

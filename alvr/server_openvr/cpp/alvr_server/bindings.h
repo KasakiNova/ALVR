@@ -109,8 +109,8 @@ struct Settings {
     int m_refreshRate;
     unsigned int m_renderWidth;
     unsigned int m_renderHeight;
-    int m_recommendedTargetWidth;
-    int m_recommendedTargetHeight;
+    unsigned int m_recommendedEyeWidth;
+    unsigned int m_recommendedEyeHeight;
     int m_nAdapterIndex;
 
     bool m_enableFoveatedEncoding;
@@ -169,6 +169,7 @@ struct Settings {
 
     bool m_enableViveTrackerProxy = false;
     bool m_trackingRefOnly = false;
+    bool m_enableNativeEyeTracking = false;
 
     bool m_enableControllers;
     bool m_controllerIsTracker = false;
@@ -176,7 +177,7 @@ struct Settings {
     bool m_bodyTrackingHasLegs = false;
     bool m_useSeparateHandTrackers = false;
 #ifdef ALVR_SLICE_STREAM_GPL
-    AlvrSliceConfigC m_sliceConfig = {};
+    AlvrSliceConfigC m_sliceConfig = { };
 #endif
 };
 
@@ -221,6 +222,7 @@ extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
+extern "C" void ReportEncoderFailure();
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
 extern "C" void ReportEncoderFoveationCenters(
@@ -267,6 +269,7 @@ extern "C" void SetLocalViewParams(const FfiViewParams params[2]);
 extern "C" void SetBattery(unsigned long long deviceID, float gauge_value, bool is_plugged);
 extern "C" void SetButton(unsigned long long buttonID, FfiButtonValue value);
 extern "C" void SetProximityState(bool headset_is_worn);
+extern "C" void SetEyeGaze(bool valid, float x, float y, float z);
 
 extern "C" void InitOpenvrClient();
 extern "C" void ShutdownOpenvrClient();
@@ -277,6 +280,7 @@ void ParseFrameNals(
     int codec, unsigned char* buf, int len, unsigned long long targetTimestampNs, bool isIdr
 );
 #ifdef ALVR_SLICE_STREAM_GPL
+extern "C" void ReportSliceEncoderFailure();
 void ParseSliceFrameNals(
     uint8_t sliceId,
     uint8_t sliceCount,

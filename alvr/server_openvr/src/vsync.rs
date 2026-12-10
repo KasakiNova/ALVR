@@ -39,6 +39,8 @@ struct Grid {
     last_tick: Option<Instant>,
     /// Ticks the grid passed without declaring, because the announcer did not run in time.
     skipped_vsyncs: u64,
+    #[cfg(feature = "slice-stream-gpl")]
+    pending_phase_shift_us: i32,
 }
 
 impl Grid {
@@ -46,6 +48,8 @@ impl Grid {
         next_vsync: None,
         last_tick: None,
         skipped_vsyncs: 0,
+        #[cfg(feature = "slice-stream-gpl")]
+        pending_phase_shift_us: 0,
     };
 }
 
@@ -63,25 +67,14 @@ pub fn set_refresh_rate(refresh_rate: f32) {
     FRAME_INTERVAL_NS.store((1e9 / refresh_rate as f64) as u64, Ordering::Relaxed);
 }
 
-/// Smoothly shifts the Linux vsync grid phase by a bounded microsecond delta (`±300 us` clamp).
-/// Positive `delta_us` delays the next vsync tick slightly later; negative advances it earlier.
+/// Schedule a bounded correction for the tick after the one already being announced.
 #[cfg(feature = "slice-stream-gpl")]
-#[allow(dead_code)]
 pub fn apply_phase_shift_us(delta_us: i32) {
-    let clamped = delta_us.clamp(-300, 300);
-    if clamped == 0 {
-        return;
-    }
-
     let mut grid = GRID.lock();
-    if let Some(next) = grid.next_vsync {
-        grid.next_vsync = if clamped > 0 {
-            Some(next + Duration::from_micros(clamped as u64))
-        } else {
-            next.checked_sub(Duration::from_micros((-clamped) as u64))
-                .or(Some(next))
-        };
-    }
+    grid.pending_phase_shift_us = grid
+        .pending_phase_shift_us
+        .saturating_add(delta_us)
+        .clamp(-300, 300);
 }
 
 fn announcer_loop() {
@@ -127,6 +120,15 @@ fn announcer_loop() {
         grid.last_tick = Some(next);
 
         let mut next = next + interval;
+        #[cfg(feature = "slice-stream-gpl")]
+        {
+            let shift = std::mem::take(&mut grid.pending_phase_shift_us);
+            if shift >= 0 {
+                next += Duration::from_micros(shift as u64);
+            } else if let Some(earlier) = next.checked_sub(Duration::from_micros((-shift) as u64)) {
+                next = earlier;
+            }
+        }
         let now = Instant::now();
         while next <= now {
             next += interval;

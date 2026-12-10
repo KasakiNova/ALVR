@@ -1,5 +1,4 @@
 #include "CEncoder.h"
-
 CEncoder::CEncoder()
     : m_bExiting(false)
     , m_targetTimestampNs(0) {
@@ -33,7 +32,13 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             m_slicePool = std::move(pool);
             return;
         }
-        Warn("[slice-stream] Win32SliceEncoderPool unavailable; falling back to stock VideoEncoder.");
+        // Slice mode was negotiated by the host but the pool could not initialize.
+        // Report the failure to Rust and do NOT fall through to the stock encoder:
+        // the negotiated codec/layout/resolution is incompatible with it. The driver
+        // stays idle; the next host negotiation re-runs Initialize with fresh config.
+        Error("[slice-stream] Win32SliceEncoderPool initialization failed; reporting to host.");
+        ReportSliceEncoderFailure();
+        return;
     }
 #endif
 
@@ -52,6 +57,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             return;
         } catch (Exception e) {
             swException = e;
+            m_videoEncoder.reset();
         }
     }
 #endif
@@ -63,6 +69,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         vceException = e;
+        m_videoEncoder.reset();
     }
     try {
         Debug("Try to use VideoEncoderNVENC.\n");
@@ -72,6 +79,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         nvencException = e;
+        m_videoEncoder.reset();
     }
     try {
         Debug("Try to use VideoEncoderVPL.\n");
@@ -80,6 +88,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         vplException = e;
+        m_videoEncoder.reset();
     }
 #ifdef ALVR_GPL
     try {
@@ -89,6 +98,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         swException = e;
+        m_videoEncoder.reset();
     }
     throw MakeException(
         "All VideoEncoder are not available. VCE: %s, NVENC: %s, VPL: %s, SW: %s",
@@ -154,7 +164,7 @@ void CEncoder::Run() {
                 );
             } else
 #endif
-            if (m_videoEncoder) {
+                if (m_videoEncoder) {
                 m_videoEncoder->Transmit(
                     m_FrameRender->GetTexture().Get(),
                     m_presentationTime,
@@ -178,7 +188,23 @@ void CEncoder::Stop() {
         m_slicePool.reset();
     }
 #endif
+    // Release the stock encoder here too (not just in the destructor) so D3D
+    // resources are torn down on disconnect, ahead of Hmd destruction. The
+    // destructor re-checks null and is a no-op after this.
+    if (m_videoEncoder) {
+        m_videoEncoder->Shutdown();
+        m_videoEncoder.reset();
+    }
     m_FrameRender.reset();
+}
+
+bool CEncoder::IsFunctional() const {
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (m_slicePool) {
+        return true;
+    }
+#endif
+    return static_cast<bool>(m_videoEncoder);
 }
 
 void CEncoder::NewFrameReady() {

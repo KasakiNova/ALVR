@@ -860,9 +860,8 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     pub transcoding_view_resolution: FrameSize,
 
     #[schema(strings(
-        help = "This is the resolution that SteamVR will use as default for the game rendering. Relative to a single eye view."
+        help = "SteamVR's recommended game rendering resolution per eye. Takes effect after reconnecting the headset without restarting SteamVR. Some running games only read it when launched."
     ))]
-    #[schema(flag = "steamvr-restart")]
     pub emulated_headset_view_resolution: FrameSize,
 
     #[schema(strings(display_name = "Preferred FPS"))]
@@ -1056,6 +1055,13 @@ pub enum FaceTrackingSocialPresenceSinkConfig {
 pub struct FaceTrackingSinkConfig {
     #[schema(strings(help = "Forward eye and face tracking to another application"))]
     pub social_presence: Switch<FaceTrackingSocialPresenceSinkConfig>,
+    #[serde(default)]
+    #[schema(flag = "steamvr-restart")]
+    #[schema(strings(
+        display_name = "SteamVR native eye tracking",
+        help = "Share the selected gaze input with SteamVR applications. Enabling requires a SteamVR restart. Turning this off stops sharing immediately."
+    ))]
+    pub steamvr_eye_tracking: bool,
     #[schema(strings(
         display_name = "Eye-tracked foveated encoding",
         help = "Use the selected eye tracking input to move the foveation center. Requires Video > Foveated encoding to be enabled. Turn this off to keep fixed foveated encoding."
@@ -1065,8 +1071,18 @@ pub struct FaceTrackingSinkConfig {
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-pub struct OscPort {
+pub struct EyeTrackingOscConfig {
     pub port: u16,
+    #[serde(default = "default_accept_vrc_native")]
+    #[schema(strings(
+        display_name = "Accept VRC Native OSC",
+        help = "Accept EyeTrackVR's VRC Native gaze vectors. When disabled, this port only accepts ALVR's combined gaze format. Reconnect the headset to apply."
+    ))]
+    pub accept_vrc_native: bool,
+}
+
+fn default_accept_vrc_native() -> bool {
+    true
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1075,9 +1091,9 @@ pub struct FaceTrackingConfig {
     pub sources: FaceTrackingSourcesConfig,
     #[schema(strings(
         display_name = "Eye tracking OSC override",
-        help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding and social output. Turn this off to use headset eye tracking."
+        help = "Use external gaze received over localhost OSC/UDP instead of headset eye directions. This input is shared by the enabled eye tracking outputs."
     ))]
-    pub eye_tracking_osc_override: Switch<OscPort>,
+    pub eye_tracking_osc_override: Switch<EyeTrackingOscConfig>,
     pub sink: FaceTrackingSinkConfig,
 }
 
@@ -1485,6 +1501,16 @@ Because of runtime limitations, this option is ignored when body tracking is act
     ))]
     #[schema(gui(slider(min = 0, max = 200, step = 5)), suffix = "ms")]
     pub max_prediction_ms: u64,
+}
+
+impl HeadsetConfig {
+    pub fn steamvr_eye_tracking_enabled(&self) -> bool {
+        !self.tracking_ref_only
+            && self
+                .face_tracking
+                .as_option()
+                .is_some_and(|config| config.sink.steamvr_eye_tracking)
+    }
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
@@ -2177,7 +2203,10 @@ pub fn session_settings_default() -> SettingsDefault {
                     },
                     eye_tracking_osc_override: SwitchDefault {
                         enabled: false,
-                        content: OscPortDefault { port: 9945 },
+                        content: EyeTrackingOscConfigDefault {
+                            port: 9945,
+                            accept_vrc_native: default_accept_vrc_native(),
+                        },
                     },
                     sink: FaceTrackingSinkConfigDefault {
                         social_presence: SwitchDefault {
@@ -2191,6 +2220,7 @@ pub fn session_settings_default() -> SettingsDefault {
                                     FaceTrackingSocialPresenceSinkConfigDefaultVariant::VrchatEyeOsc,
                             },
                         },
+                        steamvr_eye_tracking: false,
                         eye_tracked_foveated_encoding: false,
                     },
                 },

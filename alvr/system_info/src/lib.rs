@@ -13,6 +13,7 @@ use std::{
 };
 
 pub const USB_NCM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const USB_NCM_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsbNcmNetworkInfo {
@@ -59,10 +60,13 @@ pub fn usb_speed_tier(bandwidth_kbps: Option<u32>) -> &'static str {
 /// Evaluates the client USB NCM lifecycle state according to Meta Horizon OS Direct USB Networking:
 /// - `TRANSPORT_USB` is `Ready` only when `addrs` is non-empty and IPv6 link-local has `scope_id != 0`.
 /// - A partial `TRANSPORT_USB` link (empty `addrs` or missing `scope_id`) reports `Pending { ncm_link_present: true }`.
+///   Such a wedged link is not allowed to hold the TCP listener closed forever: once `elapsed` reaches
+///   `USB_NCM_REQUEST_TIMEOUT` (30s) it is treated like a missing network and given up to Wi-Fi.
 /// - When no `TRANSPORT_USB` network exists yet, an active request stays `Pending` while a USB data
 ///   host is attached and `elapsed < USB_NCM_REQUEST_TIMEOUT` (30s).
 /// - Once `elapsed >= USB_NCM_REQUEST_TIMEOUT`, returns `(Inactive, true)` so the caller drops the
-///   auto-unregistered callback ref without calling `unregisterNetworkCallback()`.
+///   auto-unregistered callback ref (and, for a wedged partial link, actively releases the request so
+///   ConnectivityManager tears the degenerate network down).
 pub fn evaluate_usb_ncm_state(
     network_info: Option<UsbNcmNetworkInfo>,
     request_elapsed: Option<Duration>,
@@ -73,9 +77,15 @@ pub fn evaluate_usb_ncm_state(
         if info.is_ready() {
             return (UsbNcmState::Ready(info), false);
         }
+        let Some(elapsed) = request_elapsed else {
+            return (UsbNcmState::Inactive, false);
+        };
+        if elapsed >= USB_NCM_REQUEST_TIMEOUT {
+            return (UsbNcmState::Inactive, true);
+        }
         return (
             UsbNcmState::Pending {
-                elapsed: request_elapsed.unwrap_or(Duration::ZERO),
+                elapsed,
                 ncm_link_present: true,
             },
             false,
@@ -125,6 +135,33 @@ pub fn decide_usb_ncm_resume_action(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbNcmRecoveryAction {
+    Skip,
+    RefreshNetworkRequest,
+}
+
+/// Decides whether an abnormal USB NCM streaming disconnect should trigger a one-shot
+/// `TRANSPORT_USB` network refresh. Rate-limited by `USB_NCM_RECOVERY_COOLDOWN` so a
+/// persistently broken USB link still falls back to Wi-Fi without toggling endlessly.
+pub fn decide_usb_ncm_recovery_action(
+    resumed: bool,
+    usb_attached: bool,
+    network_ready: bool,
+    last_recovery_elapsed: Option<Duration>,
+) -> UsbNcmRecoveryAction {
+    if !resumed || !usb_attached {
+        return UsbNcmRecoveryAction::Skip;
+    }
+
+    if last_recovery_elapsed.is_some_and(|elapsed| elapsed < USB_NCM_RECOVERY_COOLDOWN) {
+        return UsbNcmRecoveryAction::Skip;
+    }
+
+    let _ = network_ready;
+    UsbNcmRecoveryAction::RefreshNetworkRequest
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn request_usb_ncm() {}
 
@@ -133,6 +170,13 @@ pub fn pause_usb_ncm() {}
 
 #[cfg(not(target_os = "android"))]
 pub fn release_usb_ncm() {}
+
+#[cfg(not(target_os = "android"))]
+pub fn notify_usb_ncm_transport_failure() {}
+
+pub fn list_interface_addrs() -> Vec<(String, IpAddr)> {
+    local_ip_address::list_afinet_netifas().unwrap_or_default()
+}
 
 #[cfg(not(target_os = "android"))]
 pub fn usb_ncm_network_info() -> Option<UsbNcmNetworkInfo> {
@@ -345,7 +389,11 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    fn sample_info(addrs: Vec<IpAddr>, scope_id: u32, bandwidth_kbps: Option<u32>) -> UsbNcmNetworkInfo {
+    fn sample_info(
+        addrs: Vec<IpAddr>,
+        scope_id: u32,
+        bandwidth_kbps: Option<u32>,
+    ) -> UsbNcmNetworkInfo {
         UsbNcmNetworkInfo {
             net_handle: 42,
             interface_name: "usb0".to_owned(),
@@ -404,7 +452,12 @@ mod tests {
         // Partial TRANSPORT_USB (link-local IPv6 without scope_id yet) -> Pending with link present.
         let partial = sample_info(vec![link_local], 0, None);
         assert_eq!(
-            evaluate_usb_ncm_state(Some(partial), Some(Duration::from_secs(3)), true, true),
+            evaluate_usb_ncm_state(
+                Some(partial.clone()),
+                Some(Duration::from_secs(3)),
+                true,
+                true
+            ),
             (
                 UsbNcmState::Pending {
                     elapsed: Duration::from_secs(3),
@@ -417,8 +470,37 @@ mod tests {
         // Full TRANSPORT_USB with valid scope_id -> Ready.
         let ready = sample_info(vec![link_local], 9, Some(5_000_000));
         assert_eq!(
-            evaluate_usb_ncm_state(Some(ready.clone()), Some(Duration::from_secs(4)), true, true),
+            evaluate_usb_ncm_state(
+                Some(ready.clone()),
+                Some(Duration::from_secs(4)),
+                true,
+                true
+            ),
             (UsbNcmState::Ready(ready), false)
+        );
+
+        // Partial TRANSPORT_USB older than the 30s window -> give up to Wi-Fi (clear callback ref),
+        // instead of staying Pending forever and holding the client TCP listener closed.
+        assert_eq!(
+            evaluate_usb_ncm_state(Some(partial), Some(USB_NCM_REQUEST_TIMEOUT), true, true),
+            (UsbNcmState::Inactive, true)
+        );
+
+        // Partial link inside the window still reports Pending.
+        assert_eq!(
+            evaluate_usb_ncm_state(
+                Some(sample_info(vec![link_local], 0, None)),
+                Some(USB_NCM_REQUEST_TIMEOUT - Duration::from_secs(1)),
+                true,
+                true
+            ),
+            (
+                UsbNcmState::Pending {
+                    elapsed: USB_NCM_REQUEST_TIMEOUT - Duration::from_secs(1),
+                    ncm_link_present: true,
+                },
+                false
+            )
         );
 
         // 30s Meta onUnavailable timeout -> Inactive + clear stale callback without unregistering.
@@ -430,6 +512,15 @@ mod tests {
         // After callback cleared (request_elapsed = None) and still no TRANSPORT_USB -> Inactive.
         assert_eq!(
             evaluate_usb_ncm_state(None, None, true, false),
+            (UsbNcmState::Inactive, false)
+        );
+        assert_eq!(
+            evaluate_usb_ncm_state(
+                Some(sample_info(vec![link_local], 0, None)),
+                None,
+                true,
+                true
+            ),
             (UsbNcmState::Inactive, false)
         );
     }
@@ -472,6 +563,46 @@ mod tests {
         assert_eq!(
             decide_usb_ncm_resume_action(true, Some(&partial)),
             UsbNcmResumeAction::RefreshStaleCallback
+        );
+    }
+
+    #[test]
+    fn test_decide_usb_ncm_recovery_action_rate_limiting_and_guards() {
+        // Paused or unplugged -> never toggle USB NCM.
+        assert_eq!(
+            decide_usb_ncm_recovery_action(false, true, true, None),
+            UsbNcmRecoveryAction::Skip
+        );
+        assert_eq!(
+            decide_usb_ncm_recovery_action(true, false, true, None),
+            UsbNcmRecoveryAction::Skip
+        );
+
+        // First abnormal wired disconnect while resumed + USB attached -> refresh even if OS still reports Ready.
+        assert_eq!(
+            decide_usb_ncm_recovery_action(true, true, true, None),
+            UsbNcmRecoveryAction::RefreshNetworkRequest
+        );
+        assert_eq!(
+            decide_usb_ncm_recovery_action(true, true, false, None),
+            UsbNcmRecoveryAction::RefreshNetworkRequest
+        );
+
+        // Inside cooldown window -> skip so client converges to Wi-Fi without toggling endlessly.
+        assert_eq!(
+            decide_usb_ncm_recovery_action(
+                true,
+                true,
+                true,
+                Some(USB_NCM_RECOVERY_COOLDOWN - Duration::from_secs(1))
+            ),
+            UsbNcmRecoveryAction::Skip
+        );
+
+        // After cooldown expires -> allow another recovery attempt.
+        assert_eq!(
+            decide_usb_ncm_recovery_action(true, true, true, Some(USB_NCM_RECOVERY_COOLDOWN)),
+            UsbNcmRecoveryAction::RefreshNetworkRequest
         );
     }
 }
