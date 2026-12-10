@@ -80,6 +80,7 @@ pub struct ServerNegotiatedStreamingConfig {
     pub emulated_headset_view_resolution: UVec2,
     pub refresh_rate: f32,
     pub foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    pub nonlinear_foveation: bool,
     pub codec: CodecType,
     pub h264_profile: H264Profile,
     pub use_10bit_encoder: bool,
@@ -179,6 +180,7 @@ pub struct ConnectionContext {
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     active_stream: Mutex<()>,
+    supports_nonlinear_foveation: bool,
     encoder_failed: AtomicBool,
     failed_encoder_config: Mutex<Option<(u64, CodecType)>>,
     #[cfg(feature = "slice-stream-gpl")]
@@ -292,6 +294,12 @@ pub struct ServerCoreContext {
 
 impl ServerCoreContext {
     pub fn new() -> (Self, mpsc::Receiver<ServerCoreEvent>) {
+        Self::new_with_nonlinear_foveation(false)
+    }
+
+    pub fn new_with_nonlinear_foveation(
+        supports_nonlinear_foveation: bool,
+    ) -> (Self, mpsc::Receiver<ServerCoreEvent>) {
         dbg_server_core!("Creating");
 
         if SESSION_MANAGER
@@ -354,6 +362,7 @@ impl ServerCoreContext {
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
             active_stream: Mutex::new(()),
+            supports_nonlinear_foveation,
             encoder_failed: AtomicBool::new(false),
             failed_encoder_config: Mutex::new(None),
             #[cfg(feature = "slice-stream-gpl")]

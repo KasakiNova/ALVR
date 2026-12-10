@@ -17,19 +17,21 @@ pub struct EyeTrackedFoveation {
     pub view_params: Option<[ViewParams; 2]>,
     params: AlvrFoveatedEncodingParams,
     edge_size: Vec2,
+    nonlinear: bool,
     last_update_timestamp: Option<Duration>,
     last_valid_sample: Option<(Duration, Instant, Vec3)>,
     center_history: VecDeque<(Duration, [[f32; 2]; 2])>,
 }
 
 impl EyeTrackedFoveation {
-    pub fn new(params: AlvrFoveatedEncodingParams, view_resolution: UVec2) -> Self {
+    pub fn new(params: AlvrFoveatedEncodingParams, view_resolution: UVec2, nonlinear: bool) -> Self {
         let resolution = view_resolution.as_vec2();
 
         Self {
             view_params: None,
             params,
             edge_size: resolution - Vec2::from_array(params.center_size) * resolution,
+            nonlinear,
             last_update_timestamp: None,
             last_valid_sample: None,
             center_history: VecDeque::new(),
@@ -163,10 +165,14 @@ impl EyeTrackedFoveation {
         let [left, right] = centers;
         let [edge_ratio_x, edge_ratio_y] = self.params.edge_ratio;
         let centers = [left, Vec2::new(-right.x, right.y)].map(|center| {
-            [
-                align_foveation_center_shift(center.x, self.edge_size.x, edge_ratio_x),
-                align_foveation_center_shift(center.y, self.edge_size.y, edge_ratio_y),
-            ]
+            if self.nonlinear {
+                center.clamp(-Vec2::ONE, Vec2::ONE).to_array()
+            } else {
+                [
+                    align_foveation_center_shift(center.x, self.edge_size.x, edge_ratio_x),
+                    align_foveation_center_shift(center.y, self.edge_size.y, edge_ratio_y),
+                ]
+            }
         });
         self.center_history.push_back((timestamp, centers));
         while self.center_history.len() > CENTER_HISTORY_CAPACITY {

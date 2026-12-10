@@ -346,6 +346,7 @@ fn connection_pipeline(
                         ext_str: String::new(),
                     }
                     .with_ext(VideoStreamingCapabilitiesExt {
+                        nonlinear_foveation: capabilities.nonlinear_foveation,
                         #[cfg(feature = "slice-stream-gpl")]
                         slice_stream: capabilities
                             .slice_capabilities

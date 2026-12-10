@@ -3,6 +3,8 @@
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
+#include <algorithm>
+
 using Microsoft::WRL::ComPtr;
 using namespace d3d_render_utils;
 
@@ -26,9 +28,10 @@ struct FoveationVars {
     float edgeRatioX;
     float edgeRatioY;
     float padding[2];
+    float curvature[2][2] = {};
 };
 
-static_assert(sizeof(FoveationVars) == 64, "FoveationVars must match the HLSL constant buffer");
+static_assert(sizeof(FoveationVars) == 80, "FoveationVars must match the HLSL constant buffer");
 
 FoveationVars CalculateFoveationVars() {
     const auto* settings = Settings_Instance();
@@ -80,10 +83,15 @@ void FFR::Initialize(ID3D11Texture2D* compositionTexture) {
     );
 
     if (Settings_Instance()->m_enableFoveatedEncoding) {
-        std::vector<uint8_t> compressAxisAlignedShaderCSO(
-            COMPRESS_AXIS_ALIGNED_CSO_PTR,
-            COMPRESS_AXIS_ALIGNED_CSO_PTR + COMPRESS_AXIS_ALIGNED_CSO_LEN
-        );
+        auto shader = COMPRESS_AXIS_ALIGNED_CSO_PTR;
+        auto shaderLen = COMPRESS_AXIS_ALIGNED_CSO_LEN;
+#ifdef ALVR_SLICE_STREAM_GPL
+        if (Settings_Instance()->m_foveatedEncoding.nonlinear) {
+            shader = NONLINEAR_FOVEATION_SHADER_PTR;
+            shaderLen = NONLINEAR_FOVEATION_SHADER_LEN;
+        }
+#endif
+        std::vector<uint8_t> compressAxisAlignedShaderCSO(shader, shader + shaderLen);
         auto compressAxisAlignedPipeline = RenderPipeline(mDevice.Get());
         compressAxisAlignedPipeline.Initialize(
             { compositionTexture },
@@ -108,6 +116,16 @@ void FFR::Render(uint64_t targetTimestampNs) {
         fovVars.centerShiftRightX = centers.centerShifts[1][0];
         fovVars.centerShiftRightY = centers.centerShifts[1][1];
     }
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (Settings_Instance()->m_foveatedEncoding.nonlinear) {
+        auto curves = GetNonlinearFoveationCurvatures(
+            fovVars.eyeWidthRatio, fovVars.eyeHeightRatio, fovVars.centerShiftLeftX,
+            fovVars.centerShiftLeftY, fovVars.centerShiftRightX, fovVars.centerShiftRightY
+        );
+        std::copy_n(curves.left, 2, fovVars.curvature[0]);
+        std::copy_n(curves.right, 2, fovVars.curvature[1]);
+    }
+#endif
     UpdateBuffer(mImmediateContext.Get(), mFoveatedRenderingBuffer.Get(), &fovVars);
 
     // Publish the same centers that were uploaded for this frame, without re-aligning them.

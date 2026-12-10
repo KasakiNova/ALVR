@@ -13,6 +13,13 @@ static FFR_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader
 static RGBTOYUV420_SHADER_COMP_SPV: &[u8] =
     include_bytes!("../cpp/platform/linux/shader/rgbtoyuv420.comp.spv");
 
+#[cfg(all(feature = "slice-stream-gpl", target_os = "windows"))]
+static NONLINEAR_FOVEATION_SHADER: &[u8] =
+    include_bytes!("../../../alvr-modules/shaders/nonlinear_foveation.cso");
+#[cfg(all(feature = "slice-stream-gpl", target_os = "linux"))]
+static NONLINEAR_FOVEATION_SHADER: &[u8] =
+    include_bytes!("../../../alvr-modules/shaders/nonlinear_foveation.spv");
+
 pub fn initialize_shaders() {
     unsafe {
         crate::FRAME_RENDER_VS_CSO_PTR = FRAME_RENDER_VS_CSO.as_ptr();
@@ -35,5 +42,10 @@ pub fn initialize_shaders() {
         crate::FFR_SHADER_COMP_SPV_LEN = FFR_SHADER_COMP_SPV.len() as _;
         crate::RGBTOYUV420_SHADER_COMP_SPV_PTR = RGBTOYUV420_SHADER_COMP_SPV.as_ptr();
         crate::RGBTOYUV420_SHADER_COMP_SPV_LEN = RGBTOYUV420_SHADER_COMP_SPV.len() as _;
+        #[cfg(all(feature = "slice-stream-gpl", any(target_os = "windows", target_os = "linux")))]
+        {
+            crate::NONLINEAR_FOVEATION_SHADER_PTR = NONLINEAR_FOVEATION_SHADER.as_ptr();
+            crate::NONLINEAR_FOVEATION_SHADER_LEN = NONLINEAR_FOVEATION_SHADER.len() as _;
+        }
     }
 }

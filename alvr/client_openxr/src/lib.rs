@@ -486,6 +486,8 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
             max_view_resolution,
             refresh_rates,
             foveated_encoding: platform != Platform::Unknown,
+            nonlinear_foveation: cfg!(feature = "slice-stream-gpl")
+                && platform != Platform::Unknown,
             encoder_high_profile: platform != Platform::Unknown,
             encoder_10_bits: platform != Platform::Unknown,
             encoder_av1: matches!(

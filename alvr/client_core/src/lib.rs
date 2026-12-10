@@ -79,6 +79,7 @@ pub struct ClientCapabilities {
     pub max_view_resolution: UVec2,
     pub refresh_rates: Vec<f32>,
     pub foveated_encoding: bool,
+    pub nonlinear_foveation: bool,
     pub encoder_high_profile: bool,
     pub encoder_10_bits: bool,
     pub encoder_av1: bool,

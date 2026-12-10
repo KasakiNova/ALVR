@@ -198,9 +198,11 @@ pub fn foveation_preset_schema() -> PresetSchemaNode {
                 "Foveation affects pixelation on the edges of \
                 the screen and significantly reduces codec latency. \n\
                 It is not recommended to fully disable it, as it may cause \
-                shutterring and high encode/decode latency!",
+                shutterring and high encode/decode latency! \n\
+                These legacy formula presets select the ALVR FFR algorithm.",
                 "注视点编码会影响画面边缘的像素化程度，并显著降低编解码延迟。\n\
-                不建议完全禁用此功能，否则可能导致画面卡顿以及极高的编解码延迟！",
+                不建议完全禁用此功能，否则可能导致画面卡顿以及极高的编解码延迟！\n\
+                这些旧版公式预设会选择 ALVR FFR 算法。",
             )
             .into(),
         )]
@@ -221,20 +223,24 @@ pub fn foveation_preset_schema() -> PresetSchemaNode {
                 display_name: key.into(),
                 modifiers: [
                     bool_modifier(&format!("{PREFIX}.enabled"), true),
+                    string_modifier(
+                        &format!("{PREFIX}.content.algorithm.variant"),
+                        "AlvrFfr",
+                    ),
                     num_modifier(
-                        &format!("{PREFIX}.content.center_size.content[0]"),
+                        &format!("{PREFIX}.content.algorithm.AlvrFfr.center_size.content[0]"),
                         &center_size_x.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.center_size.content[1]"),
+                        &format!("{PREFIX}.content.algorithm.AlvrFfr.center_size.content[1]"),
                         &center_size_y.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.edge_ratio.content[0]"),
+                        &format!("{PREFIX}.content.algorithm.AlvrFfr.edge_ratio.content[0]"),
                         &edge_ratio_x.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.edge_ratio.content[1]"),
+                        &format!("{PREFIX}.content.algorithm.AlvrFfr.edge_ratio.content[1]"),
                         &edge_ratio_y.to_string(),
                     ),
                 ]

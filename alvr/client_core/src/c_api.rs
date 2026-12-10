@@ -227,6 +227,7 @@ pub extern "C" fn alvr_initialize(capabilities: AlvrClientCapabilities) {
         max_view_resolution,
         refresh_rates,
         foveated_encoding: capabilities.foveated_encoding,
+        nonlinear_foveation: false,
         encoder_high_profile: capabilities.encoder_high_profile,
         encoder_10_bits: capabilities.encoder_10_bits,
         encoder_av1: capabilities.encoder_av1,
@@ -726,6 +727,7 @@ pub extern "C" fn alvr_start_stream_opengl(config: AlvrStreamConfig) {
         swapchain_textures,
         SDR_FORMAT_GL,
         foveated_encoding,
+        false,
         true,
         false, // TODO: limited range fix config
         1.0,   // TODO: encoding gamma config

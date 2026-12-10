@@ -33,8 +33,9 @@ use alvr_packets::{
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_packets::{VIDEO_SLICE_STREAM_ID_BASE, VIDEO_SLICE_TELEMETRY_STREAM_ID};
 use alvr_session::{
-    BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
-    SocketTransport, SteamvrHmdInitConfig,
+    AlvrFfrConfig, BodyTrackingSinkConfig, CodecType, ControllersEmulationMode,
+    FoveatedEncodingAlgorithm, FrameSize, H264Profile, Settings, SocketTransport,
+    SteamvrHmdInitConfig,
 };
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_session::{SliceStreamAssemblyPolicy, SliceStreamLayoutMode};
@@ -311,6 +312,7 @@ fn negotiate_slice_stream_config(
     streaming_caps: &alvr_packets::VideoStreamingCapabilities,
     transcoding_view_resolution: UVec2,
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    nonlinear_foveation: bool,
     codec: CodecType,
     enable_hdr: bool,
 ) -> Option<SliceStreamConfig> {
@@ -472,9 +474,12 @@ fn negotiate_slice_stream_config(
     } else {
         SliceColorSpace::Bt709Full
     };
+    // Carried-over slices can have been encoded with a different gaze mapping.
     let assembly_policy = match slice_settings.assembly_policy {
-        SliceStreamAssemblyPolicy::StrictAtomic => SliceAssemblyPolicy::StrictAtomic,
-        SliceStreamAssemblyPolicy::PartialCarryover => SliceAssemblyPolicy::PartialCarryover,
+        SliceStreamAssemblyPolicy::PartialCarryover if !nonlinear_foveation => {
+            SliceAssemblyPolicy::PartialCarryover
+        }
+        _ => SliceAssemblyPolicy::StrictAtomic,
     };
 
     let cfg = SliceStreamConfig {
@@ -519,6 +524,86 @@ impl Drop for StreamingGuard {
     fn drop(&mut self) {
         self.0.set(false);
     }
+}
+
+fn negotiate_foveated_encoding(
+    settings: &Settings,
+    capabilities: &alvr_packets::VideoStreamingCapabilities,
+    view_resolution: UVec2,
+    supports_nonlinear_foveation: bool,
+) -> (Option<AlvrFoveatedEncodingParams>, bool) {
+    let Some(config) = settings.video.foveated_encoding.as_option() else {
+        return (None, false);
+    };
+    if !capabilities.foveated_encoding && !config.force_enable {
+        warn!("Foveated encoding is not supported by the client.");
+        return (None, false);
+    }
+
+    let fallback;
+    let ffr = match &config.algorithm {
+        FoveatedEncodingAlgorithm::AlvrFfr(config) => config,
+        FoveatedEncodingAlgorithm::Nonlinear(config) => {
+            if supports_nonlinear_foveation
+                && capabilities.ext().is_ok_and(|ext| ext.nonlinear_foveation)
+            {
+                let source = view_resolution.to_array();
+                let encoded_view_resolution = std::array::from_fn(|axis| {
+                    alvr_slice_stream::foveation::encoded_extent(
+                        source[axis],
+                        config.encoded_scale[axis],
+                    )
+                });
+                let center = config.center_shift.map(|value| value.clamp(-1.0, 1.0));
+                return (
+                    Some(AlvrFoveatedEncodingParams {
+                        encoded_view_resolution,
+                        view_ratio: std::array::from_fn(|axis| {
+                            encoded_view_resolution[axis] as f32 / source[axis] as f32
+                        }),
+                        center_size: [0.0; 2],
+                        center_shifts: [center, [-center[0], center[1]]],
+                        edge_ratio: [1.0; 2],
+                    }),
+                    true,
+                );
+            }
+            warn!(
+                "Experimental nonlinear foveation is unavailable for this connection. Using ALVR FFR."
+            );
+            fallback = AlvrFfrConfig::default();
+            &fallback
+        }
+    };
+
+    let mut params = AlvrFoveatedEncodingParams {
+        edge_ratio: ffr.edge_ratio,
+        ..Default::default()
+    };
+    for (axis, resolution) in view_resolution.to_array().into_iter().enumerate() {
+        let resolution = resolution as f32;
+        let edge_ratio = ffr.edge_ratio[axis];
+        let edge_size = resolution - ffr.center_size[axis] * resolution;
+
+        // Preserve the existing C++ encoder's operation order and double intermediates.
+        let center_size = (1.0
+            - (edge_size as f64 / (edge_ratio as f64 * 2.0)).ceil()
+                * (edge_ratio as f64 * 2.0)
+                / resolution as f64) as f32;
+        let edge_size = resolution - center_size * resolution;
+        let center_shift = align_foveation_center_shift(ffr.center_shift[axis], edge_size, edge_ratio);
+        let scale = (center_size as f64 + (1.0 - center_size as f64) / edge_ratio as f64) as f32;
+        let optimized_resolution = scale * resolution;
+        let encoded_resolution = (optimized_resolution / 32.0).ceil() as u32 * 32;
+
+        params.encoded_view_resolution[axis] = encoded_resolution;
+        params.view_ratio[axis] = optimized_resolution / encoded_resolution as f32;
+        params.center_size[axis] = center_size;
+        params.center_shifts[0][axis] = center_shift;
+        params.center_shifts[1][axis] = center_shift;
+    }
+
+    (Some(params), false)
 }
 
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
@@ -592,27 +677,13 @@ pub fn compute_restart_settings_hash(
         .map(|c| c.sources.meta.prefer_full_body)
         .unwrap_or(false);
 
-    let mut foveation_eye_tracking = false;
-    let mut foveation_center_size_x = 0.0_f32;
-    let mut foveation_center_size_y = 0.0_f32;
-    let mut foveation_center_shift_x = 0.0_f32;
-    let mut foveation_center_shift_y = 0.0_f32;
-    let mut foveation_edge_ratio_x = 0.0_f32;
-    let mut foveation_edge_ratio_y = 0.0_f32;
-    let enable_foveated_encoding =
-        if let Switch::Enabled(config) = &settings.video.foveated_encoding {
-            foveation_eye_tracking = settings
-                .headset
-                .face_tracking
-                .as_option()
-                .is_some_and(|config| config.sink.eye_tracked_foveated_encoding);
-            [foveation_center_size_x, foveation_center_size_y] = config.center_size;
-            [foveation_center_shift_x, foveation_center_shift_y] = config.center_shift;
-            [foveation_edge_ratio_x, foveation_edge_ratio_y] = config.edge_ratio;
-            true
-        } else {
-            false
-        };
+    let foveation = settings.video.foveated_encoding.as_option();
+    let foveation_eye_tracking = foveation.is_some()
+        && settings
+            .headset
+            .face_tracking
+            .as_option()
+            .is_some_and(|config| config.sink.eye_tracked_foveated_encoding);
 
     let mut brightness = 0.0_f32;
     let mut contrast = 0.0_f32;
@@ -692,14 +763,29 @@ pub fn compute_restart_settings_hash(
     nvenc.enable_split_frame_encoding.hash(&mut h);
     nvenc.enable_unidirectional_b.hash(&mut h);
     // Foveated encoding
-    enable_foveated_encoding.hash(&mut h);
+    foveation.is_some().hash(&mut h);
     foveation_eye_tracking.hash(&mut h);
-    foveation_center_size_x.to_bits().hash(&mut h);
-    foveation_center_size_y.to_bits().hash(&mut h);
-    foveation_center_shift_x.to_bits().hash(&mut h);
-    foveation_center_shift_y.to_bits().hash(&mut h);
-    foveation_edge_ratio_x.to_bits().hash(&mut h);
-    foveation_edge_ratio_y.to_bits().hash(&mut h);
+    match foveation.map(|config| &config.algorithm) {
+        Some(FoveatedEncodingAlgorithm::AlvrFfr(config)) => {
+            for value in [config.center_size, config.center_shift, config.edge_ratio]
+                .into_iter()
+                .flatten()
+            {
+                value.to_bits().hash(&mut h);
+            }
+        }
+        Some(FoveatedEncodingAlgorithm::Nonlinear(config)) => {
+            "nonlinear".hash(&mut h);
+            for value in [config.encoded_scale, config.center_shift].into_iter().flatten() {
+                value.to_bits().hash(&mut h);
+            }
+        }
+        None => {
+            for _ in 0..6 {
+                0_u32.hash(&mut h);
+            }
+        }
+    }
     // Color correction
     enable_color_correction.hash(&mut h);
     brightness.to_bits().hash(&mut h);
@@ -1355,69 +1441,12 @@ fn connection_pipeline(
         warn!("Chosen refresh rate not supported. Using {fps}Hz");
     }
 
-    let foveated_encoding = if let Switch::Enabled(config) =
-        &initial_settings.video.foveated_encoding
-    {
-        if streaming_caps.foveated_encoding || config.force_enable {
-            let mut params = AlvrFoveatedEncodingParams {
-                edge_ratio: config.edge_ratio,
-                ..Default::default()
-            };
-
-            for (axis, resolution) in transcoding_view_resolution
-                .to_array()
-                .into_iter()
-                .enumerate()
-            {
-                let resolution = resolution as f32;
-                // # Safety: `axis` comes from a two-element resolution array, and each
-                // configuration array also contains exactly two axes.
-                let (center_size, center_shift, edge_ratio) = (
-                    config.center_size[axis],
-                    config.center_shift[axis],
-                    config.edge_ratio[axis],
-                );
-                let edge_size = resolution - center_size * resolution;
-
-                // Preserve the existing C++ encoder's operation order and double intermediates.
-                let center_size = (1.0
-                    - (edge_size as f64 / (edge_ratio as f64 * 2.0)).ceil()
-                        * (edge_ratio as f64 * 2.0)
-                        / resolution as f64) as f32;
-                let edge_size = resolution - center_size * resolution;
-                let center_shift =
-                    align_foveation_center_shift(center_shift, edge_size, edge_ratio);
-
-                let scale =
-                    (center_size as f64 + (1.0 - center_size as f64) / edge_ratio as f64) as f32;
-                let optimized_resolution = scale * resolution;
-                let encoded_resolution = (optimized_resolution / 32.0).ceil() as u32 * 32;
-
-                // # Safety: `axis` is 0 or 1; all output axis arrays and the eye array have length 2.
-                (
-                    params.encoded_view_resolution[axis],
-                    params.view_ratio[axis],
-                    params.center_size[axis],
-                    params.center_shifts[0][axis],
-                    params.center_shifts[1][axis],
-                ) = (
-                    encoded_resolution,
-                    optimized_resolution / encoded_resolution as f32,
-                    center_size,
-                    center_shift,
-                    center_shift,
-                );
-            }
-
-            Some(params)
-        } else {
-            warn!("Foveated encoding is not supported by the client.");
-
-            None
-        }
-    } else {
-        None
-    };
+    let (foveated_encoding, nonlinear_foveation) = negotiate_foveated_encoding(
+        &initial_settings,
+        &streaming_caps,
+        transcoding_view_resolution,
+        ctx.supports_nonlinear_foveation,
+    );
 
     let encoder_profile = if initial_settings.video.encoder_config.h264_profile == H264Profile::High
     {
@@ -1525,6 +1554,7 @@ fn connection_pipeline(
             &streaming_caps,
             transcoding_view_resolution,
             foveated_encoding,
+            nonlinear_foveation,
             codec,
             enable_hdr,
         )
@@ -1543,6 +1573,7 @@ fn connection_pipeline(
             ext_str: String::new(),
         }
         .with_ext(NegotiatedStreamingConfigExt {
+            nonlinear_foveation,
             #[cfg(feature = "slice-stream-gpl")]
             slice_stream: negotiated_slice_stream.clone(),
         }),
@@ -2688,6 +2719,7 @@ fn connection_pipeline(
                 emulated_headset_view_resolution,
                 refresh_rate: fps as _,
                 foveated_encoding,
+                nonlinear_foveation,
                 codec,
                 h264_profile: encoder_profile,
                 use_10bit_encoder: enable_10_bits_encoding,
@@ -2821,6 +2853,65 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "slice-stream-gpl",
+    any(target_os = "windows", target_os = "linux")
+))]
+mod foveation_tests {
+    use super::*;
+    use alvr_packets::{VideoStreamingCapabilities, VideoStreamingCapabilitiesExt};
+    use alvr_session::NonlinearFoveationConfig;
+
+    #[test]
+    fn nonlinear_foveation_requires_capability_and_preserves_legacy_fallback() {
+        let resolution = UVec2::new(1920, 1600);
+        let capabilities = VideoStreamingCapabilities {
+            default_view_resolution: resolution,
+            max_view_resolution: resolution,
+            refresh_rates: vec![90.0],
+            microphone_sample_rate: 48000,
+            foveated_encoding: true,
+            encoder_high_profile: false,
+            encoder_10_bits: false,
+            encoder_av1: false,
+            prefer_10bit: false,
+            preferred_encoding_gamma: 1.0,
+            prefer_hdr: false,
+            ext_str: "{}".into(),
+        };
+        let mut settings = alvr_session::SessionConfig::default().to_settings();
+        let legacy = negotiate_foveated_encoding(&settings, &capabilities, resolution, true);
+        let Switch::Enabled(config) = &mut settings.video.foveated_encoding else {
+            panic!("Expected default foveated encoding to be enabled");
+        };
+        config.algorithm = FoveatedEncodingAlgorithm::Nonlinear(NonlinearFoveationConfig {
+            encoded_scale: [0.6, 1.0],
+            center_shift: [0.25, -0.5],
+        });
+        assert_eq!(
+            negotiate_foveated_encoding(&settings, &capabilities, resolution, true),
+            legacy
+        );
+
+        let capabilities = capabilities.with_ext(VideoStreamingCapabilitiesExt {
+            nonlinear_foveation: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            negotiate_foveated_encoding(&settings, &capabilities, resolution, false),
+            legacy
+        );
+        let (params, nonlinear) =
+            negotiate_foveated_encoding(&settings, &capabilities, resolution, true);
+        let params = params.unwrap();
+        assert!(nonlinear);
+        assert_eq!(params.encoded_view_resolution, [1152, 1600]);
+        assert_eq!(params.view_ratio, [0.6, 1.0]);
+        assert_eq!(params.center_shifts, [[0.25, -0.5], [-0.25, -0.5]]);
+    }
 }
 
 #[cfg(test)]

@@ -208,6 +208,11 @@ unsigned int FFR_SHADER_COMP_SPV_LEN;
 const unsigned char* RGBTOYUV420_SHADER_COMP_SPV_PTR;
 unsigned int RGBTOYUV420_SHADER_COMP_SPV_LEN;
 
+#ifdef ALVR_SLICE_STREAM_GPL
+const unsigned char* NONLINEAR_FOVEATION_SHADER_PTR;
+unsigned int NONLINEAR_FOVEATION_SHADER_LEN;
+#endif
+
 const char* g_sessionPath;
 const char* g_driverRootDir;
 

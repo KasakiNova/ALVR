@@ -32,6 +32,8 @@ pub use alvr_slice_stream::{VIDEO_SLICE_STREAM_ID_BASE, VIDEO_SLICE_TELEMETRY_ST
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct VideoStreamingCapabilitiesExt {
+    #[serde(default)]
+    pub nonlinear_foveation: bool,
     #[cfg(feature = "slice-stream-gpl")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_stream: Option<alvr_slice_stream::SliceClientCapabilities>,
@@ -63,6 +65,7 @@ impl VideoStreamingCapabilities {
 
     pub fn ext(&self) -> Result<VideoStreamingCapabilitiesExt> {
         let ext_json = json::from_str::<json::Value>(&self.ext_str)?;
+        let nonlinear_foveation = ext_json["nonlinear_foveation"].as_bool().unwrap_or(false);
 
         #[cfg(feature = "slice-stream-gpl")]
         {
@@ -71,13 +74,15 @@ impl VideoStreamingCapabilities {
                 .filter(|v| !v.is_null())
                 .map(|v| json::from_value(v.clone()))
                 .transpose()?;
-            Ok(VideoStreamingCapabilitiesExt { slice_stream })
+            Ok(VideoStreamingCapabilitiesExt {
+                nonlinear_foveation,
+                slice_stream,
+            })
         }
 
         #[cfg(not(feature = "slice-stream-gpl"))]
         {
-            let _ = ext_json;
-            Ok(VideoStreamingCapabilitiesExt {})
+            Ok(VideoStreamingCapabilitiesExt { nonlinear_foveation })
         }
     }
 }
@@ -98,6 +103,8 @@ pub enum ClientConnectionResult {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct NegotiatedStreamingConfigExt {
+    #[serde(default)]
+    pub nonlinear_foveation: bool,
     #[cfg(feature = "slice-stream-gpl")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_stream: Option<alvr_slice_stream::SliceStreamConfig>,
@@ -124,6 +131,7 @@ impl ClientNegotiatedStreamingConfig {
 
     pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
         let ext_json = json::from_str::<json::Value>(&self.ext_str)?;
+        let nonlinear_foveation = ext_json["nonlinear_foveation"].as_bool().unwrap_or(false);
 
         #[cfg(feature = "slice-stream-gpl")]
         {
@@ -132,13 +140,15 @@ impl ClientNegotiatedStreamingConfig {
                 .filter(|v| !v.is_null())
                 .map(|v| json::from_value(v.clone()))
                 .transpose()?;
-            Ok(NegotiatedStreamingConfigExt { slice_stream })
+            Ok(NegotiatedStreamingConfigExt {
+                nonlinear_foveation,
+                slice_stream,
+            })
         }
 
         #[cfg(not(feature = "slice-stream-gpl"))]
         {
-            let _ = ext_json;
-            Ok(NegotiatedStreamingConfigExt {})
+            Ok(NegotiatedStreamingConfigExt { nonlinear_foveation })
         }
     }
 }

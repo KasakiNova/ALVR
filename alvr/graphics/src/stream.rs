@@ -15,9 +15,9 @@ use wgpu::{
     BufferDescriptor, BufferUsages, Color, ColorTargetState, ColorWrites, FragmentState, LoadOp,
     PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology,
     RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderStages, StoreOp,
-    TextureSampleType, TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
-    include_wgsl,
+    RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
+    ShaderSource, ShaderStages, StoreOp, TextureSampleType, TextureView, TextureViewDescriptor,
+    TextureViewDimension, VertexState,
 };
 
 const FLOAT_SIZE: u32 = mem::size_of::<f32>() as u32;
@@ -59,6 +59,7 @@ pub struct StreamRenderer {
     pipeline: RenderPipeline,
     views_objects: [ViewObjects; 2],
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    nonlinear_foveation: bool,
     foveation_buffer: Buffer,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
 }
@@ -73,6 +74,7 @@ impl StreamRenderer {
         swapchain_textures: [Vec<u32>; 2],
         target_format: u32,
         foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+        nonlinear_foveation: bool,
         enable_srgb_correction: bool,
         fix_limited_range: bool,
         encoding_gamma: f32,
@@ -114,7 +116,19 @@ impl StreamRenderer {
             ],
         });
 
-        let shader_module = device.create_shader_module(include_wgsl!("../resources/stream.wgsl"));
+        let shader_source = concat!(
+            include_str!("../resources/stream.wgsl"),
+            "\n",
+            include_str!("../../../alvr-modules/shaders/nonlinear_foveation.wgsl"),
+        );
+        let shader_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("stream"),
+            source: ShaderSource::Wgsl(shader_source.into()),
+        });
+
+        let nonlinear_foveation = cfg!(feature = "slice-stream-gpl")
+            && nonlinear_foveation
+            && foveated_encoding.is_some();
 
         let mut constants = vec![];
 
@@ -127,7 +141,11 @@ impl StreamRenderer {
             if let Some(config) = &foveated_encoding {
                 (
                     UVec2::from_array(config.encoded_view_resolution),
-                    foveated_encoding_data(config, config.center_shifts.map(Vec2::from_array)),
+                    foveated_encoding_data(
+                        config,
+                        config.center_shifts.map(Vec2::from_array),
+                        nonlinear_foveation,
+                    ),
                 )
             } else {
                 (
@@ -137,6 +155,7 @@ impl StreamRenderer {
             };
 
         constants.push(("ENABLE_FFE", foveated_encoding.is_some().into()));
+        constants.push(("ENABLE_NONLINEAR_FOVEATION", nonlinear_foveation.into()));
 
         let foveation_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("stream foveation uniforms"),
@@ -280,6 +299,7 @@ impl StreamRenderer {
             pipeline,
             views_objects: view_objects.try_into().unwrap(),
             foveated_encoding,
+            nonlinear_foveation,
             foveation_buffer,
             last_foveation_center_shifts: Cell::new(None),
         }
@@ -339,7 +359,7 @@ impl StreamRenderer {
         {
             let center_shifts = foveation_center_shifts
                 .unwrap_or_else(|| config.center_shifts.map(Vec2::from_array));
-            let uniforms = foveated_encoding_data(config, center_shifts);
+            let uniforms = foveated_encoding_data(config, center_shifts, self.nonlinear_foveation);
             self.context.queue.write_buffer(
                 &self.foveation_buffer,
                 0,
@@ -512,6 +532,7 @@ fn set_passthrough_immediates(render_pass: &mut RenderPass, config: Option<&Pass
 fn foveated_encoding_data(
     config: &AlvrFoveatedEncodingParams,
     center_shifts: [Vec2; 2],
+    nonlinear: bool,
 ) -> [Vec4; FOVEATION_UNIFORM_VEC4_COUNT] {
     let center_size_aligned = Vec2::from_array(config.center_size);
     let edge_ratio = Vec2::from_array(config.edge_ratio);
@@ -535,6 +556,15 @@ fn foveated_encoding_data(
         .iter_mut()
         .zip(center_shifts)
     {
+        if nonlinear {
+            let [x, y] = center_shift.clamp(-Vec2::ONE, Vec2::ONE).to_array();
+            let (ax, bx) = alvr_slice_stream::foveation::coefficients(config.view_ratio[0], x);
+            let (ay, by) = alvr_slice_stream::foveation::coefficients(config.view_ratio[1], y);
+            uniforms[0] = Vec4::new(ax, ay, bx, by);
+            uniforms[1] = Vec4::new(x, y, 0.0, 0.0);
+            continue;
+        }
+
         let c1 = (edge_ratio - 1.) * c0 * (center_shift + 1.) / edge_ratio;
         let lo_bound = c0 * (center_shift + 1.);
         let hi_bound = c0 * (center_shift - 1.) + 1.;

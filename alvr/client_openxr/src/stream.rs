@@ -47,6 +47,7 @@ pub struct ParsedStreamConfig {
     pub enable_hdr: bool,
     pub passthrough: Option<PassthroughMode>,
     pub foveated_encoding_config: Option<AlvrFoveatedEncodingParams>,
+    pub nonlinear_foveation: bool,
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
     pub upscaling: Option<UpscalingConfig>,
@@ -61,11 +62,12 @@ pub struct ParsedStreamConfig {
 
 impl ParsedStreamConfig {
     pub fn new(config: &ClientStreamConfig) -> Self {
+        let negotiated_ext = config.negotiated_config.ext().ok();
+        let nonlinear_foveation = negotiated_ext
+            .as_ref()
+            .is_some_and(|ext| ext.nonlinear_foveation);
         #[cfg(feature = "slice-stream-gpl")]
-        let slice_config = config
-            .negotiated_config
-            .ext()
-            .ok()
+        let slice_config = negotiated_ext
             .and_then(|ext| ext.slice_stream)
             .filter(|cfg| cfg.validate().is_ok());
 
@@ -76,6 +78,7 @@ impl ParsedStreamConfig {
             enable_hdr: config.negotiated_config.enable_hdr,
             passthrough: config.settings.video.passthrough.as_option().cloned(),
             foveated_encoding_config: config.negotiated_config.foveated_encoding,
+            nonlinear_foveation,
             clientside_foveation_config: config
                 .settings
                 .video
@@ -206,6 +209,7 @@ impl StreamContext {
             ],
             format,
             config.foveated_encoding_config,
+            config.nonlinear_foveation,
             !((core_ctx.platform().is_pico()
                 || (core_ctx.platform() == Platform::SamsungGalaxyXR))
                 && config.enable_hdr),

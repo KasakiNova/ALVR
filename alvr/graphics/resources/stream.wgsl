@@ -24,6 +24,7 @@ override UPSCALE_EDGE_THRESHOLD: f32 = 4.0/255.0;
 override UPSCALE_EDGE_SHARPNESS: f32 = 2.0;
 
 override ENABLE_FFE: bool = false;
+override ENABLE_NONLINEAR_FOVEATION: bool = false;
 
 @group(0) @binding(0) var stream_texture: texture_2d<f32>;
 @group(0) @binding(1) var stream_sampler: sampler;
@@ -61,7 +62,25 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     var corrected_uv = uv;
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
-    if ENABLE_FFE {
+    if ENABLE_NONLINEAR_FOVEATION {
+        let scale = foveation.view_ratio_edge_ratio.xy;
+        let eye = foveation.eyes[imm.view_idx];
+        // Nonlinear mode reuses the first two per-eye vectors for curve coefficients and center.
+        let curvature = eye.c1_c2.xy;
+        let offset = eye.c1_c2.zw;
+        let center = eye.lo_hi_bound.xy;
+        if imm.view_idx == 1 {
+            corrected_uv.x = 1.0 - corrected_uv.x;
+        }
+        if ENABLE_UPSCALING {
+            let footprint = nonlinear_foveation_step(corrected_uv, curvature, scale, center);
+            upscale_source_resolution = footprint.x * footprint.y;
+        }
+        corrected_uv = nonlinear_foveation_uv(corrected_uv, scale, curvature, offset, center);
+        if imm.view_idx == 1 {
+            corrected_uv.x = 1.0 - corrected_uv.x;
+        }
+    } else if ENABLE_FFE {
         let view_size_ratio = foveation.view_ratio_edge_ratio.xy;
         let edge_ratio = foveation.view_ratio_edge_ratio.zw;
         let eye = foveation.eyes[imm.view_idx];

@@ -98,12 +98,20 @@ struct FfiFoveatedEncodingParams {
     float centerSize[2];
     float centerShifts[2][2];
     float edgeRatio[2];
+    bool nonlinear;
 };
 
 struct FfiFoveationCenters {
     bool valid;
     float centerShifts[2][2];
 };
+
+#ifdef ALVR_SLICE_STREAM_GPL
+struct FfiNonlinearFoveationCurvatures {
+    float left[2];
+    float right[2];
+};
+#endif
 
 struct Settings {
     int m_refreshRate;
@@ -203,6 +211,11 @@ extern "C" unsigned int FFR_SHADER_COMP_SPV_LEN;
 extern "C" const unsigned char* RGBTOYUV420_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int RGBTOYUV420_SHADER_COMP_SPV_LEN;
 
+#ifdef ALVR_SLICE_STREAM_GPL
+extern "C" const unsigned char* NONLINEAR_FOVEATION_SHADER_PTR;
+extern "C" unsigned int NONLINEAR_FOVEATION_SHADER_LEN;
+#endif
+
 extern "C" const char* g_sessionPath;
 extern "C" const char* g_driverRootDir;
 
@@ -225,6 +238,11 @@ extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long lo
 extern "C" void ReportEncoderFailure();
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
+#ifdef ALVR_SLICE_STREAM_GPL
+extern "C" FfiNonlinearFoveationCurvatures GetNonlinearFoveationCurvatures(
+    float scaleX, float scaleY, float leftX, float leftY, float rightX, float rightY
+);
+#endif
 extern "C" void ReportEncoderFoveationCenters(
     unsigned long long targetTimestampNs, float leftX, float leftY, float rightX, float rightY
 );

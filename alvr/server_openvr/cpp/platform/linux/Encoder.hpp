@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -82,6 +83,17 @@ inline auto makeFoveation(Settings const& settings) {
         .width = params.encodedViewResolution[0] * 2,
         .height = params.encodedViewResolution[1],
     };
+
+#ifdef ALVR_SLICE_STREAM_GPL
+    if (params.nonlinear) {
+        auto info = makeSpecs(params.viewRatio[0], params.viewRatio[1]);
+        info.shaderData.assign(
+            NONLINEAR_FOVEATION_SHADER_PTR,
+            NONLINEAR_FOVEATION_SHADER_PTR + NONLINEAR_FOVEATION_SHADER_LEN
+        );
+        return std::tuple(info, outSize);
+    }
+#endif
 
     // The order of this needs to be kept in sync with the shader!
     // clang-format off
@@ -369,6 +381,20 @@ private:
         shifts.left[1] = centers[0][1];
         shifts.right[0] = centers[1][0];
         shifts.right[1] = centers[1][1];
+
+#ifdef ALVR_SLICE_STREAM_GPL
+        auto const& params = settings->m_foveatedEncoding;
+        if (params.nonlinear) {
+            auto curves = GetNonlinearFoveationCurvatures(
+                params.viewRatio[0], params.viewRatio[1], shifts.left[0], shifts.left[1],
+                shifts.right[0], shifts.right[1]
+            );
+            // The shader uses mat3(rotation); its unused fourth column fits both curves.
+            auto& rotation = renderer.get().warpParams.rotation;
+            std::copy_n(curves.left, 2, rotation + 12);
+            std::copy_n(curves.right, 2, rotation + 14);
+        }
+#endif
 
         ReportEncoderFoveationCenters(
             targetTimestampNs, shifts.left[0], shifts.left[1], shifts.right[0], shifts.right[1]

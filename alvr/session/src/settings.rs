@@ -472,10 +472,7 @@ pub struct ClientsideFoveationConfig {
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 #[schema(collapsible)]
-pub struct FoveatedEncodingConfig {
-    #[schema(strings(help = "Force enable on smartphone clients"))]
-    pub force_enable: bool,
-
+pub struct AlvrFfrConfig {
     #[schema(strings(
         display_name = "Center region size",
         help = "Width and height, in X/Y order"
@@ -496,6 +493,64 @@ pub struct FoveatedEncodingConfig {
     #[schema(gui(slider(min = 1.0, max = 10.0, step = 1.0)))]
     #[schema(flag = "steamvr-restart")]
     pub edge_ratio: [f32; 2],
+}
+
+impl Default for AlvrFfrConfig {
+    fn default() -> Self {
+        Self {
+            center_size: [0.45, 0.4],
+            center_shift: [0.4, 0.1],
+            edge_ratio: [4., 5.],
+        }
+    }
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct NonlinearFoveationConfig {
+    #[schema(strings(
+        display_name = "Encoded scale",
+        help = "Encoded width and height as fractions of the source, in X/Y order. 1.0 keeps every pixel on that axis. Lower values reduce the encoder and decoder pixel load and soften peripheral detail. You can tune bitrate separately."
+    ))]
+    #[schema(gui(slider(min = 0.25, max = 1.0, step = 0.01)))]
+    #[schema(flag = "steamvr-restart")]
+    pub encoded_scale: [f32; 2],
+
+    #[schema(strings(
+        display_name = "Center shift",
+        help = "Fixed center in X/Y order. Positive values move it right and down. Eye tracking supplies the center when available."
+    ))]
+    #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.01)))]
+    #[schema(flag = "steamvr-restart")]
+    pub center_shift: [f32; 2],
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub enum FoveatedEncodingAlgorithm {
+    #[schema(strings(
+        display_name = "ALVR FFR",
+        help = "Classic ALVR foveated encoding: a sharp center region with progressively compressed edges. Parameters match the legacy center-size and edge-ratio formula. Changing these values requires restarting SteamVR."
+    ))]
+    AlvrFfr(AlvrFfrConfig),
+    #[schema(strings(
+        display_name = "WiVRn continuous nonlinear (experimental)",
+        help = "Uses a tangent-based mapping to vary pixel density on each axis. Full pixel density is retained at the gaze center."
+    ))]
+    Nonlinear(NonlinearFoveationConfig),
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct FoveatedEncodingConfig {
+    #[schema(strings(help = "Force enable on smartphone clients"))]
+    pub force_enable: bool,
+
+    #[schema(strings(
+        display_name = "Encoding algorithm",
+        help = "ALVR FFR uses a full-density center region with compressed edges.\nWiVRn continuous nonlinear is experimental. Pixel density changes gradually along each axis, which can smooth the transition toward the edges at additional GPU cost. The horizontal and vertical scales control the encoded resolution.\nThe experimental mode requires a supporting client and uses complete frames in multi-slice sessions. Older clients that support foveated encoding use the default ALVR FFR settings. Switching algorithms requires restarting SteamVR."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub algorithm: FoveatedEncodingAlgorithm,
 }
 
 #[repr(C)]
@@ -814,7 +869,7 @@ pub struct VideoConfig {
 
     #[schema(strings(
         notice = r"Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.
-If you want to reduce the amount of pixelation on the edges, increase the center region width and height.
+For sharper edges, increase the ALVR FFR center size or the experimental mode's encoded scale.
 For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked foveated encoding."
     ))]
     #[schema(flag = "steamvr-restart")]
@@ -1852,6 +1907,7 @@ pub fn session_settings_default() -> SettingsDefault {
         send_size_bytes: socket_buffer.clone(),
         recv_size_bytes: socket_buffer,
     };
+    let alvr_ffr = AlvrFfrConfig::default();
 
     SettingsDefault {
         video: VideoConfigDefault {
@@ -2071,17 +2127,34 @@ pub fn session_settings_default() -> SettingsDefault {
                 content: FoveatedEncodingConfigDefault {
                     gui_collapsed: true,
                     force_enable: false,
-                    center_size: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [0.45, 0.4],
-                    },
-                    center_shift: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [0.4, 0.1],
-                    },
-                    edge_ratio: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [4., 5.],
+                    algorithm: FoveatedEncodingAlgorithmDefault {
+                        AlvrFfr: AlvrFfrConfigDefault {
+                            gui_collapsed: true,
+                            center_size: ArrayDefault {
+                                gui_collapsed: false,
+                                content: alvr_ffr.center_size,
+                            },
+                            center_shift: ArrayDefault {
+                                gui_collapsed: false,
+                                content: alvr_ffr.center_shift,
+                            },
+                            edge_ratio: ArrayDefault {
+                                gui_collapsed: false,
+                                content: alvr_ffr.edge_ratio,
+                            },
+                        },
+                        Nonlinear: NonlinearFoveationConfigDefault {
+                            gui_collapsed: true,
+                            encoded_scale: ArrayDefault {
+                                gui_collapsed: false,
+                                content: [0.60, 0.52],
+                            },
+                            center_shift: ArrayDefault {
+                                gui_collapsed: false,
+                                content: [0.0, 0.0],
+                            },
+                        },
+                        variant: FoveatedEncodingAlgorithmDefaultVariant::AlvrFfr,
                     },
                 },
             },

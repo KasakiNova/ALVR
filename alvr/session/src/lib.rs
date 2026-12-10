@@ -111,6 +111,21 @@ impl SessionConfig {
             });
         }
 
+        // Legacy fixed-foveation parameters moved into the ALVR FFR algorithm variant.
+        if let Some(foveated_encoding) =
+            json_value.pointer_mut("/session_settings/video/foveated_encoding/content")
+            && foveated_encoding.get("algorithm").is_none()
+            && let Some(content) = foveated_encoding.as_object_mut()
+        {
+            let mut algorithm = json::json!({ "variant": "AlvrFfr", "AlvrFfr": {} });
+            for field in ["center_size", "center_shift", "edge_ratio"] {
+                if let Some(value) = content.remove(field) {
+                    algorithm["AlvrFfr"][field] = value;
+                }
+            }
+            content.insert("algorithm".into(), algorithm);
+        }
+
         // Note: unwrap is safe because current session is expected to serialize correctly
         let old_session_json = json::to_value(self.clone()).unwrap();
         let old_session_fields = old_session_json.as_object().unwrap();
@@ -788,6 +803,30 @@ mod tests {
                 .is_some_and(|h| h.contains("USB NCM direct networking"))
         );
 
+        for (path, expected_name) in [
+            ("video.foveated_encoding.algorithm", "Encoding algorithm"),
+            ("video.foveated_encoding.algorithm.AlvrFfr", "ALVR FFR"),
+            (
+                "video.foveated_encoding.algorithm.Nonlinear",
+                "WiVRn continuous nonlinear (experimental)",
+            ),
+            (
+                "video.foveated_encoding.algorithm.Nonlinear.encoded_scale",
+                "Encoded scale",
+            ),
+        ] {
+            let (strings, _) = find_entry(&schema, path);
+            assert_eq!(
+                strings.get("display_name").map(String::as_str),
+                Some(expected_name),
+                "unexpected En display_name at `{path}`"
+            );
+            assert!(
+                strings.get("help").is_some_and(|h| !h.trim().is_empty()),
+                "missing En help at `{path}`"
+            );
+        }
+
         let (_, Some(SchemaNode::Number { suffix, .. })) =
             find_entry(&schema, "video.max_buffering_frames")
         else {
@@ -911,6 +950,20 @@ mod tests {
             ("extra.logging.debug_groups.decoder", "解码器"),
             ("video.color_correction.sharpening", "锐化"),
             ("video.clientside_post_processing.sharpening", "锐化"),
+            ("video.foveated_encoding.algorithm", "注视点编码算法"),
+            ("video.foveated_encoding.algorithm.AlvrFfr", "ALVR FFR"),
+            (
+                "video.foveated_encoding.algorithm.AlvrFfr.center_size",
+                "中心区域大小",
+            ),
+            (
+                "video.foveated_encoding.algorithm.Nonlinear",
+                "WiVRn 连续非线性（实验性）",
+            ),
+            (
+                "video.foveated_encoding.algorithm.Nonlinear.encoded_scale",
+                "编码缩放",
+            ),
             ("headset.controllers.hand_tracking_interaction", "手势交互"),
             (
                 "headset.controllers.hand_tracking_interaction.only_touch",
@@ -970,6 +1023,18 @@ mod tests {
                 .get("help")
                 .is_some_and(|h| h.contains("USB NCM 网络直连"))
         );
+
+        for path in [
+            "video.foveated_encoding.algorithm.AlvrFfr",
+            "video.foveated_encoding.algorithm.Nonlinear",
+            "video.foveated_encoding.algorithm.Nonlinear.encoded_scale",
+        ] {
+            let (strings, _) = find_entry(&schema, path);
+            assert!(
+                strings.get("help").is_some_and(|h| !h.trim().is_empty()),
+                "missing ZhCn help at `{path}`"
+            );
+        }
 
         for path in [
             "video.max_buffering_frames",
@@ -1114,5 +1179,37 @@ mod tests {
         let nvenc_overridden = overridden.to_settings().video.encoder_config.nvenc;
         assert!(!nvenc_overridden.enable_split_frame_encoding);
         assert!(nvenc_overridden.enable_unidirectional_b);
+    }
+
+    #[test]
+    fn test_session_migration_legacy_foveation_parameters() {
+        let mut legacy_json = json::to_value(SessionConfig::default()).unwrap();
+        let content = &mut legacy_json["session_settings"]["video"]["foveated_encoding"]["content"];
+        content.as_object_mut().unwrap().remove("algorithm");
+        content["center_size"]["content"] = json::json!([0.5, 0.6]);
+        content["center_shift"]["content"] = json::json!([-0.2, 0.3]);
+        content["edge_ratio"]["content"] = json::json!([3.0, 6.0]);
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&legacy_json).unwrap();
+
+        let algorithm = &session.session_settings.video.foveated_encoding.content.algorithm;
+        assert!(matches!(
+            algorithm.variant,
+            FoveatedEncodingAlgorithmDefaultVariant::AlvrFfr
+        ));
+        assert_eq!(algorithm.AlvrFfr.center_size.content, [0.5, 0.6]);
+        assert_eq!(algorithm.AlvrFfr.center_shift.content, [-0.2, 0.3]);
+        assert_eq!(algorithm.AlvrFfr.edge_ratio.content, [3.0, 6.0]);
+
+        let settings = session.to_settings();
+        let FoveatedEncodingAlgorithm::AlvrFfr(config) =
+            &settings.video.foveated_encoding.as_option().unwrap().algorithm
+        else {
+            panic!("expected migrated ALVR FFR algorithm");
+        };
+        assert_eq!(config.center_size, [0.5, 0.6]);
+        assert_eq!(config.center_shift, [-0.2, 0.3]);
+        assert_eq!(config.edge_ratio, [3.0, 6.0]);
     }
 }

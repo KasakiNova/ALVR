@@ -197,6 +197,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
             centerSize: foveation_params.center_size,
             centerShifts: foveation_params.center_shifts,
             edgeRatio: foveation_params.edge_ratio,
+            nonlinear: negotiated.is_some_and(|config| config.nonlinear_foveation),
         },
         m_enableColorCorrection: enable_color_correction,
         m_brightness: brightness,
@@ -290,7 +291,11 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                 .is_some_and(|config| config.sink.eye_tracked_foveated_encoding)
                         })
                         .map(|params| {
-                            EyeTrackedFoveation::new(params, config.transcoding_view_resolution)
+                            EyeTrackedFoveation::new(
+                                params,
+                                config.transcoding_view_resolution,
+                                config.nonlinear_foveation,
+                            )
                         });
                     if InitializeStreaming(make_settings(Some(&config))) {
                         RequestDriverResync();
@@ -764,6 +769,24 @@ extern "C" fn get_eye_tracked_foveation_centers(timestamp_ns: u64) -> FfiFoveati
     }
 }
 
+#[cfg(feature = "slice-stream-gpl")]
+#[unsafe(export_name = "GetNonlinearFoveationCurvatures")]
+extern "C" fn get_nonlinear_foveation_curvatures(
+    scale_x: f32,
+    scale_y: f32,
+    left_x: f32,
+    left_y: f32,
+    right_x: f32,
+    right_y: f32,
+) -> FfiNonlinearFoveationCurvatures {
+    use alvr_slice_stream::foveation::curvature;
+
+    FfiNonlinearFoveationCurvatures {
+        left: [curvature(scale_x, left_x), curvature(scale_y, left_y)],
+        right: [curvature(scale_x, right_x), curvature(scale_y, right_y)],
+    }
+}
+
 #[unsafe(export_name = "ReportEncoderFoveationCenters")]
 extern "C" fn report_encoder_foveation_centers(
     timestamp_ns: u64,
@@ -1024,7 +1047,10 @@ pub extern "C" fn initialize_runtime() {
             CppInit(init_data.early_hmd_initialization, make_settings(None));
         }
 
-        let (context, events_receiver) = ServerCoreContext::new();
+        let (context, events_receiver) = ServerCoreContext::new_with_nonlinear_foveation(cfg!(all(
+            feature = "slice-stream-gpl",
+            any(target_os = "windows", target_os = "linux")
+        )));
 
         *SERVER_CORE_CONTEXT.write() = Some(context);
 
