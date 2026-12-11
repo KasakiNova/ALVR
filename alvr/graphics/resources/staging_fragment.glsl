@@ -3,7 +3,7 @@
 
 precision mediump float;
 
-uniform samplerExternalOES tex;
+uniform highp samplerExternalOES tex;
 
 // Convert from limited colors to full
 const float LIMITED_MIN = 16.0 / 255.0;

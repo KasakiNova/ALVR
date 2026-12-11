@@ -2,6 +2,7 @@ use alvr_common::glam::UVec2;
 use alvr_graphics::GraphicsContext;
 use alvr_session::ClientsidePostProcessingConfig;
 use openxr as xr;
+use xr::sys::Handle as _;
 use std::ptr;
 
 #[allow(unused)]
@@ -29,14 +30,13 @@ pub fn swapchain_format(
     alvr_graphics::choose_swapchain_format(&formats, enable_hdr)
 }
 
-#[allow(unused_variables)]
 pub fn create_swapchain(
     session: &xr::Session<xr::OpenGlEs>,
     gfx_ctx: &GraphicsContext,
     resolution: UVec2,
     format: u32,
     foveation: Option<&xr::FoveationProfileFB>,
-) -> xr::Swapchain<xr::OpenGlEs> {
+) -> (xr::Swapchain<xr::OpenGlEs>, bool) {
     gfx_ctx.make_current();
 
     let swapchain_info = xr::SwapchainCreateInfo {
@@ -50,8 +50,53 @@ pub fn create_swapchain(
         array_size: 1,
         mip_count: 1,
     };
+    let exts = session.instance().exts();
+    if let (Some(profile), Some(update)) = (foveation, &exts.fb_swapchain_update_state)
+        && exts.fb_foveation.is_some()
+    {
+        let foveation_info = xr::sys::SwapchainCreateInfoFoveationFB {
+            ty: xr::sys::SwapchainCreateInfoFoveationFB::TYPE,
+            next: ptr::null_mut(),
+            flags: xr::sys::SwapchainCreateFoveationFlagsFB::EMPTY,
+        };
+        let create_info = xr::sys::SwapchainCreateInfo {
+            ty: xr::sys::SwapchainCreateInfo::TYPE,
+            next: ptr::from_ref(&foveation_info).cast(),
+            create_flags: swapchain_info.create_flags,
+            usage_flags: swapchain_info.usage_flags,
+            format: i64::from(swapchain_info.format),
+            sample_count: swapchain_info.sample_count,
+            width: swapchain_info.width,
+            height: swapchain_info.height,
+            face_count: swapchain_info.face_count,
+            array_size: swapchain_info.array_size,
+            mip_count: swapchain_info.mip_count,
+        };
+        let mut handle = xr::sys::Swapchain::NULL;
+        let result = unsafe {
+            (session.instance().fp().create_swapchain)(session.as_raw(), &create_info, &mut handle)
+        };
+        if result.into_raw() >= 0 {
+            let swapchain = unsafe { xr::Swapchain::from_raw(session.clone(), handle) };
+            let state = xr::sys::SwapchainStateFoveationFB {
+                ty: xr::sys::SwapchainStateFoveationFB::TYPE,
+                next: ptr::null_mut(),
+                flags: xr::sys::SwapchainStateFoveationFlagsFB::EMPTY,
+                profile: profile.as_raw(),
+            };
+            let update_result = unsafe {
+                (update.update_swapchain)(swapchain.as_raw(), ptr::from_ref(&state).cast())
+            };
+            if update_result.into_raw() >= 0 {
+                return (swapchain, true);
+            }
+            alvr_common::warn!("OpenXR swapchain foveation update failed: {update_result:?}");
+        } else {
+            alvr_common::warn!("OpenXR foveated swapchain creation failed: {result:?}");
+        }
+    }
 
-    session.create_swapchain(&swapchain_info).unwrap()
+    (session.create_swapchain(&swapchain_info).unwrap(), false)
 }
 
 pub struct ProjectionLayerAlphaConfig {

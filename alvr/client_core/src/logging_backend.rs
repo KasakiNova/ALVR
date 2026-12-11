@@ -96,7 +96,7 @@ pub fn init_logging() {
             android_logger::Config::default()
                 .with_tag("[ALVR NATIVE-RUST]")
                 .format(|f, record| {
-                    if send_log(record) {
+                    if send_log(record) || record.target() == "alvr::stream_diagnostics" {
                         writeln!(f, "{}", record.args())
                     } else {
                         Ok(())

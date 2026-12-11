@@ -7,6 +7,8 @@
 
 mod c_api;
 mod connection;
+#[cfg(any(target_os = "android", test))]
+mod fd_diagnostics;
 mod logging_backend;
 mod sockets;
 mod statistics;
@@ -24,7 +26,6 @@ use alvr_common::{
     ConnectionState, LifecycleState, ViewParams, dbg_client_core, error,
     glam::{UVec2, Vec2},
     parking_lot::{Mutex, RwLock},
-    warn,
 };
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientControlPacket, ClientStreamConfig, RealTimeConfig, TrackingData,
@@ -40,8 +41,12 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+#[cfg(feature = "slice-stream-gpl")]
+use std::time::Instant;
 use storage::Config;
 
+#[cfg(target_os = "android")]
+pub use fd_diagnostics::log_stream_fds;
 pub use logging_backend::init_logging;
 
 pub enum ClientCoreEvent {
@@ -332,9 +337,15 @@ impl ClientCoreContext {
     }
 
     #[cfg(feature = "slice-stream-gpl")]
-    pub fn report_slice_decoded(&self, timestamp: Duration, slice_id: u8, frame_completed: bool) {
+    pub fn report_slice_decoded(
+        &self,
+        timestamp: Duration,
+        ready_at: Instant,
+        slice_id: u8,
+        frame_completed: bool,
+    ) {
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_slice_decoded(timestamp, slice_id, frame_completed);
+            stats.report_slice_decoded(timestamp, ready_at, slice_id, frame_completed);
         }
     }
 
@@ -361,15 +372,12 @@ impl ClientCoreContext {
 
     #[cfg(feature = "slice-stream-gpl")]
     pub fn report_slice_deadline_missed(&self, predicted_display_time: Duration) {
-        if let Some(sender) = &mut *self.connection_context.slice_telemetry_sender.lock() {
-            sender
-                .send_header(
-                    &alvr_slice_stream::SliceClientFrameMetrics::missed_deadline(
-                        predicted_display_time.as_nanos() as u64,
-                    ),
-                )
-                .ok();
-        }
+        self.connection_context.enqueue_statistics(connection::FrameStatistics {
+            standard: None,
+            slice: Some(alvr_slice_stream::SliceClientFrameMetrics::missed_deadline(
+                predicted_display_time.as_nanos() as u64,
+            )),
+        });
     }
 
     #[cfg(feature = "slice-stream-gpl")]
@@ -417,24 +425,22 @@ impl ClientCoreContext {
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
         dbg_client_core!("report_submit");
 
-        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+        let snapshot = {
+            let mut guard = self.connection_context.statistics_manager.lock();
+            let Some(stats) = guard.as_mut() else {
+                return;
+            };
             stats.report_submit(timestamp, vsync_queue);
-
-            if let Some(sender) = &mut *self.connection_context.statistics_sender.lock() {
-                if let Some(stats) = stats.summary(timestamp) {
-                    sender.send_header(&stats).ok();
-                } else {
-                    warn!("Statistics summary not ready!");
-                }
+            let Some(standard) = stats.summary(timestamp) else {
+                return;
+            };
+            connection::FrameStatistics {
+                standard: Some(standard),
+                #[cfg(feature = "slice-stream-gpl")]
+                slice: stats.slice_summary(timestamp),
             }
-
-            #[cfg(feature = "slice-stream-gpl")]
-            if let Some(slice_sender) = &mut *self.connection_context.slice_telemetry_sender.lock()
-                && let Some(slice_stats) = stats.slice_summary(timestamp)
-            {
-                slice_sender.send_header(&slice_stats).ok();
-            }
-        }
+        };
+        self.connection_context.enqueue_statistics(snapshot);
     }
 
     pub fn platform(&self) -> Platform {

@@ -1,6 +1,6 @@
 use super::{GraphicsContext, MAX_IMMEDIATE_SIZE, staging::StagingRenderer};
 #[cfg(feature = "slice-stream-gpl")]
-use super::staging::DecodedSliceSurface;
+use super::staging::{DecodedSliceSurface, SliceCompletion};
 use alvr_common::{
     AlvrFoveatedEncodingParams, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
@@ -8,6 +8,7 @@ use alvr_common::{
 use alvr_session::{PassthroughMode, UpscalingConfig};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_slice_stream::SliceStreamConfig;
+use std::time::{Duration, Instant};
 use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
@@ -45,6 +46,14 @@ pub struct StreamViewParams {
     pub swapchain_index: u32,
     pub input_view_params: ViewParams,
     pub output_view_params: ViewParams,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamRenderTiming {
+    pub staging_cpu: Option<Duration>,
+    pub staging_gpu: Option<Duration>,
+    pub stream_submit_cpu: Duration,
+    pub staging_updated: bool,
 }
 
 #[derive(Debug)]
@@ -305,27 +314,91 @@ impl StreamRenderer {
         }
     }
 
-    #[cfg(feature = "slice-stream-gpl")]
-    pub fn enable_slice_rendering(&mut self) {
-        self.staging_renderer.enable_slice_rendering();
+    /// Release the render targets before destroying their OpenXR swapchains. Do not render again.
+    pub fn prepare_swapchain_destruction(&mut self) {
+        for view in &mut self.views_objects {
+            view.render_target.clear();
+        }
+
+        // OpenXR requires all submitted work using the images to have completed.
+        if let Err(error) = self.context.device.poll(wgpu::PollType::wait_indefinitely()) {
+            alvr_common::warn!("Failed to drain stream swapchain rendering: {error}");
+        }
+
+        // GLES HAL calls can unbind the context, including when retiring the views above.
+        // The Quest runtime needs it current to release the swapchain's EGL allocations.
+        self.context.make_current();
     }
 
     #[cfg(feature = "slice-stream-gpl")]
+    pub fn enable_slice_rendering(
+        &mut self,
+        slice_count: u8,
+        is_hdr: bool,
+        restore_oes_full_range: bool,
+    ) -> usize {
+        self.staging_renderer
+            .enable_slice_rendering(slice_count, is_hdr, restore_oes_full_range)
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn supports_native_fence_sync(&self) -> bool {
+        self.context.supports_native_fence_sync()
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn complete_deferred_slice_release(&self) {
+        self.staging_renderer.complete_deferred_slice_release();
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn slice_buffer_invalidations(&self) -> std::sync::Arc<crate::SliceBufferInvalidations> {
+        self.staging_renderer.slice_buffer_invalidations()
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn take_slice_metrics(&self) -> (crate::SliceImportMetrics, crate::SliceAcquireMetrics) {
+        self.staging_renderer.take_slice_metrics()
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    #[expect(clippy::too_many_arguments)]
     pub fn render_slices(
         &self,
-        slices: &[DecodedSliceSurface],
+        slices: &mut [DecodedSliceSurface],
         config: &SliceStreamConfig,
         partial_carryover: bool,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
-    ) {
-        if !slices.is_empty() {
-            self.staging_renderer
+        release: impl FnOnce(SliceCompletion) -> bool,
+    ) -> StreamRenderTiming {
+        let staging_start = Instant::now();
+        let (completion, staging_gpu, staging_cpu) = if slices.is_empty() {
+            (SliceCompletion::default(), None, None)
+        } else {
+            let (completion, gpu) = self
+                .staging_renderer
                 .render_slices(slices, config, partial_carryover);
+            (completion, gpu, Some(staging_start.elapsed()))
+        };
+        let staging_updated = completion.sampled_mask != 0;
+        let released = release(completion);
+        #[cfg(target_os = "android")]
+        if !released {
+            self.staging_renderer.defer_slice_release();
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = released;
 
+        let submit_start = std::time::Instant::now();
         self.render_eyes(view_params, passthrough, foveation_center_shifts);
+        StreamRenderTiming {
+            staging_cpu,
+            staging_gpu,
+            stream_submit_cpu: submit_start.elapsed(),
+            staging_updated,
+        }
     }
 
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
@@ -338,13 +411,22 @@ impl StreamRenderer {
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
-    ) {
-        // if hardware_buffer is available copy stream to staging texture
-        if !hardware_buffer.is_null() {
-            self.staging_renderer.render(hardware_buffer);
-        }
-
+    ) -> StreamRenderTiming {
+        let (staging_updated, staging_gpu, staging_cpu) = if !hardware_buffer.is_null() {
+            let start = Instant::now();
+            let (updated, gpu) = self.staging_renderer.render(hardware_buffer);
+            (updated, gpu, Some(start.elapsed()))
+        } else {
+            (false, None, None)
+        };
+        let submit_start = Instant::now();
         self.render_eyes(view_params, passthrough, foveation_center_shifts);
+        StreamRenderTiming {
+            staging_cpu,
+            staging_gpu,
+            stream_submit_cpu: submit_start.elapsed(),
+            staging_updated,
+        }
     }
 
     fn render_eyes(

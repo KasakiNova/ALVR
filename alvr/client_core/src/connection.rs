@@ -43,7 +43,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -183,15 +183,23 @@ pub(crate) fn send_slice_idr_request(
     );
 }
 
+const STATISTICS_QUEUE_CAPACITY: usize = 16;
+
+pub(crate) struct FrameStatistics {
+    pub standard: Option<ClientStatistics>,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice: Option<SliceClientFrameMetrics>,
+}
+
 #[derive(Default)]
 pub struct ConnectionContext {
     pub state: RwLock<ConnectionState>,
     pub disconnected_notif: Condvar,
     pub control_sender: Mutex<Option<StreamSender<ClientControlPacket>>>,
     pub tracking_sender: Mutex<Option<StreamSender<TrackingData>>>,
-    pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
-    #[cfg(feature = "slice-stream-gpl")]
-    pub slice_telemetry_sender: Mutex<Option<StreamSender<SliceClientFrameMetrics>>>,
+    statistics_queue: Mutex<Option<VecDeque<FrameStatistics>>>,
+    statistics_ready: Condvar,
+    statistics_dropped: AtomicU64,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
     #[cfg(feature = "slice-stream-gpl")]
@@ -200,6 +208,26 @@ pub struct ConnectionContext {
     pub slice_decoder_failed: AtomicBool,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
+}
+
+impl ConnectionContext {
+    pub(crate) fn enqueue_statistics(&self, snapshot: FrameStatistics) {
+        let Some(mut guard) = self.statistics_queue.try_lock() else {
+            self.statistics_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let Some(queue) = guard.as_mut() else {
+            return;
+        };
+        if queue.len() == STATISTICS_QUEUE_CAPACITY {
+            queue.pop_front();
+            self.statistics_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        queue.push_back(snapshot);
+        debug_assert!(queue.len() <= STATISTICS_QUEUE_CAPACITY);
+        drop(guard);
+        self.statistics_ready.notify_one();
+    }
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
@@ -244,6 +272,10 @@ pub fn connection_lifecycle_loop(
                 );
                 set_hud_message(&event_queue, &message);
                 error!("Connection error: {e}");
+            }
+            #[cfg(target_os = "android")]
+            if *ctx.state.read() == ConnectionState::Disconnecting {
+                crate::log_stream_fds("network_stopped");
             }
         } else {
             debug!("Skip try connection because the device is sleeping");
@@ -351,6 +383,7 @@ fn connection_pipeline(
                         slice_stream: capabilities
                             .slice_capabilities
                             .filter(|_| !ctx.slice_decoder_failed.load(Ordering::Relaxed)),
+                        ..Default::default()
                     }),
                 ),
             },
@@ -447,6 +480,14 @@ fn connection_pipeline(
     let mut slice_receive_threads: Vec<thread::JoinHandle<()>> = Vec::new();
 
     #[cfg(feature = "slice-stream-gpl")]
+    let mut slice_telemetry_sender = negotiated_slice_config.as_ref().map(|_| {
+        socket.request_stream::<SliceClientFrameMetrics>(
+            VIDEO_SLICE_TELEMETRY_STREAM_ID,
+            preferred_transports.statistics,
+        )
+    });
+
+    #[cfg(feature = "slice-stream-gpl")]
     let video_receive_thread = if let Some(slice_cfg) = negotiated_slice_config {
         let transport_label = match preferred_transports.video {
             SocketTransport::Udp => "UDP",
@@ -464,12 +505,6 @@ fn connection_pipeline(
         for slot in &ctx.slice_decoder_callbacks {
             *slot.lock() = None;
         }
-
-        let slice_telemetry_sender = socket.request_stream::<SliceClientFrameMetrics>(
-            VIDEO_SLICE_TELEMETRY_STREAM_ID,
-            preferred_transports.statistics,
-        );
-        *ctx.slice_telemetry_sender.lock() = Some(slice_telemetry_sender);
 
         let idr_cooldown =
             Duration::from_millis(settings.connection.minimum_idr_interval_ms.max(50));
@@ -883,8 +918,35 @@ fn connection_pipeline(
 
     // ---------- STATISTICS STREAM ----------
 
-    let statistics_sender = socket.request_stream(STATISTICS, preferred_transports.statistics);
-    *ctx.statistics_sender.lock() = Some(statistics_sender);
+    let mut statistics_sender = socket.request_stream(STATISTICS, preferred_transports.statistics);
+    ctx.statistics_dropped.store(0, Ordering::Relaxed);
+    *ctx.statistics_queue.lock() = Some(VecDeque::with_capacity(STATISTICS_QUEUE_CAPACITY));
+    let statistics_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        move || {
+            loop {
+                let snapshot = {
+                    let mut guard = ctx.statistics_queue.lock();
+                    loop {
+                        let Some(queue) = guard.as_mut() else {
+                            return;
+                        };
+                        if let Some(snapshot) = queue.pop_front() {
+                            break snapshot;
+                        }
+                        ctx.statistics_ready.wait(&mut guard);
+                    }
+                };
+                if let Some(stats) = snapshot.standard {
+                    statistics_sender.send_header(&stats).ok();
+                }
+                #[cfg(feature = "slice-stream-gpl")]
+                if let (Some(sender), Some(stats)) = (&mut slice_telemetry_sender, snapshot.slice) {
+                    sender.send_header(&stats).ok();
+                }
+            }
+        }
+    });
 
     // ---------- CONTROL SEND STREAM ----------
 
@@ -1099,10 +1161,10 @@ fn connection_pipeline(
 
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
-    *ctx.statistics_sender.lock() = None;
+    *ctx.statistics_queue.lock() = None;
+    ctx.statistics_ready.notify_one();
     #[cfg(feature = "slice-stream-gpl")]
     {
-        *ctx.slice_telemetry_sender.lock() = None;
         for slot in &ctx.slice_decoder_callbacks {
             *slot.lock() = None;
         }
@@ -1129,6 +1191,11 @@ fn connection_pipeline(
     microphone_thread.join().ok();
     haptics_receive_thread.join().ok();
     control_send_thread.join().ok();
+    statistics_thread.join().ok();
+    let dropped = ctx.statistics_dropped.load(Ordering::Relaxed);
+    if dropped != 0 {
+        info!("[stream-stats] dropped_snapshots={dropped}");
+    }
     control_receive_thread.join().ok();
     tcp_receive_thread.join().ok();
     if let Some(thread) = maybe_udp_receive_thread {
@@ -1153,6 +1220,30 @@ mod tests {
     use super::*;
     use alvr_system_info::{UsbNcmNetworkInfo, UsbNcmState};
     use std::net::Ipv6Addr;
+
+    #[test]
+    fn statistics_queue_keeps_newest_snapshots_without_waiting() {
+        let ctx = ConnectionContext::default();
+        *ctx.statistics_queue.lock() = Some(VecDeque::with_capacity(STATISTICS_QUEUE_CAPACITY));
+        let snapshot = |frame| FrameStatistics {
+            standard: Some(ClientStatistics {
+                target_timestamp: Duration::from_nanos(frame),
+                ..Default::default()
+            }),
+            #[cfg(feature = "slice-stream-gpl")]
+            slice: None,
+        };
+        for frame in 0..=STATISTICS_QUEUE_CAPACITY as u64 {
+            ctx.enqueue_statistics(snapshot(frame));
+        }
+        let guard = ctx.statistics_queue.lock();
+        ctx.enqueue_statistics(snapshot(99));
+        let timestamps = guard.as_ref().unwrap().iter().map(|item| {
+            item.standard.as_ref().unwrap().target_timestamp.as_nanos()
+        });
+        assert!(timestamps.eq(1..=STATISTICS_QUEUE_CAPACITY as u128));
+        assert_eq!(ctx.statistics_dropped.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn test_should_hold_listener_for_usb_ncm() {

@@ -11,7 +11,10 @@ use alvr_common::{
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_common::parking_lot::RwLock;
 #[cfg(feature = "slice-stream-gpl")]
-use alvr_graphics::DecodedSliceSurface;
+use alvr_graphics::{
+    BufferKey, DecodedSliceSurface, SliceBufferInvalidations, SliceCompletion,
+    effective_slice_fix_limited_range, hardware_buffer_key,
+};
 use alvr_session::{CodecType, MediacodecPropType};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_session::MediacodecProperty;
@@ -42,7 +45,10 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(feature = "slice-stream-gpl")]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::{
+    os::fd::OwnedFd,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
 
 const MAX_BUFFERING_FRAMES: usize = 10;
 const INPUT_BUFFER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(4);
@@ -107,6 +113,7 @@ impl VideoDecoderSink {
 
 struct QueuedImage {
     timestamp: Duration,
+    ready_at: Instant,
     image: Image,
 }
 unsafe impl Send for QueuedImage {}
@@ -128,7 +135,10 @@ unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
     // The application MUST finish using the returned buffer before calling this function again
-    pub fn dequeue_frame(&mut self, deadline: Option<Instant>) -> Option<(Duration, *mut c_void)> {
+    pub fn dequeue_frame(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Option<(Duration, *mut c_void, Instant)> {
         // Previous image is released and ready to be reused by the decoder
         self.current_image = None;
 
@@ -160,6 +170,7 @@ impl VideoDecoderSource {
 
         if let Some(queued_image) = image_queue_lock.pop_front() {
             let timestamp = queued_image.timestamp;
+            let ready_at = queued_image.ready_at;
             let hardware_buffer = queued_image
                 .image
                 .hardware_buffer()
@@ -168,7 +179,7 @@ impl VideoDecoderSource {
                 .cast();
             self.current_image = Some(queued_image);
 
-            Some((timestamp, hardware_buffer))
+            Some((timestamp, hardware_buffer, ready_at))
         } else {
             // TODO: add back when implementing proper phase sync
             //warn!("Video frame queue underflow!");
@@ -268,7 +279,11 @@ fn decoder_lifecycle(
                         callback(Ok(timestamp));
                     }
 
-                    image_queue_lock.push_back(QueuedImage { timestamp, image });
+                    image_queue_lock.push_back(QueuedImage {
+                        timestamp,
+                        ready_at: Instant::now(),
+                        image,
+                    });
                     image_available_notifier.notify_one();
                 }
                 Ok(e) => {
@@ -646,21 +661,59 @@ enum SliceWorkerJob {
 #[cfg(feature = "slice-stream-gpl")]
 struct DecodedSliceImage {
     slice_id: u8,
-    _image: Image,
+    image: AcquiredSliceImage,
+    reader_generation: u64,
+    buffer_key: BufferKey,
     hardware_buffer: *mut c_void,
     buffer_extent: BufferExtent,
     crop_rect: CropRect,
     color_standard: ColorStandard,
+    raw_range: Option<i32>,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
 unsafe impl Send for DecodedSliceImage {}
 
 #[cfg(feature = "slice-stream-gpl")]
+struct AcquiredSliceImage {
+    image: Option<Image>,
+    acquire_fence: Option<OwnedFd>,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl AcquiredSliceImage {
+    fn release(mut self, fence: OwnedFd) {
+        self.image.take().unwrap().delete_async(fence);
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+impl Drop for AcquiredSliceImage {
+    fn drop(&mut self) {
+        if let (Some(image), Some(fd)) = (self.image.take(), self.acquire_fence.take()) {
+            // A discarded async acquire still carries the producer's pending write.
+            image.delete_async(fd);
+        }
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+struct ReaderGeneration(u64, Arc<SliceBufferInvalidations>);
+
+#[cfg(feature = "slice-stream-gpl")]
+impl Drop for ReaderGeneration {
+    fn drop(&mut self) {
+        self.1.purge_generation(self.0);
+    }
+}
+
+#[cfg(feature = "slice-stream-gpl")]
 #[derive(Clone, Copy)]
 struct SliceOutputFormatMeta {
     format_crop: Option<CropRect>,
     color_standard: ColorStandard,
+    raw_std: Option<i32>,
+    raw_range: Option<i32>,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -725,7 +778,7 @@ fn apply_slice_color_format_keys(format: &mut MediaFormat, color_space: SliceCol
 fn parse_output_format_meta(
     fmt: &MediaFormat,
     expected_color_space: SliceColorSpace,
-) -> (SliceOutputFormatMeta, Option<i32>, Option<i32>) {
+) -> SliceOutputFormatMeta {
     let format_crop = fmt.rect("crop").and_then(|(l, t, r, b)| {
         if l >= 0 && t >= 0 && r >= l && b >= t {
             Some(CropRect::from_inclusive(l as u32, t as u32, r as u32, b as u32))
@@ -742,14 +795,12 @@ fn parse_output_format_meta(
         Some(1) => ColorStandard::Bt709,
         _ => default_color_standard(expected_color_space),
     };
-    (
-        SliceOutputFormatMeta {
-            format_crop,
-            color_standard,
-        },
+    SliceOutputFormatMeta {
+        format_crop,
+        color_standard,
         raw_std,
         raw_range,
-    )
+    }
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -921,6 +972,10 @@ pub struct SliceDecoderPoolSource {
     event_callback: Arc<dyn Fn(SliceDecoderEvent) + Send + Sync + 'static>,
     slots: Vec<Option<SliceDecoderSlot>>,
     buffering_running_average: f32,
+    max_images_acquired_errs: Arc<AtomicU64>,
+    acquire_dup_errors: u64,
+    rel_ok: u64,
+    rel_err: u64,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -968,6 +1023,10 @@ impl SliceDecoderPoolSource {
             event_callback: Arc::new(event_callback),
             slots,
             buffering_running_average: 0.0,
+            max_images_acquired_errs: Arc::default(),
+            acquire_dup_errors: 0,
+            rel_ok: 0,
+            rel_err: 0,
         })
     }
 
@@ -992,6 +1051,7 @@ impl SliceDecoderPoolSource {
         }
 
         if let Some(mut old_slot) = slot_entry.take() {
+            old_slot.running.set(false);
             self.assembler.lock().clear();
             old_slot.shutdown();
         }
@@ -1067,8 +1127,15 @@ impl SliceDecoderPoolSource {
             let options = self.config.options.clone();
             let force_software = self.config.force_software_decoder;
             let slice_count = self.config.slice_config.slice_count;
+            let fallback_fix_limited_range = self.config.fallback_fix_limited_range;
+            let layout_mode = self.config.layout_mode;
             let epoch = self.epoch;
             let csd_0_clone = csd_0.clone();
+            static NEXT_READER_GENERATION: AtomicU64 = AtomicU64::new(1);
+            let reader_generation = NEXT_READER_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let invalidations = Arc::clone(&self.config.buffer_invalidations);
+            let native_fence_sync = self.config.native_fence_sync;
+            let max_images_acquired_errs = Arc::clone(&self.max_images_acquired_errs);
 
             move || {
                 let signal_ready = || {
@@ -1076,6 +1143,7 @@ impl SliceDecoderPoolSource {
                     decoder_ready_notifier.notify_one();
                 };
 
+                let _generation = ReaderGeneration(reader_generation, Arc::clone(&invalidations));
                 let mut image_reader = match ImageReader::new_with_usage(
                     target_enc_w as i32,
                     target_enc_h as i32,
@@ -1100,6 +1168,8 @@ impl SliceDecoderPoolSource {
                 let format_meta = Arc::new(Mutex::new(SliceOutputFormatMeta {
                     format_crop: None,
                     color_standard: default_color_standard(color_space),
+                    raw_std: None,
+                    raw_range: None,
                 }));
 
                 let listener_res = image_reader.set_image_listener(Box::new({
@@ -1111,6 +1181,7 @@ impl SliceDecoderPoolSource {
                     let format_meta = Arc::clone(&format_meta);
                     let pending_timestamps = Arc::clone(&pending_timestamps);
                     let event_callback = Arc::downgrade(&event_callback);
+                    let mut previous_range = None;
                     move |reader| {
                         if !pool_running.value() || !slot_running.value() {
                             return;
@@ -1123,8 +1194,24 @@ impl SliceDecoderPoolSource {
                                 break;
                             }
 
-                            match reader.acquire_next_image() {
-                                Ok(AcquireResult::Image(image)) => {
+                            let acquired = if native_fence_sync {
+                                // Timestamp, crop and AHB description are queue/allocation
+                                // metadata. Pixel access is deferred to the GLES server wait.
+                                unsafe { reader.acquire_next_image_async() }
+                            } else {
+                                reader.acquire_next_image().map(|result| match result {
+                                    AcquireResult::Image(image) => AcquireResult::Image((image, None)),
+                                    AcquireResult::NoBufferAvailable => AcquireResult::NoBufferAvailable,
+                                    AcquireResult::MaxImagesAcquired => AcquireResult::MaxImagesAcquired,
+                                })
+                            };
+                            match acquired {
+                                Ok(AcquireResult::Image((image, acquire_fence))) => {
+                                    let acquired = AcquiredSliceImage {
+                                        image: Some(image),
+                                        acquire_fence,
+                                    };
+                                    let image = acquired.image.as_ref().unwrap();
                                     let fake_ts_ns = match image.timestamp() {
                                         Ok(ts) if ts >= 0 => ts as u64,
                                         Ok(_) | Err(_) => continue,
@@ -1169,22 +1256,53 @@ impl SliceDecoderPoolSource {
                                         valid_h,
                                         buffer_extent,
                                     );
+                                    if previous_range != Some(meta.raw_range) {
+                                        let effective_fix_limited_range = effective_slice_fix_limited_range(
+                                            color_space.is_hdr(), meta.raw_range, fallback_fix_limited_range,
+                                        );
+                                        info!(
+                                            target: "alvr::stream_diagnostics",
+                                            "[slice-stream] slice {slice_id} output frame: negotiated_color_space={color_space:?} color_std={:?} raw_std={:?} raw_range={:?} effective_fix_limited_range={effective_fix_limited_range} slice_layout={layout_mode} crop={crop_rect:?}",
+                                            meta.color_standard, meta.raw_std, meta.raw_range,
+                                        );
+                                        previous_range = Some(meta.raw_range);
+                                    }
                                     let hardware_buffer = hw_buf.as_ptr().cast();
                                     let decoded = DecodedSliceImage {
                                         slice_id,
-                                        _image: image,
+                                        image: acquired,
+                                        reader_generation,
+                                        buffer_key: unsafe { hardware_buffer_key(hardware_buffer) },
                                         hardware_buffer,
                                         buffer_extent,
                                         crop_rect,
                                         color_standard: meta.color_standard,
+                                        raw_range: meta.raw_range,
                                     };
 
-                                    let now_ns = monotonic_ns(epoch);
                                     let frame_completed = {
                                         let mut guard = assembler.lock();
+                                        if !pool_running.value() || !slot_running.value() {
+                                            break;
+                                        }
+                                        let ready_at = Instant::now();
+                                        let now_ns = ready_at.duration_since(epoch).as_nanos() as u64;
                                         let outcome =
                                             guard.push_slice(slice_id, ts_ns, now_ns, decoded);
-                                        outcome.completed_timestamp_ns.is_some()
+                                        let frame_completed = outcome.completed_timestamp_ns.is_some();
+                                        // A renderer may see the frame before waiting on the condvar.
+                                        // Publish its timing before releasing the assembler lock.
+                                        if outcome.events.iter().any(|event| matches!(
+                                            event, alvr_slice_stream::AssemblerEvent::Inserted { .. }
+                                        )) && let Some(cb) = event_callback.upgrade() {
+                                            cb(SliceDecoderEvent::SliceDecoded {
+                                                timestamp: Duration::from_nanos(ts_ns),
+                                                ready_at,
+                                                slice_id,
+                                                frame_completed,
+                                            });
+                                        }
+                                        frame_completed
                                     };
 
                                     if frame_completed {
@@ -1196,20 +1314,10 @@ impl SliceDecoderPoolSource {
                                             );
                                         }
                                     }
-
-                                    if let Some(cb) = event_callback.upgrade() {
-                                        cb(SliceDecoderEvent::SliceDecoded {
-                                            timestamp: Duration::from_nanos(ts_ns),
-                                            slice_id,
-                                            frame_completed,
-                                        });
-                                    }
                                 }
                                 Ok(AcquireResult::NoBufferAvailable) => break,
                                 Ok(AcquireResult::MaxImagesAcquired) => {
-                                    error!(
-                                        "[slice-stream] slice {slice_id} ImageReader MaxImagesAcquired; pruning assembler window"
-                                    );
+                                    max_images_acquired_errs.fetch_add(1, Ordering::Relaxed);
                                     let now_ns = monotonic_ns(epoch);
                                     assembler.lock().prune_expired(now_ns);
                                     break;
@@ -1225,8 +1333,12 @@ impl SliceDecoderPoolSource {
                     }
                 }));
 
-                if let Err(e) = listener_res
-                    .and_then(|()| image_reader.set_buffer_removed_listener(Box::new(|_, _| ())))
+                if let Err(e) = listener_res.and_then(|()| {
+                    image_reader.set_buffer_removed_listener(Box::new(move |_, buffer| {
+                        let key = unsafe { hardware_buffer_key(buffer.as_ptr().cast()) };
+                        invalidations.invalidate_buffer(reader_generation, key);
+                    }))
+                })
                 {
                     let msg = format!(
                         "[slice-stream] slice {slice_id} ImageReader listener setup failed: {e}"
@@ -1274,13 +1386,7 @@ impl SliceDecoderPoolSource {
                     on_format_changed: Some(Box::new({
                         let format_meta = Arc::clone(&format_meta);
                         move |out_fmt| {
-                            let (meta, raw_std, raw_range) =
-                                parse_output_format_meta(out_fmt, color_space);
-                            *format_meta.lock() = meta;
-                            info!(
-                                "[slice-stream] slice {slice_id} output format changed: crop={:?} color_std={:?} raw_std={raw_std:?} raw_range={raw_range:?}",
-                                meta.format_crop, meta.color_standard,
-                            );
+                            *format_meta.lock() = parse_output_format_meta(out_fmt, color_space);
                         }
                     })),
                     on_error: Some(Box::new({
@@ -1427,6 +1533,49 @@ impl SliceDecoderPoolSource {
         Ok(Some(sink))
     }
 
+    pub fn release_completed_frame(&mut self, completion: SliceCompletion) -> bool {
+        let Some(master) = completion.fence else {
+            if completion.sampled_mask != 0 {
+                self.rel_err += 1;
+                return false;
+            }
+            return true;
+        };
+        let mask = completion.sampled_mask;
+        debug_assert_ne!(mask, 0);
+        let last = mask.ilog2() as usize;
+        let mut fences: [Option<OwnedFd>; alvr_slice_stream::MAX_SLICES] = Default::default();
+        for (idx, slot) in fences[..last].iter_mut().enumerate() {
+            if mask & (1 << idx) != 0 {
+                let Ok(fd) = master.try_clone() else {
+                    // Keep the frame pinned. No image has been returned yet.
+                    self.rel_err += 1;
+                    return false;
+                };
+                *slot = Some(fd);
+            }
+        }
+        fences[last] = Some(master);
+        let frame = self.assembler.lock().release_active_frame().unwrap();
+        debug_assert_eq!(mask & !frame.present_mask, 0);
+        for (image, fence) in frame.slices.into_iter().zip(fences) {
+            if let (Some(image), Some(fence)) = (image, fence) {
+                image.image.release(fence);
+            }
+        }
+        self.rel_ok += 1;
+        true
+    }
+
+    pub fn take_reader_metrics(&mut self) -> super::SliceReaderMetrics {
+        super::SliceReaderMetrics {
+            max_images_acquired_errs: self.max_images_acquired_errs.swap(0, Ordering::Relaxed),
+            acquire_dup_errors: std::mem::take(&mut self.acquire_dup_errors),
+            rel_ok: std::mem::take(&mut self.rel_ok),
+            rel_err: std::mem::take(&mut self.rel_err),
+        }
+    }
+
     pub fn wait_for_assembled_frame(&mut self, deadline: Instant) -> Option<AssembledSliceFrame> {
         let mut guard = self.assembler.lock();
         // Release previous render frame's AImages back to their AImageReaders first.
@@ -1482,17 +1631,30 @@ impl SliceDecoderPoolSource {
 
         let mut surfaces = Vec::with_capacity(frame.slices.len());
         for slice in frame.slices.iter().flatten() {
+            // Keep the original fence available for discard even when EGL consumes its copy.
+            let acquire_fence = match slice.image.acquire_fence.as_ref().map(OwnedFd::try_clone).transpose() {
+                Ok(fd) => fd,
+                Err(_) => {
+                    self.acquire_dup_errors += 1;
+                    return None;
+                }
+            };
             surfaces.push(DecodedSliceSurface {
                 slice_id: slice.slice_id,
                 hardware_buffer: slice.hardware_buffer,
                 buffer_extent: slice.buffer_extent,
                 crop_rect: slice.crop_rect,
                 color_standard: slice.color_standard,
+                raw_range: slice.raw_range,
+                reader_generation: slice.reader_generation,
+                buffer_key: slice.buffer_key,
+                acquire_fence,
             });
         }
 
         Some(AssembledSliceFrame {
             timestamp,
+            ready_at: self.epoch + Duration::from_nanos(frame.last_arrival_ns),
             surfaces,
             decoded_mask,
             carried_over_mask,

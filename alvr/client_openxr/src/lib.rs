@@ -41,7 +41,7 @@ use std::{
     thread,
     time::Duration,
 };
-use stream::StreamContext;
+use stream::{RenderPerfSampler, StreamContext};
 
 fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
@@ -573,6 +573,7 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
 
         let mut event_storage = xr::EventDataBuffer::new();
         let mut headset_is_worn = true;
+        let mut render_perf = RenderPerfSampler::default();
         'render_loop: loop {
             if quit_requested.load(Ordering::Relaxed) {
                 // Forced teardown must stop input before destroying the OpenXR session.
@@ -700,6 +701,7 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
                         }
 
                         stream_context = Some(context);
+                        render_perf = RenderPerfSampler::default();
 
                         core_context.send_proximity_state(headset_is_worn);
                     }
@@ -712,7 +714,11 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
                             .write()
                             .select_sources(&lobby_interaction_sources);
 
-                        stream_context = None;
+                        if let Some(stream) = stream_context.take() {
+                            drop(stream);
+                            #[cfg(target_os = "android")]
+                            alvr_client_core::log_stream_fds("xr_stopped");
+                        }
                     }
                     ClientCoreEvent::Haptics {
                         device_id,
@@ -826,10 +832,11 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
             }
 
             // todo: allow rendering lobby and stream layers at the same time and add cross fade
-            let (layer, display_time) = if let Some(stream) = &mut stream_context {
-                stream.render(frame_interval, vsync_time)
+            let (layer, display_time, frame_timing) = if let Some(stream) = &mut stream_context {
+                let (layer, display_time, timing) = stream.render(frame_interval, vsync_time);
+                (layer, display_time, Some(timing))
             } else {
-                (lobby.render(vsync_time), vsync_time)
+                (lobby.render(vsync_time), vsync_time, None)
             };
 
             let layers: &[&xr::CompositionLayerBase<_>] =
@@ -840,11 +847,22 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
                 };
 
             graphics_context.make_current();
+            let end_frame_start = std::time::Instant::now();
             let res = xr_frame_stream.end(
                 to_xr_time(display_time),
                 xr::EnvironmentBlendMode::OPAQUE,
                 layers,
             );
+            let xr_end_frame = end_frame_start.elapsed();
+            if let Some(timing) = frame_timing {
+                let logged_window = render_perf.record(timing, xr_end_frame);
+                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                if logged_window && let Some(stream) = &mut stream_context {
+                    stream.log_slice_metrics();
+                }
+                #[cfg(not(all(feature = "slice-stream-gpl", target_os = "android")))]
+                let _ = logged_window;
+            }
 
             if let Err(e) = res {
                 let time = to_xr_time(display_time);

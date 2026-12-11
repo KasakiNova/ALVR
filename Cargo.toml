@@ -13,11 +13,11 @@ license = "MIT"
 [workspace.dependencies]
 alvr_adb = { path = "alvr/adb" }
 alvr_audio = { path = "alvr/audio" }
-alvr_client_core = { path = "alvr/client_core" }
+alvr_client_core = { path = "alvr/client_core", default-features = false }
 alvr_common = { path = "alvr/common" }
 alvr_events = { path = "alvr/events" }
 alvr_filesystem = { path = "alvr/filesystem" }
-alvr_graphics = { path = "alvr/graphics" }
+alvr_graphics = { path = "alvr/graphics", default-features = false }
 alvr_gui_common = { path = "alvr/gui_common" }
 alvr_packets = { path = "alvr/packets" }
 alvr_server_core = { path = "alvr/server_core"}

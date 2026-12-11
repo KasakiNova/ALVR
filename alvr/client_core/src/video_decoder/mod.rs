@@ -47,16 +47,18 @@ impl VideoDecoderSource {
     pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {
         #[cfg(target_os = "android")]
         {
-            self.inner.dequeue_frame(None)
+            self.inner.dequeue_frame(None).map(|(timestamp, buffer, _)| (timestamp, buffer))
         }
         #[cfg(not(target_os = "android"))]
         None
     }
 
-    /// Wait until a frame is available or `deadline` is reached, returning the timestamp and
-    /// AHardwareBuffer.
+    /// Wait until `deadline` for a frame, returning its timestamp, buffer and local ready time.
     #[allow(unused_variables)]
-    pub fn wait_for_frame(&mut self, deadline: Instant) -> Option<(Duration, *mut std::ffi::c_void)> {
+    pub fn wait_for_frame(
+        &mut self,
+        deadline: Instant,
+    ) -> Option<(Duration, *mut std::ffi::c_void, Instant)> {
         #[cfg(target_os = "android")]
         {
             self.inner.dequeue_frame(Some(deadline))
@@ -100,6 +102,12 @@ pub struct SliceDecoderPoolConfig {
     pub buffering_history_weight: f32,
     pub options: Vec<(String, MediacodecProperty)>,
     pub frame_interval: Duration,
+    pub fallback_fix_limited_range: bool,
+    pub layout_mode: &'static str,
+    #[cfg(target_os = "android")]
+    pub native_fence_sync: bool,
+    #[cfg(target_os = "android")]
+    pub buffer_invalidations: std::sync::Arc<alvr_graphics::SliceBufferInvalidations>,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -107,6 +115,7 @@ pub struct SliceDecoderPoolConfig {
 pub enum SliceDecoderEvent {
     SliceDecoded {
         timestamp: Duration,
+        ready_at: Instant,
         slice_id: u8,
         frame_completed: bool,
     },
@@ -121,10 +130,20 @@ pub enum SliceDecoderEvent {
 #[cfg(feature = "slice-stream-gpl")]
 pub struct AssembledSliceFrame {
     pub timestamp: Duration,
+    pub ready_at: Instant,
     pub surfaces: Vec<DecodedSliceSurface>,
     pub decoded_mask: u32,
     pub carried_over_mask: u32,
     pub is_carryover_partial: bool,
+}
+
+#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+#[derive(Default)]
+pub struct SliceReaderMetrics {
+    pub max_images_acquired_errs: u64,
+    pub acquire_dup_errors: u64,
+    pub rel_ok: u64,
+    pub rel_err: u64,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -190,6 +209,16 @@ impl SliceDecoderPoolSource {
         }
         #[cfg(not(target_os = "android"))]
         None
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn release_completed_frame(&mut self, completion: alvr_graphics::SliceCompletion) -> bool {
+        self.inner.release_completed_frame(completion)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn take_reader_metrics(&mut self) -> SliceReaderMetrics {
+        self.inner.take_reader_metrics()
     }
 }
 

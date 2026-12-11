@@ -9,7 +9,7 @@ use alvr_client_core::{
 };
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_client_core::{
-    alvr_slice_stream::{SliceColorSpace, SliceIdrRequestReason, SliceStreamConfig},
+    alvr_slice_stream::{SliceColorSpace, SliceEyeTarget, SliceIdrRequestReason, SliceStreamConfig},
     video_decoder::{SliceDecoderEvent, SliceDecoderPoolConfig, SliceDecoderPoolSource},
 };
 use alvr_common::{
@@ -39,6 +39,42 @@ use std::{
 };
 
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+
+#[cfg(feature = "slice-stream-gpl")]
+fn slice_layout_mode_name(config: &SliceStreamConfig) -> &'static str {
+    let eye_split = config.slices.len() == 2
+        && config.slices.iter().any(|slice| slice.eye_target == SliceEyeTarget::Left)
+        && config.slices.iter().any(|slice| slice.eye_target == SliceEyeTarget::Right);
+    if eye_split {
+        return "EyeSplit2";
+    }
+    if !config.slices.is_empty()
+        && config
+            .slices
+            .iter()
+            .all(|slice| slice.eye_target == SliceEyeTarget::BothEyesSbs)
+    {
+        return "FullFrameHorizontalStrips";
+    }
+
+    let mut eye_spans = [None; 2];
+    for slice in &config.slices {
+        let (eye, span) = match slice.eye_target {
+            SliceEyeTarget::Left => (0, (slice.frame_rect.x, slice.frame_rect.width)),
+            SliceEyeTarget::Right => (1, (slice.frame_rect.x, slice.frame_rect.width)),
+            SliceEyeTarget::BothEyesSbs => return "unknown",
+        };
+        if eye_spans[eye].is_some_and(|existing| existing != span) {
+            return "PerEyeTileGrid";
+        }
+        eye_spans[eye] = Some(span);
+    }
+    if eye_spans.iter().all(Option::is_some) {
+        "PerEyeHorizontalStrips"
+    } else {
+        "unknown"
+    }
+}
 
 pub struct ParsedStreamConfig {
     pub view_resolution: UVec2,
@@ -103,6 +139,149 @@ impl ParsedStreamConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamFrameTiming {
+    pub last_ready_to_render: Option<Duration>,
+    pub staging_cpu: Option<Duration>,
+    pub staging_gpu: Option<Duration>,
+    pub stream_submit_cpu: Duration,
+    pub swapchain_wait: Duration,
+    pub frame_poll_wait: Duration,
+    pub complete_frame: bool,
+    pub partial_frame: bool,
+    pub reuse_frame: bool,
+    pub deadline_miss: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WindowSample {
+    last_ready_to_render_us: Option<u64>,
+    staging_cpu_us: Option<u64>,
+    staging_gpu_us: Option<u64>,
+    stream_submit_cpu_us: u64,
+    swapchain_wait_us: u64,
+    frame_poll_wait_us: u64,
+    xr_end_frame_us: u64,
+    complete_frame: bool,
+    partial_frame: bool,
+    reuse_frame: bool,
+    deadline_miss: bool,
+}
+
+const PERF_WINDOW_FRAMES: usize = 300;
+
+pub struct RenderPerfSampler {
+    samples: [WindowSample; PERF_WINDOW_FRAMES],
+    cursor: usize,
+    frames_since_log: usize,
+}
+
+impl Default for RenderPerfSampler {
+    fn default() -> Self {
+        Self {
+            samples: [WindowSample::default(); PERF_WINDOW_FRAMES],
+            cursor: 0,
+            frames_since_log: 0,
+        }
+    }
+}
+
+impl RenderPerfSampler {
+    pub fn record(&mut self, timing: StreamFrameTiming, xr_end_frame: Duration) -> bool {
+        self.samples[self.cursor] = WindowSample {
+            last_ready_to_render_us: timing
+                .last_ready_to_render
+                .map(|time| time.as_micros() as u64),
+            staging_cpu_us: timing.staging_cpu.map(|time| time.as_micros() as u64),
+            staging_gpu_us: timing.staging_gpu.map(|time| time.as_micros() as u64),
+            stream_submit_cpu_us: timing.stream_submit_cpu.as_micros() as u64,
+            swapchain_wait_us: timing.swapchain_wait.as_micros() as u64,
+            frame_poll_wait_us: timing.frame_poll_wait.as_micros() as u64,
+            xr_end_frame_us: xr_end_frame.as_micros() as u64,
+            complete_frame: timing.complete_frame,
+            partial_frame: timing.partial_frame,
+            reuse_frame: timing.reuse_frame,
+            deadline_miss: timing.deadline_miss,
+        };
+        self.cursor = (self.cursor + 1) % PERF_WINDOW_FRAMES;
+        self.frames_since_log += 1;
+        if self.frames_since_log == PERF_WINDOW_FRAMES {
+            self.frames_since_log = 0;
+            self.log_window();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn log_window(&self) {
+        let mut ready = [0; PERF_WINDOW_FRAMES];
+        let mut staging_cpu = [0; PERF_WINDOW_FRAMES];
+        let mut staging_gpu = [0; PERF_WINDOW_FRAMES];
+        let mut submit = [0; PERF_WINDOW_FRAMES];
+        let mut swapchain = [0; PERF_WINDOW_FRAMES];
+        let mut frame_poll = [0; PERF_WINDOW_FRAMES];
+        let mut end_frame = [0; PERF_WINDOW_FRAMES];
+        let mut ready_count = 0;
+        let mut staging_cpu_count = 0;
+        let mut staging_gpu_count = 0;
+        let mut complete = 0;
+        let mut partial = 0;
+        let mut reuse = 0;
+        let mut deadline_miss = 0;
+
+        for (index, sample) in self.samples.iter().enumerate() {
+            if let Some(time) = sample.last_ready_to_render_us {
+                ready[ready_count] = time;
+                ready_count += 1;
+            }
+            submit[index] = sample.stream_submit_cpu_us;
+            swapchain[index] = sample.swapchain_wait_us;
+            frame_poll[index] = sample.frame_poll_wait_us;
+            end_frame[index] = sample.xr_end_frame_us;
+            if let Some(time) = sample.staging_cpu_us {
+                staging_cpu[staging_cpu_count] = time;
+                staging_cpu_count += 1;
+            }
+            if let Some(time) = sample.staging_gpu_us {
+                staging_gpu[staging_gpu_count] = time;
+                staging_gpu_count += 1;
+            }
+            complete += u32::from(sample.complete_frame);
+            partial += u32::from(sample.partial_frame);
+            reuse += u32::from(sample.reuse_frame);
+            deadline_miss += u32::from(sample.deadline_miss);
+        }
+
+        info!(
+            "[stream-perf] 300-frame p50/p95/p99 us: last_ready_to_render={:?} staging_cpu={:?} staging_gpu={:?} stream_submit_cpu={:?} frame_poll_wait_us={:?} swapchain_wait={:?} xr_end_frame={:?}; gpu_samples={staging_gpu_count} deadline_miss={deadline_miss} complete={complete} partial={partial} reuse={reuse}",
+            percentiles(&mut ready[..ready_count]),
+            percentiles(&mut staging_cpu[..staging_cpu_count]),
+            percentiles(&mut staging_gpu[..staging_gpu_count]),
+            percentiles(&mut submit),
+            percentiles(&mut frame_poll),
+            percentiles(&mut swapchain),
+            percentiles(&mut end_frame),
+        );
+    }
+}
+
+fn percentiles(values: &mut [u64]) -> Option<(u64, u64, u64)> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let percentile = |rank: usize| values[(values.len() * rank).div_ceil(100) - 1];
+    Some((percentile(50), percentile(95), percentile(99)))
+}
+
+#[cfg(test)]
+#[test]
+fn render_percentiles_handle_empty_and_sparse_samples() {
+    assert_eq!(percentiles(&mut []), None);
+    assert_eq!(percentiles(&mut [800, 12]), Some((12, 800, 800)));
+}
+
 pub struct StreamContext {
     core_context: Arc<ClientCoreContext>,
     xr_session: xr::Session<xr::OpenGlEs>,
@@ -121,6 +300,7 @@ pub struct StreamContext {
     slice_decoder_pool: Option<SliceDecoderPoolSource>,
     #[cfg(feature = "slice-stream-gpl")]
     has_presented_slice_frame: bool,
+    has_presented_frame: bool,
     use_custom_reprojection: bool,
 }
 
@@ -170,23 +350,35 @@ impl StreamContext {
             &config.upscaling,
         );
         let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr);
-
-        let swapchains = [
-            graphics::create_swapchain(
-                &xr_session,
-                &gfx_ctx,
-                target_view_resolution,
-                format,
-                foveation_profile.as_ref(),
-            ),
-            graphics::create_swapchain(
-                &xr_session,
-                &gfx_ctx,
-                target_view_resolution,
-                format,
-                foveation_profile.as_ref(),
-            ),
-        ];
+        let fix_limited_range = core_ctx.platform() != Platform::SamsungGalaxyXR && !config.enable_hdr;
+        #[cfg(feature = "slice-stream-gpl")]
+        let negotiated_color_space = config.slice_config.as_ref().map(|cfg| cfg.color_space);
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        let negotiated_color_space = None::<()>;
+        #[cfg(feature = "slice-stream-gpl")]
+        let layout_mode = config
+            .slice_config
+            .as_ref()
+            .map(slice_layout_mode_name)
+            .unwrap_or("single-stream");
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        let layout_mode = "single-stream";
+        let create_swapchain = |profile| {
+            graphics::create_swapchain(&xr_session, &gfx_ctx, target_view_resolution, format, profile)
+        };
+        let (left, left_active) = create_swapchain(foveation_profile.as_ref());
+        let (right, right_active) = create_swapchain(if left_active { foveation_profile.as_ref() } else { None });
+        let swapchains = if left_active && !right_active {
+            drop(left);
+            [create_swapchain(None).0, right]
+        } else {
+            [left, right]
+        };
+        info!(
+            "[stream] OpenXR swapchain foveation requested={} active={}",
+            config.clientside_foveation_config.is_some(),
+            left_active && right_active,
+        );
 
         #[allow(unused_mut)]
         let mut renderer = StreamRenderer::new(
@@ -210,18 +402,39 @@ impl StreamContext {
             format,
             config.foveated_encoding_config,
             config.nonlinear_foveation,
-            !((core_ctx.platform().is_pico()
-                || (core_ctx.platform() == Platform::SamsungGalaxyXR))
-                && config.enable_hdr),
-            // TODO: Find a driver heuristic for the limited range bug instead?
-            core_ctx.platform() != Platform::SamsungGalaxyXR && !config.enable_hdr,
+            !(matches!(core_ctx.platform(), Platform::SamsungGalaxyXR) || core_ctx.platform().is_pico())
+                || !config.enable_hdr,
+            fix_limited_range,
             config.encoding_gamma,
             config.upscaling.clone(),
         );
 
         #[cfg(feature = "slice-stream-gpl")]
+        let egl_cache_cap = config.slice_config.as_ref().map_or(0, |slice_config| {
+            renderer.enable_slice_rendering(
+                slice_config.slice_count,
+                slice_config.color_space.is_hdr(),
+                core_ctx.platform() == Platform::Quest2,
+            )
+        });
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        let egl_cache_cap = 0;
+        info!(
+            target: "alvr::stream_diagnostics",
+            "[stream-perf] renderer init color_space={negotiated_color_space:?} raw_range=pending_decoder_output fix_limited_range={fix_limited_range} slice_layout={layout_mode} egl_cache_cap={egl_cache_cap}"
+        );
+        #[cfg(feature = "slice-stream-gpl")]
         if config.slice_config.is_some() {
-            renderer.enable_slice_rendering();
+            info!(
+                "[stream-perf] native_fence_sync_active={} ahb_get_id_available={}",
+                renderer.supports_native_fence_sync(),
+                {
+                    #[cfg(target_os = "android")]
+                    { alvr_graphics::ahb_get_id_available() }
+                    #[cfg(not(target_os = "android"))]
+                    { false }
+                },
+            );
         }
 
         {
@@ -271,6 +484,7 @@ impl StreamContext {
             slice_decoder_pool: None,
             #[cfg(feature = "slice-stream-gpl")]
             has_presented_slice_frame: false,
+            has_presented_frame: false,
         };
 
         this.update_reference_space();
@@ -375,9 +589,15 @@ impl StreamContext {
             return;
         };
 
+        #[cfg(target_os = "android")]
+        self.renderer.complete_deferred_slice_release();
+
         if self.slice_decoder_pool.is_none() {
             let frame_interval =
                 Duration::from_secs_f32(1.0 / self.config.refresh_rate_hint.max(1.0));
+            let layout_mode = slice_layout_mode_name(&slice_cfg);
+            let fix_limited_range = self.core_context.platform() != Platform::SamsungGalaxyXR
+                && !self.config.enable_hdr;
             let pool_cfg = SliceDecoderPoolConfig {
                 codec,
                 slice_config: slice_cfg,
@@ -386,16 +606,23 @@ impl StreamContext {
                 buffering_history_weight: self.config.buffering_history_weight,
                 options: self.config.decoder_options.clone(),
                 frame_interval,
+                fallback_fix_limited_range: fix_limited_range,
+                layout_mode,
+                #[cfg(target_os = "android")]
+                native_fence_sync: self.renderer.supports_native_fence_sync(),
+                #[cfg(target_os = "android")]
+                buffer_invalidations: self.renderer.slice_buffer_invalidations(),
             };
 
             let ctx = Arc::clone(&self.core_context);
             match video_decoder::create_slice_decoder_pool(pool_cfg, move |event| match event {
                 SliceDecoderEvent::SliceDecoded {
                     timestamp,
+                    ready_at,
                     slice_id,
                     frame_completed,
                 } => {
-                    ctx.report_slice_decoded(timestamp, slice_id, frame_completed);
+                    ctx.report_slice_decoded(timestamp, ready_at, slice_id, frame_completed);
                 }
                 SliceDecoderEvent::SliceError {
                     slice_id,
@@ -461,12 +688,18 @@ impl StreamContext {
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
-    ) -> (ProjectionLayerBuilder<'_>, Duration) {
-        let frame_poll_deadline = Instant::now()
+    ) -> (ProjectionLayerBuilder<'_>, Duration, StreamFrameTiming) {
+        #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+        self.renderer.complete_deferred_slice_release();
+
+        let poll_start = Instant::now();
+        let frame_poll_deadline = poll_start
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
 
+        let mut frame_ready_at = None;
+        let frame_poll_wait;
         #[cfg(feature = "slice-stream-gpl")]
         let slice_frame_result = if self.config.slice_config.is_some() {
             Some(
@@ -479,9 +712,11 @@ impl StreamContext {
         };
 
         #[cfg(feature = "slice-stream-gpl")]
-        let (timestamp, frame_metadata, buffer_ptr, has_new_frame, slice_frame_to_render) =
+        let (timestamp, frame_metadata, buffer_ptr, has_new_frame, mut slice_frame_to_render) =
             if let Some(maybe_assembled) = slice_frame_result {
+                frame_poll_wait = poll_start.elapsed();
                 if let Some(assembled) = maybe_assembled {
+                    frame_ready_at = Some(assembled.ready_at);
                     if let Some(metadata) = self.core_context.report_slice_compositor_start(
                         assembled.timestamp,
                         assembled.decoded_mask,
@@ -515,7 +750,9 @@ impl StreamContext {
                     .decoder
                     .as_mut()
                     .and_then(|(_, source)| source.wait_for_frame(frame_poll_deadline));
-                if let Some((timestamp, buffer_ptr)) = frame_result {
+                frame_poll_wait = poll_start.elapsed();
+                if let Some((timestamp, buffer_ptr, ready_at)) = frame_result {
+                    frame_ready_at = Some(ready_at);
                     if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
                         self.last_good_video_frame_metadata = VideoFrameMetadata {
                             foveation_center_shifts: metadata
@@ -548,7 +785,9 @@ impl StreamContext {
                 .decoder
                 .as_mut()
                 .and_then(|(_, source)| source.wait_for_frame(frame_poll_deadline));
-            if let Some((timestamp, buffer_ptr)) = frame_result {
+            frame_poll_wait = poll_start.elapsed();
+            if let Some((timestamp, buffer_ptr, ready_at)) = frame_result {
+                frame_ready_at = Some(ready_at);
                 if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
                     self.last_good_video_frame_metadata = VideoFrameMetadata {
                         foveation_center_shifts: metadata
@@ -575,9 +814,11 @@ impl StreamContext {
             }
         };
         let view_params = frame_metadata.view_params;
+        let last_ready_to_render = frame_ready_at.map(|ready_at| ready_at.elapsed());
 
         let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
         let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
+        let swapchain_wait_start = Instant::now();
 
         self.swapchains[0]
             .wait_image(xr::Duration::INFINITE)
@@ -585,6 +826,7 @@ impl StreamContext {
         self.swapchains[1]
             .wait_image(xr::Duration::INFINITE)
             .unwrap();
+        let swapchain_wait = swapchain_wait_start.elapsed();
 
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
@@ -648,13 +890,20 @@ impl StreamContext {
             .map(|centers| centers.map(Vec2::from_array));
 
         #[cfg(feature = "slice-stream-gpl")]
-        if let Some(slice_cfg) = &self.config.slice_config {
-            let (surfaces, partial_carryover) = match &slice_frame_to_render {
+        let partial_frame = slice_frame_to_render
+            .as_ref()
+            .is_some_and(|frame| frame.is_carryover_partial);
+        #[cfg(not(feature = "slice-stream-gpl"))]
+        let partial_frame = false;
+
+        #[cfg(feature = "slice-stream-gpl")]
+        let stream_render_timing = if let Some(slice_cfg) = &self.config.slice_config {
+            let (surfaces, partial_carryover) = match &mut slice_frame_to_render {
                 Some(assembled) => (
-                    assembled.surfaces.as_slice(),
+                    assembled.surfaces.as_mut_slice(),
                     assembled.is_carryover_partial,
                 ),
-                None => (&[][..], false),
+                None => (&mut [][..], false),
             };
             self.renderer.render_slices(
                 surfaces,
@@ -663,26 +912,53 @@ impl StreamContext {
                 stream_view_params,
                 self.config.passthrough.as_ref(),
                 foveation_shifts,
-            );
+                #[cfg(target_os = "android")]
+                |completion| {
+                    self.slice_decoder_pool
+                        .as_mut()
+                        .is_none_or(|pool| pool.release_completed_frame(completion))
+                },
+                #[cfg(not(target_os = "android"))]
+                |_| true,
+            )
         } else {
             self.renderer.render(
                 buffer_ptr,
                 stream_view_params,
                 self.config.passthrough.as_ref(),
                 foveation_shifts,
-            );
-        }
+            )
+        };
 
         #[cfg(not(feature = "slice-stream-gpl"))]
-        self.renderer.render(
+        let stream_render_timing = self.renderer.render(
             buffer_ptr,
             stream_view_params,
             self.config.passthrough.as_ref(),
             foveation_shifts,
         );
 
+        let staging_updated = stream_render_timing.staging_updated;
+        let frame_timing = StreamFrameTiming {
+            last_ready_to_render,
+            staging_cpu: stream_render_timing.staging_cpu,
+            staging_gpu: stream_render_timing.staging_gpu,
+            stream_submit_cpu: stream_render_timing.stream_submit_cpu,
+            swapchain_wait,
+            frame_poll_wait,
+            complete_frame: staging_updated && !partial_frame,
+            partial_frame: staging_updated && partial_frame,
+            reuse_frame: !staging_updated && self.has_presented_frame,
+            deadline_miss: !has_new_frame && self.has_presented_frame,
+        };
+
         self.swapchains[0].release_image().unwrap();
         self.swapchains[1].release_image().unwrap();
+        #[cfg(target_os = "android")]
+        if staging_updated && !self.has_presented_frame {
+            alvr_client_core::log_stream_fds("started");
+        }
+        self.has_presented_frame |= staging_updated;
 
         #[cfg(feature = "slice-stream-gpl")]
         if self.config.slice_config.is_some() {
@@ -753,14 +1029,42 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        (layer, openxr_display_time)
+        (layer, openxr_display_time, frame_timing)
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn log_slice_metrics(&mut self) {
+        if self.config.slice_config.is_none() {
+            return;
+        }
+        let (cache, acquire) = self.renderer.take_slice_metrics();
+        let reader = self
+            .slice_decoder_pool
+            .as_mut()
+            .map_or_else(Default::default, SliceDecoderPoolSource::take_reader_metrics);
+        let acq_err = acquire.errors + reader.acquire_dup_errors;
+        let level = if acq_err != 0 || reader.rel_err != 0 || reader.max_images_acquired_errs != 0 {
+            alvr_common::log::Level::Warn
+        } else {
+            alvr_common::log::Level::Info
+        };
+        alvr_common::log::log!(
+            level,
+            "[stream-perf] 300-frame egl_cache hits={} misses={} evictions={} invalidations={} active_entries={}; native_fence acq_waited={} acq_already_signaled={} acq_err={} rel_ok={} rel_err={}; reader max_images_acquired_errs={}",
+            cache.hits, cache.misses, cache.evictions, cache.invalidations, cache.active_entries,
+            acquire.waited, acquire.already_signaled, acq_err, reader.rel_ok, reader.rel_err,
+            reader.max_images_acquired_errs,
+        );
     }
 }
 
 impl Drop for StreamContext {
     fn drop(&mut self) {
+        #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+        self.renderer.complete_deferred_slice_release();
         self.input_thread_running.set(false);
         self.input_thread.take().unwrap().join().ok();
+        self.renderer.prepare_swapchain_destruction();
     }
 }
 

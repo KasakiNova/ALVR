@@ -1,27 +1,58 @@
 use super::{GraphicsContext, ck};
+#[cfg(feature = "slice-stream-gpl")]
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use alvr_common::glam::{IVec2, UVec2};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_slice_stream::{
     BufferExtent, ColorStandard, CropRect, EyeHalf, SliceEyeTarget, SliceStreamConfig,
-    bt601_to_bt709_matrix, compute_slice_uv_params, uv_math::identity_color_matrix,
+    bt601_to_bt709_matrix, compute_slice_uv_params,
 };
+use std::cell::{OnceCell, RefCell};
 use glow::{self as gl, HasContext};
-use std::{ffi::c_void, rc::Rc};
+use std::{ffi::c_void, rc::Rc, time::Duration};
+#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+use std::{cell::Cell, os::fd::OwnedFd, sync::Arc};
+#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+use crate::{BufferKey, SliceBufferInvalidations, slice_import_cache::SliceImportCache};
 
 #[cfg(feature = "slice-stream-gpl")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct DecodedSliceSurface {
     pub slice_id: u8,
     pub hardware_buffer: *mut c_void,
     pub buffer_extent: BufferExtent,
     pub crop_rect: CropRect,
     pub color_standard: ColorStandard,
+    pub raw_range: Option<i32>,
+    #[cfg(target_os = "android")]
+    pub acquire_fence: Option<OwnedFd>,
+    #[cfg(target_os = "android")]
+    pub reader_generation: u64,
+    #[cfg(target_os = "android")]
+    pub buffer_key: BufferKey,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+#[derive(Default)]
+pub struct SliceCompletion {
+    pub sampled_mask: u32,
+    #[cfg(target_os = "android")]
+    pub fence: Option<OwnedFd>,
+}
+
+#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+#[derive(Default)]
+pub struct SliceAcquireMetrics {
+    pub waited: u64,
+    pub already_signaled: u64,
+    pub errors: u64,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
 struct StagingSliceProgram {
     program: gl::Program,
+    egl_cache_cap: usize,
+    restore_oes_full_range: bool,
     dst_rect_norm_uloc: gl::UniformLocation,
     uv_offset_uloc: gl::UniformLocation,
     uv_scale_uloc: gl::UniformLocation,
@@ -30,7 +61,141 @@ struct StagingSliceProgram {
     dst_size_px_uloc: gl::UniformLocation,
     overlap_band_px_uloc: gl::UniformLocation,
     feather_px_uloc: gl::UniformLocation,
-    color_matrix_uloc: gl::UniformLocation,
+    staging_modes_uloc: gl::UniformLocation,
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+fn slice_cache_capacity(slice_count: u8) -> usize {
+    (usize::from(slice_count) * 24).clamp(64, 256)
+}
+
+#[cfg(feature = "slice-stream-gpl")]
+pub fn effective_slice_fix_limited_range(is_hdr: bool, raw_range: Option<i32>, fallback: bool) -> bool {
+    !is_hdr && match raw_range {
+        Some(1) => false, // Android COLOR_RANGE_FULL
+        Some(2) => true,  // Android COLOR_RANGE_LIMITED
+        _ => fallback,
+    }
+}
+
+#[cfg(all(test, feature = "slice-stream-gpl"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_capacity_covers_large_layouts_with_a_ceiling() {
+        for (count, capacity) in [(2, 64), (3, 72), (4, 96), (8, 192), (u8::MAX, 256)] {
+            assert_eq!(slice_cache_capacity(count), capacity);
+        }
+    }
+
+    #[test]
+    fn decoder_range_overrides_sdr_fallback_but_never_hdr() {
+        assert!(!effective_slice_fix_limited_range(false, Some(1), true));
+        assert!(effective_slice_fix_limited_range(false, Some(2), false));
+        assert!(effective_slice_fix_limited_range(false, None, true));
+        assert!(!effective_slice_fix_limited_range(false, None, false));
+        assert!(!effective_slice_fix_limited_range(true, Some(2), true));
+    }
+}
+
+struct StagingProgram {
+    program: gl::Program,
+    view_idx_uloc: gl::UniformLocation,
+}
+
+const GPU_QUERY_SLOTS: usize = 4;
+const GL_TIME_ELAPSED_EXT: u32 = 0x88BF;
+const GL_QUERY_RESULT_AVAILABLE_EXT: u32 = 0x8867;
+const GL_QUERY_RESULT_EXT: u32 = 0x8866;
+const GL_GPU_DISJOINT_EXT: u32 = 0x8FBB;
+
+struct StagingGpuTimer {
+    queries: [u32; GPU_QUERY_SLOTS],
+    // None is free. Some(false) has a pending but invalid result.
+    pending: [Option<bool>; GPU_QUERY_SLOTS],
+    next: usize,
+    begin: unsafe extern "system" fn(u32, u32),
+    end: unsafe extern "system" fn(u32),
+    available: unsafe extern "system" fn(u32, u32, *mut u32),
+    result: unsafe extern "system" fn(u32, u32, *mut u64),
+    delete: unsafe extern "system" fn(i32, *const u32),
+}
+
+impl StagingGpuTimer {
+    #[cfg(target_os = "android")]
+    fn new(context: &GraphicsContext) -> Option<Self> {
+        if !context.gl_context.supported_extensions().contains("GL_EXT_disjoint_timer_query") {
+            return None;
+        }
+        let adapter = unsafe { context.adapter.as_hal::<wgpu::hal::api::Gles>() }?;
+        let egl = adapter.adapter_context().egl_instance()?;
+        macro_rules! load {
+            ($name:literal, $ty:ty) => {
+                unsafe { std::mem::transmute::<_, $ty>(egl.get_proc_address($name)?) }
+            };
+        }
+        let mut timer = Self {
+            queries: [0; GPU_QUERY_SLOTS],
+            pending: [None; GPU_QUERY_SLOTS],
+            next: 0,
+            begin: load!("glBeginQueryEXT", unsafe extern "system" fn(u32, u32)),
+            end: load!("glEndQueryEXT", unsafe extern "system" fn(u32)),
+            available: load!("glGetQueryObjectuivEXT", unsafe extern "system" fn(u32, u32, *mut u32)),
+            result: load!("glGetQueryObjectui64vEXT", unsafe extern "system" fn(u32, u32, *mut u64)),
+            delete: load!("glDeleteQueriesEXT", unsafe extern "system" fn(i32, *const u32)),
+        };
+        let generate = load!("glGenQueriesEXT", unsafe extern "system" fn(i32, *mut u32));
+        unsafe { generate(GPU_QUERY_SLOTS as i32, timer.queries.as_mut_ptr()) };
+        (!timer.queries.contains(&0)).then_some(timer)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn new(_: &GraphicsContext) -> Option<Self> {
+        None
+    }
+
+    fn poll(&mut self, gl: &gl::Context) -> Option<Duration> {
+        let slot = self.next;
+        let valid = self.pending[slot]?;
+        let mut available = 0;
+        unsafe { (self.available)(self.queries[slot], GL_QUERY_RESULT_AVAILABLE_EXT, &mut available) };
+        if available == 0 {
+            return None;
+        }
+        self.pending[slot] = None;
+        if unsafe { gl.get_parameter_i32(GL_GPU_DISJOINT_EXT) } != 0 {
+            for valid in self.pending.iter_mut().flatten() {
+                *valid = false;
+            }
+        } else if valid {
+            let mut nanos = 0;
+            unsafe { (self.result)(self.queries[slot], GL_QUERY_RESULT_EXT, &mut nanos) };
+            return Some(Duration::from_nanos(nanos));
+        }
+        None
+    }
+
+    fn begin(&mut self) -> bool {
+        let slot = self.next;
+        self.next = (slot + 1) % GPU_QUERY_SLOTS;
+        if self.pending[slot].is_some() {
+            return false;
+        }
+        unsafe { (self.begin)(GL_TIME_ELAPSED_EXT, self.queries[slot]) };
+        self.pending[slot] = Some(true);
+        true
+    }
+
+    fn end(&self) {
+        unsafe { (self.end)(GL_TIME_ELAPSED_EXT) };
+    }
+}
+
+impl Drop for StagingGpuTimer {
+    fn drop(&mut self) {
+        unsafe { (self.delete)(GPU_QUERY_SLOTS as i32, self.queries.as_ptr()) };
+    }
 }
 
 fn create_program(
@@ -79,15 +244,25 @@ fn create_program(
 
 pub struct StagingRenderer {
     context: Rc<GraphicsContext>,
-    program: gl::Program,
-    view_idx_uloc: gl::UniformLocation,
+    program: OnceCell<StagingProgram>,
     surface_texture: gl::Texture,
+    #[cfg(all(feature = "slice-stream-gpl", not(target_os = "android")))]
+    slice_textures: OnceCell<[gl::Texture; alvr_slice_stream::MAX_SLICES]>,
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    slice_cache: RefCell<SliceImportCache>,
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    slice_invalidations: OnceCell<Arc<SliceBufferInvalidations>>,
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    slice_acquire_metrics: RefCell<SliceAcquireMetrics>,
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    // Some(None) still needs a completion barrier: GL fence creation failed.
+    deferred_release: Cell<Option<Option<gl::Fence>>>,
     framebuffers: [gl::Framebuffer; 2],
     viewport_size: IVec2,
-    #[cfg(feature = "slice-stream-gpl")]
     fix_limited_range: bool,
     #[cfg(feature = "slice-stream-gpl")]
-    slice_program: Option<StagingSliceProgram>,
+    slice_program: OnceCell<StagingSliceProgram>,
+    gpu_timer: RefCell<Option<StagingGpuTimer>>,
 }
 
 impl StagingRenderer {
@@ -100,20 +275,8 @@ impl StagingRenderer {
         let gl = &context.gl_context;
         context.make_current();
 
-        // Add #defines into the shader after the first line
-        let mut frag_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
-            .lines()
-            .collect();
-        if fix_limited_range {
-            frag_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
-        }
-        let frag_str = frag_lines.join("\n");
-
-        let program = create_program(
-            gl,
-            include_str!("../resources/staging_vertex.glsl"),
-            frag_str.as_str(),
-        );
+        let gpu_timer = StagingGpuTimer::new(&context);
+        alvr_common::info!("[stream-perf] staging_gpu_timer={}", gpu_timer.is_some());
 
         unsafe {
             // This is an external surface and storage should not be initialized
@@ -136,27 +299,44 @@ impl StagingRenderer {
 
             ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
 
-            let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
-
             Self {
                 context,
-                program,
+                program: OnceCell::new(),
                 surface_texture,
-                view_idx_uloc,
+                #[cfg(all(feature = "slice-stream-gpl", not(target_os = "android")))]
+                slice_textures: OnceCell::new(),
+                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                slice_cache: RefCell::default(),
+                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                slice_invalidations: OnceCell::new(),
+                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                slice_acquire_metrics: RefCell::default(),
+                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                deferred_release: Cell::new(None),
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
-                #[cfg(feature = "slice-stream-gpl")]
                 fix_limited_range,
                 #[cfg(feature = "slice-stream-gpl")]
-                slice_program: None,
+                slice_program: OnceCell::new(),
+                gpu_timer: RefCell::new(gpu_timer),
             }
         }
     }
 
     #[cfg(feature = "slice-stream-gpl")]
-    pub fn enable_slice_rendering(&mut self) {
-        if self.slice_program.is_some() {
-            return;
+    pub(crate) fn enable_slice_rendering(
+        &mut self,
+        slice_count: u8,
+        is_hdr: bool,
+        restore_oes_full_range: bool,
+    ) -> usize {
+        if let Some(program) = self.slice_program.get() {
+            return program.egl_cache_cap;
+        }
+        let egl_cache_cap = slice_cache_capacity(slice_count);
+        let restore_oes_full_range = restore_oes_full_range && !is_hdr;
+        if restore_oes_full_range {
+            alvr_common::info!("[stream-perf] Quest 2 SDR OES full-range normalization enabled");
         }
 
         let gl = &self.context.gl_context;
@@ -167,8 +347,8 @@ impl StagingRenderer {
         )
         .lines()
         .collect();
-        if self.fix_limited_range {
-            frag_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
+        if is_hdr {
+            frag_lines.insert(1, "#define STAGING_HDR");
         }
         let frag_str = frag_lines.join("\n");
 
@@ -193,9 +373,19 @@ impl StagingRenderer {
             let feather_px_uloc = ck!(gl.get_uniform_location(program, "u_feather_px")).unwrap();
             let color_matrix_uloc =
                 ck!(gl.get_uniform_location(program, "u_color_matrix")).unwrap();
+            let staging_modes_uloc =
+                ck!(gl.get_uniform_location(program, "u_staging_modes")).unwrap();
+            let m = bt601_to_bt709_matrix();
+            // GLSL expects column-major order.
+            let columns = [m[0][0], m[1][0], m[2][0], m[0][1], m[1][1], m[2][1], m[0][2], m[1][2], m[2][2]];
+            ck!(gl.use_program(Some(program)));
+            ck!(gl.uniform_matrix_3_f32_slice(Some(&color_matrix_uloc), false, &columns));
+            ck!(gl.use_program(None));
 
-            self.slice_program = Some(StagingSliceProgram {
+            self.slice_program.set(StagingSliceProgram {
                 program,
+                egl_cache_cap,
+                restore_oes_full_range,
                 dst_rect_norm_uloc,
                 uv_offset_uloc,
                 uv_scale_uloc,
@@ -204,27 +394,119 @@ impl StagingRenderer {
                 dst_size_px_uloc,
                 overlap_band_px_uloc,
                 feather_px_uloc,
-                color_matrix_uloc,
-            });
+                staging_modes_uloc,
+            }).ok();
+        }
+        egl_cache_cap
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn slice_buffer_invalidations(&self) -> Arc<SliceBufferInvalidations> {
+        Arc::clone(self.slice_invalidations.get_or_init(Arc::default))
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn take_slice_metrics(&self) -> (crate::SliceImportMetrics, SliceAcquireMetrics) {
+        (
+            self.slice_cache.borrow_mut().take_metrics(),
+            std::mem::take(&mut *self.slice_acquire_metrics.borrow_mut()),
+        )
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn defer_slice_release(&self) {
+        let sync = unsafe { self.context.gl_context.fence_sync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
+        debug_assert!(self.deferred_release.get().is_none());
+        self.deferred_release.set(Some(sync.ok()));
+    }
+
+    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    pub fn complete_deferred_slice_release(&self) {
+        let Some(sync) = self.deferred_release.take() else {
+            return;
+        };
+        self.context.make_current();
+        let gl = &self.context.gl_context;
+        unsafe {
+            if !sync.is_some_and(|sync| matches!(
+                gl.client_wait_sync(sync, gl::SYNC_FLUSH_COMMANDS_BIT, 0),
+                gl::ALREADY_SIGNALED | gl::CONDITION_SATISFIED
+            )) {
+                // A delayed drop alone does not guarantee that the decoder can reuse the buffer.
+                gl.finish();
+            }
+            if let Some(sync) = sync {
+                gl.delete_sync(sync);
+            }
         }
     }
 
     #[cfg(feature = "slice-stream-gpl")]
     pub fn render_slices(
         &self,
-        slices: &[DecodedSliceSurface],
+        slices: &mut [DecodedSliceSurface],
         config: &SliceStreamConfig,
         partial_carryover: bool,
-    ) {
-        let Some(slice_prog) = &self.slice_program else {
-            return;
-        };
-
+    ) -> (SliceCompletion, Option<Duration>) {
         let gl = &self.context.gl_context;
         self.context.make_current();
+        let gpu_time = self.gpu_timer.borrow_mut().as_mut().and_then(|timer| timer.poll(gl));
+        let Some(slice_prog) = self.slice_program.get() else {
+            return (SliceCompletion::default(), gpu_time);
+        };
+
+        let mut textures = [None; alvr_slice_stream::MAX_SLICES];
+        if slices.len() > textures.len() {
+            return (SliceCompletion::default(), gpu_time);
+        }
+        #[cfg(target_os = "android")]
+        let prepared = {
+            let mut cache = self.slice_cache.borrow_mut();
+            if let Some(invalidations) = self.slice_invalidations.get() {
+                cache.begin_frame(&self.context, invalidations);
+            }
+            let mut metrics = self.slice_acquire_metrics.borrow_mut();
+            slices.iter_mut().zip(&mut textures).all(|(surface, slot)| {
+                if let Some(fd) = surface.acquire_fence.take() {
+                    if self.context.wait_native_fence_fd(fd).is_err() {
+                        metrics.errors += 1;
+                        return false;
+                    }
+                    metrics.waited += 1;
+                } else if self.context.supports_native_fence_sync() {
+                    metrics.already_signaled += 1;
+                }
+                *slot = unsafe {
+                    cache.texture(
+                        &self.context,
+                        (surface.reader_generation, surface.buffer_key),
+                        surface.hardware_buffer,
+                        slice_prog.egl_cache_cap,
+                    )
+                };
+                slot.is_some()
+            })
+        };
+
+        #[cfg(not(target_os = "android"))]
+        let prepared = {
+            let slots = self.slice_textures.get_or_init(|| unsafe {
+                std::array::from_fn(|_| ck!(gl.create_texture().unwrap()))
+            });
+            slices.iter().zip(slots).zip(&mut textures).all(|((surface, &texture), slot)| {
+                *slot = Some(texture);
+                unsafe { self.context.bind_ahardwarebuffer(surface.hardware_buffer, texture) }
+            })
+        };
+
+        // A failed wait or import must leave both eyes' staging pixels intact.
+        if !prepared {
+            return (SliceCompletion::default(), gpu_time);
+        }
 
         let eye_w = self.viewport_size.x.max(1) as u32;
         let eye_h = self.viewport_size.y.max(1) as u32;
+        let is_hdr = config.color_space.is_hdr();
 
         let mut eye_slice_counts = [0usize; 2];
         for desc in &config.slices {
@@ -237,12 +519,18 @@ impl StagingRenderer {
                 }
             }
         }
-
+        let mut timer = self.gpu_timer.borrow_mut();
+        let query_active = timer.as_mut().is_some_and(StagingGpuTimer::begin);
+        let mut sampled_mask = 0;
         unsafe {
             ck!(gl.use_program(Some(slice_prog.program)));
             ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
+            ck!(gl.disable(gl::DEPTH_TEST));
             ck!(gl.disable(gl::STENCIL_TEST));
-
+            ck!(gl.depth_mask(false));
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_sampler(0, None));
+            ck!(gl.uniform_1_f32(Some(&slice_prog.feather_px_uloc), f32::from(config.feather_px)));
             for (eye_idx, framebuffer) in self.framebuffers.iter().enumerate() {
                 ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
 
@@ -261,11 +549,9 @@ impl StagingRenderer {
                 } else {
                     ck!(gl.disable(gl::BLEND));
                 }
+                ck!(gl.enable(gl::SCISSOR_TEST));
 
-                for surface in slices {
-                    if surface.hardware_buffer.is_null() {
-                        continue;
-                    }
+                for (surface, texture) in slices.iter().zip(textures.into_iter().flatten()) {
                     let Some(desc) = config.slices.get(usize::from(surface.slice_id)) else {
                         continue;
                     };
@@ -332,86 +618,46 @@ impl StagingRenderer {
                         [0.0; 4]
                     };
 
-                    let color_mat = if !config.color_space.is_hdr()
-                        && surface.color_standard == ColorStandard::Bt601
-                    {
-                        bt601_to_bt709_matrix()
-                    } else {
-                        identity_color_matrix()
+                    let has_overlap = overlap_band != [0.0; 4];
+                    let apply_matrix = !is_hdr && surface.color_standard == ColorStandard::Bt601;
+                    let range_mode = match surface.raw_range {
+                        // Quest's RGB sampler expands full-range content as studio swing.
+                        Some(1) if slice_prog.restore_oes_full_range => 3,
+                        range if effective_slice_fix_limited_range(is_hdr, range, self.fix_limited_range) => {
+                            if range == Some(2) {
+                                2
+                            } else {
+                                1
+                            }
+                        }
+                        _ => 0,
                     };
-                    // Upload in GLSL column-major order with transpose = false for max driver safety.
-                    let color_mat_col_major = [
-                        color_mat[0][0],
-                        color_mat[1][0],
-                        color_mat[2][0],
-                        color_mat[0][1],
-                        color_mat[1][1],
-                        color_mat[2][1],
-                        color_mat[0][2],
-                        color_mat[1][2],
-                        color_mat[2][2],
-                    ];
 
-                    ck!(gl.enable(gl::SCISSOR_TEST));
                     ck!(gl.scissor(dst_x as i32, dst_y as i32, dst_w as i32, dst_h as i32));
 
-                    self.context.render_ahardwarebuffer_using_texture(
-                        surface.hardware_buffer,
-                        self.surface_texture,
-                        || {
-                            ck!(gl.active_texture(gl::TEXTURE0));
-                            ck!(gl.bind_texture(
-                                GL_TEXTURE_EXTERNAL_OES,
-                                Some(self.surface_texture),
-                            ));
-                            ck!(gl.bind_sampler(0, None));
-
-                            ck!(gl.uniform_4_f32_slice(
-                                Some(&slice_prog.dst_rect_norm_uloc),
-                                &dst_rect_norm,
-                            ));
-                            ck!(gl.uniform_2_f32(
-                                Some(&slice_prog.uv_offset_uloc),
-                                uv_params.uv_offset[0],
-                                uv_params.uv_offset[1],
-                            ));
-                            ck!(gl.uniform_2_f32(
-                                Some(&slice_prog.uv_scale_uloc),
-                                uv_params.uv_scale[0],
-                                uv_params.uv_scale[1],
-                            ));
-                            ck!(gl.uniform_2_f32(
-                                Some(&slice_prog.uv_min_uloc),
-                                uv_params.uv_min[0],
-                                uv_params.uv_min[1],
-                            ));
-                            ck!(gl.uniform_2_f32(
-                                Some(&slice_prog.uv_max_uloc),
-                                uv_params.uv_max[0],
-                                uv_params.uv_max[1],
-                            ));
-                            ck!(gl.uniform_2_f32(
-                                Some(&slice_prog.dst_size_px_uloc),
-                                dst_w as f32,
-                                dst_h as f32,
-                            ));
-                            ck!(gl.uniform_4_f32_slice(
-                                Some(&slice_prog.overlap_band_px_uloc),
-                                &overlap_band,
-                            ));
-                            ck!(gl.uniform_1_f32(
-                                Some(&slice_prog.feather_px_uloc),
-                                f32::from(config.feather_px),
-                            ));
-                            ck!(gl.uniform_matrix_3_f32_slice(
-                                Some(&slice_prog.color_matrix_uloc),
-                                false,
-                                &color_mat_col_major,
-                            ));
-
-                            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                        },
-                    );
+                    // External textures must be rebound after a producer update. For driver
+                    // diagnostics, try reattaching the cached EGLImage here if rebinding is stale.
+                    ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture)));
+                    ck!(gl.uniform_4_f32_slice(Some(&slice_prog.dst_rect_norm_uloc), &dst_rect_norm));
+                    ck!(gl.uniform_2_f32(Some(&slice_prog.uv_offset_uloc), uv_params.uv_offset[0], uv_params.uv_offset[1]));
+                    ck!(gl.uniform_2_f32(Some(&slice_prog.uv_scale_uloc), uv_params.uv_scale[0], uv_params.uv_scale[1]));
+                    ck!(gl.uniform_2_f32(Some(&slice_prog.uv_min_uloc), uv_params.uv_min[0], uv_params.uv_min[1]));
+                    ck!(gl.uniform_2_f32(Some(&slice_prog.uv_max_uloc), uv_params.uv_max[0], uv_params.uv_max[1]));
+                    ck!(gl.uniform_3_i32(
+                        Some(&slice_prog.staging_modes_uloc),
+                        i32::from(apply_matrix), range_mode, i32::from(has_overlap),
+                    ));
+                    if has_overlap {
+                        ck!(gl.uniform_2_f32(Some(&slice_prog.dst_size_px_uloc), dst_w as f32, dst_h as f32));
+                        ck!(gl.uniform_4_f32_slice(Some(&slice_prog.overlap_band_px_uloc), &overlap_band));
+                    }
+                    if !partial_carryover && eye_slice_counts[eye_idx] == 1
+                        && (dst_x, dst_y, dst_w, dst_h) == (0, 0, eye_w, eye_h)
+                    {
+                        ck!(gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]));
+                    }
+                    ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+                    sampled_mask |= 1 << surface.slice_id;
                 }
             }
 
@@ -419,36 +665,72 @@ impl StagingRenderer {
             ck!(gl.disable(gl::SCISSOR_TEST));
             ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
         }
+        if query_active {
+            timer.as_ref().unwrap().end();
+        }
+        (
+            SliceCompletion {
+                sampled_mask,
+                #[cfg(target_os = "android")]
+                fence: if sampled_mask != 0 {
+                    self.context.create_completion_native_fence_fd()
+                } else {
+                    None
+                },
+            },
+            gpu_time,
+        )
     }
-
-    #[allow(unused_variables)]
-    pub fn render(&self, hardware_buffer: *mut c_void) {
+    pub fn render(&self, hardware_buffer: *mut c_void) -> (bool, Option<Duration>) {
         let gl = &self.context.gl_context;
         self.context.make_current();
+        let gpu_time = self.gpu_timer.borrow_mut().as_mut().and_then(|timer| timer.poll(gl));
 
         unsafe {
-            self.context.render_ahardwarebuffer_using_texture(
-                hardware_buffer,
-                self.surface_texture,
-                || {
-                    ck!(gl.use_program(Some(self.program)));
+            if !self.context.bind_ahardwarebuffer(hardware_buffer, self.surface_texture) {
+                return (false, gpu_time);
+            }
+            let program = self.program.get_or_init(|| {
+                let mut frag_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
+                    .lines()
+                    .collect();
+                if self.fix_limited_range {
+                    frag_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
+                }
+                let fragment_source = frag_lines.join("\n");
+                let program = create_program(
+                    gl,
+                    include_str!("../resources/staging_vertex.glsl"),
+                    &fragment_source,
+                );
+                StagingProgram {
+                    program,
+                    view_idx_uloc: ck!(gl.get_uniform_location(program, "view_idx")).unwrap(),
+                }
+            });
+            ck!(gl.use_program(Some(program.program)));
+            ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
+            ck!(gl.disable(gl::SCISSOR_TEST));
+            ck!(gl.disable(gl::DEPTH_TEST));
+            ck!(gl.disable(gl::STENCIL_TEST));
+            ck!(gl.disable(gl::BLEND));
+            ck!(gl.depth_mask(false));
+            ck!(gl.bind_sampler(0, None));
 
-                    ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
-                    ck!(gl.disable(gl::SCISSOR_TEST));
-                    ck!(gl.disable(gl::STENCIL_TEST));
-
-                    for (i, framebuffer) in self.framebuffers.iter().enumerate() {
-                        ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
-
-                        ck!(gl.active_texture(gl::TEXTURE0));
-                        ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
-                        ck!(gl.bind_sampler(0, None));
-                        ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
-                        ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                    }
-                },
-            )
-        };
+            let mut timer = self.gpu_timer.borrow_mut();
+            let query_active = timer.as_mut().is_some_and(StagingGpuTimer::begin);
+            for (i, framebuffer) in self.framebuffers.iter().enumerate() {
+                ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
+                ck!(gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]));
+                ck!(gl.uniform_1_i32(Some(&program.view_idx_uloc), i as i32));
+                ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+            }
+            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, None));
+            if query_active {
+                timer.as_ref().unwrap().end();
+            }
+        }
+        (true, gpu_time)
     }
 }
 
@@ -458,12 +740,23 @@ impl Drop for StagingRenderer {
         self.context.make_current();
 
         unsafe {
-            ck!(gl.delete_program(self.program));
+            if let Some(program) = self.program.get() {
+                ck!(gl.delete_program(program.program));
+            }
             #[cfg(feature = "slice-stream-gpl")]
-            if let Some(slice_prog) = &self.slice_program {
+            if let Some(slice_prog) = self.slice_program.get() {
                 ck!(gl.delete_program(slice_prog.program));
             }
+            self.gpu_timer.get_mut().take();
             ck!(gl.delete_texture(self.surface_texture));
+            #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+            self.slice_cache.get_mut().clear(&self.context);
+            #[cfg(all(feature = "slice-stream-gpl", not(target_os = "android")))]
+            if let Some(textures) = self.slice_textures.get() {
+                for &texture in textures {
+                    ck!(gl.delete_texture(texture));
+                }
+            }
             for framebuffer in &self.framebuffers {
                 ck!(gl.delete_framebuffer(*framebuffer));
             }

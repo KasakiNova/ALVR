@@ -162,10 +162,10 @@ impl StatisticsManager {
     pub fn report_slice_decoded(
         &mut self,
         target_timestamp: Duration,
+        now: Instant,
         slice_id: u8,
         frame_completed: bool,
     ) {
-        let now = Instant::now();
         let now_ns = self.monotonic_ns(now);
         if let Some(frame) = self
             .history_buffer

@@ -1,10 +1,18 @@
 mod lobby;
+#[cfg(all(feature = "slice-stream-gpl", any(target_os = "android", test)))]
+mod slice_import_cache;
 mod staging;
 mod stream;
 
 pub use lobby::*;
 #[cfg(feature = "slice-stream-gpl")]
-pub use staging::DecodedSliceSurface;
+pub use staging::{DecodedSliceSurface, SliceCompletion, effective_slice_fix_limited_range};
+#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+pub use slice_import_cache::{
+    BufferKey, SliceBufferInvalidations, SliceImportMetrics, ahb_get_id_available, hardware_buffer_key,
+};
+#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+pub use staging::SliceAcquireMetrics;
 pub use stream::*;
 
 use alvr_common::{
@@ -14,6 +22,8 @@ use alvr_common::{
 use glow::{self as gl, HasContext};
 use khronos_egl as egl;
 use std::{ffi::c_void, ptr};
+#[cfg(target_os = "android")]
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use wgpu::{
     Device, Extent3d, Instance, Queue, Texture, TextureDescriptor, TextureDimension, TextureFormat,
     TextureUsages, TextureView,
@@ -34,6 +44,20 @@ type CreateImageFn = unsafe extern "C" fn(
 type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> egl::Boolean;
 type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
 type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
+type GetErrorFn = unsafe extern "C" fn() -> egl::Int;
+
+#[cfg(target_os = "android")]
+const EGL_SYNC_NATIVE_FENCE_ANDROID: egl::Enum = 0x3144;
+#[cfg(target_os = "android")]
+const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: egl::Int = 0x3145;
+
+#[cfg(target_os = "android")]
+struct NativeFenceSync {
+    create: unsafe extern "system" fn(egl::EGLDisplay, egl::Enum, *const egl::Int) -> egl::EGLSync,
+    destroy: unsafe extern "system" fn(egl::EGLDisplay, egl::EGLSync) -> egl::Boolean,
+    wait: unsafe extern "system" fn(egl::EGLDisplay, egl::EGLSync, egl::Int) -> egl::Int,
+    dup_fd: unsafe extern "system" fn(egl::EGLDisplay, egl::EGLSync) -> egl::Int,
+}
 
 pub struct HandData {
     pub grip_motion: Option<DeviceMotion>,
@@ -220,10 +244,13 @@ pub struct GraphicsContext {
     #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
     dummy_surface: egl::Surface,
 
-    create_image: CreateImageFn,
-    destroy_image: DestroyImageFn,
-    get_native_client_buffer: GetNativeClientBufferFn,
-    image_target_texture_2d: ImageTargetTexture2DFn,
+    create_image: Option<CreateImageFn>,
+    destroy_image: Option<DestroyImageFn>,
+    get_native_client_buffer: Option<GetNativeClientBufferFn>,
+    image_target_texture_2d: Option<ImageTargetTexture2DFn>,
+    get_error: Option<GetErrorFn>,
+    #[cfg(target_os = "android")]
+    native_fence_sync: Option<NativeFenceSync>,
 }
 
 impl GraphicsContext {
@@ -273,6 +300,8 @@ impl GraphicsContext {
         let egl_display = raw_instance.raw_display();
         let egl_config = raw_instance.egl_config();
 
+        #[cfg(target_os = "android")]
+        let native_fence_sync;
         let (
             egl_context,
             gl_context,
@@ -281,6 +310,7 @@ impl GraphicsContext {
             destroy_image,
             get_native_client_buffer,
             image_target_texture_2d,
+            get_error,
         ) = unsafe {
             let raw_adapter = adapter.as_hal::<api::Gles>().unwrap();
             let adapter_context = raw_adapter.adapter_context();
@@ -309,17 +339,45 @@ impl GraphicsContext {
             });
 
             let get_fn_ptr = |fn_name| {
-                egl_instance
-                    .get_proc_address(fn_name)
-                    .map_or(ptr::null(), |f| f as *const c_void)
+                let function = egl_instance.get_proc_address(fn_name);
+                if function.is_none() {
+                    alvr_common::error!("Missing EGL/GL entrypoint {fn_name}");
+                }
+                function
             };
+            let create_image = get_fn_ptr(CREATE_IMAGE_FN_STR)
+                .map(|f| mem::transmute::<_, CreateImageFn>(f));
+            let destroy_image = get_fn_ptr(DESTROY_IMAGE_FN_STR)
+                .map(|f| mem::transmute::<_, DestroyImageFn>(f));
+            let get_native_client_buffer = get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR)
+                .map(|f| mem::transmute::<_, GetNativeClientBufferFn>(f));
+            let image_target_texture_2d = get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR)
+                .map(|f| mem::transmute::<_, ImageTargetTexture2DFn>(f));
+            let get_error = get_fn_ptr("eglGetError").map(|f| mem::transmute::<_, GetErrorFn>(f));
 
-            let create_image: CreateImageFn = mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR));
-            let destroy_image: DestroyImageFn = mem::transmute(get_fn_ptr(DESTROY_IMAGE_FN_STR));
-            let get_native_client_buffer: GetNativeClientBufferFn =
-                mem::transmute(get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR));
-            let image_target_texture_2d: ImageTargetTexture2DFn =
-                mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR));
+            #[cfg(target_os = "android")]
+            {
+                native_fence_sync = (|| {
+                    let extensions = egl_instance.query_string(Some(egl_display), egl::EXTENSIONS).ok()?;
+                    let required = [
+                        b"EGL_KHR_fence_sync".as_slice(),
+                        b"EGL_KHR_wait_sync",
+                        b"EGL_ANDROID_native_fence_sync",
+                    ];
+                    if !required.iter().all(|name| {
+                        extensions.to_bytes().split(|&b| b == b' ').any(|ext| ext == *name)
+                    }) || !gl_context.supported_extensions().contains("GL_OES_EGL_sync")
+                    {
+                        return None;
+                    }
+                    Some(NativeFenceSync {
+                        create: mem::transmute::<_, _>(get_fn_ptr("eglCreateSyncKHR")?),
+                        destroy: mem::transmute::<_, _>(get_fn_ptr("eglDestroySyncKHR")?),
+                        wait: mem::transmute::<_, _>(get_fn_ptr("eglWaitSyncKHR")?),
+                        dup_fd: mem::transmute::<_, _>(get_fn_ptr("eglDupNativeFenceFDANDROID")?),
+                    })
+                })();
+            }
 
             (
                 egl_context,
@@ -329,6 +387,7 @@ impl GraphicsContext {
                 destroy_image,
                 get_native_client_buffer,
                 image_target_texture_2d,
+                get_error,
             )
         };
 
@@ -346,6 +405,9 @@ impl GraphicsContext {
             destroy_image,
             get_native_client_buffer,
             image_target_texture_2d,
+            get_error,
+            #[cfg(target_os = "android")]
+            native_fence_sync,
         }
     }
 
@@ -371,46 +433,165 @@ impl GraphicsContext {
         };
     }
 
+    pub fn supports_native_fence_sync(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.native_fence_sync.is_some()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
+
+    /// Queue a server wait in this context, which must be current.
+    #[cfg(target_os = "android")]
+    pub fn wait_native_fence_fd(&self, fd: OwnedFd) -> Result<(), &'static str> {
+        let api = self.native_fence_sync.as_ref().ok_or("native fence sync unavailable")?;
+        let display = self.egl_display.as_ptr();
+        // EGL_ANDROID_native_fence_sync transfers the FD at the call boundary.
+        let attrs = [EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd.into_raw_fd(), egl::NONE];
+        let sync = unsafe { (api.create)(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs.as_ptr()) };
+        if sync.is_null() {
+            return Err("eglCreateSyncKHR(acquire)");
+        }
+        let waited = unsafe { (api.wait)(display, sync, 0) } != egl::FALSE as egl::Int;
+        let destroyed = unsafe { (api.destroy)(display, sync) } != egl::FALSE;
+        if !waited {
+            return Err("eglWaitSyncKHR");
+        }
+        if !destroyed {
+            return Err("eglDestroySyncKHR(acquire)");
+        }
+        Ok(())
+    }
+
+    /// Export a fence covering preceding commands in this context, which must be current.
+    #[cfg(target_os = "android")]
+    pub fn create_completion_native_fence_fd(&self) -> Option<OwnedFd> {
+        let api = self.native_fence_sync.as_ref()?;
+        let display = self.egl_display.as_ptr();
+        let sync = unsafe { (api.create)(display, EGL_SYNC_NATIVE_FENCE_ANDROID, &egl::NONE) };
+        if sync.is_null() {
+            return None;
+        }
+        // The native fence FD is not created until the first flush after fence insertion.
+        unsafe { self.gl_context.flush() };
+        let raw_fd = unsafe { (api.dup_fd)(display, sync) };
+        let fd = (raw_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        if unsafe { (api.destroy)(display, sync) } == egl::FALSE {
+            return None;
+        }
+        fd
+    }
+
+    fn log_egl_import_error(&self, operation: &str) {
+        if let Some(get_error) = self.get_error {
+            let error = unsafe { get_error() };
+            alvr_common::error!("{operation} failed: EGL error 0x{error:x}");
+        } else {
+            alvr_common::error!("{operation} failed (eglGetError unavailable)");
+        }
+    }
+
     /// # Safety
-    /// `buffer` must be a valid AHardwareBuffer.
-    /// `texture` must be a valid GL texture.
+    /// `buffer` must be a valid AHardwareBuffer and `texture` a valid GL texture.
+    pub(crate) unsafe fn bind_ahardwarebuffer(
+        &self,
+        buffer: *const c_void,
+        texture: gl::Texture,
+    ) -> bool {
+        let Some(image) = (unsafe { self.import_ahardwarebuffer(buffer, texture) }) else {
+            return false;
+        };
+        // The GL texture retains its EGLImage sibling after the EGL image handle is destroyed.
+        unsafe { self.destroy_ahardwarebuffer_image(image) }
+    }
+
+    /// # Safety
+    /// `buffer` and `texture` must be live, and this context must be current.
+    unsafe fn import_ahardwarebuffer(
+        &self,
+        buffer: *const c_void,
+        texture: gl::Texture,
+    ) -> Option<egl::EGLImage> {
+        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+        self.destroy_image?;
+
+        let (
+            Some(get_native_client_buffer),
+            Some(create_image),
+            Some(image_target_texture_2d),
+        ) = (
+            self.get_native_client_buffer,
+            self.create_image,
+            self.image_target_texture_2d,
+        )
+        else {
+            return None;
+        };
+        if buffer.is_null() {
+            return None;
+        }
+
+        let client_buffer = unsafe { get_native_client_buffer(buffer) };
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "get_native_client_buffer");
+        if client_buffer.is_null() {
+            alvr_common::error!("eglGetNativeClientBufferANDROID returned null");
+            return None;
+        }
+        let image = unsafe {
+            create_image(
+                self.egl_display.as_ptr(),
+                egl::NO_CONTEXT,
+                EGL_NATIVE_BUFFER_ANDROID,
+                client_buffer,
+                ptr::null(),
+            )
+        };
+        if image.is_null() {
+            self.log_egl_import_error("eglCreateImageKHR");
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "create_image");
+
+        unsafe {
+            self.gl_context.active_texture(gl::TEXTURE0);
+            self.gl_context
+                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+            image_target_texture_2d(GL_TEXTURE_EXTERNAL_OES, image);
+        }
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "image_target_texture_2d");
+
+        Some(image)
+    }
+
+    unsafe fn destroy_ahardwarebuffer_image(&self, image: egl::EGLImage) -> bool {
+        if unsafe { self.destroy_image.unwrap()(self.egl_display.as_ptr(), image) } == egl::FALSE {
+            self.log_egl_import_error("eglDestroyImageKHR");
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "destroy_image");
+        true
+    }
+
+    /// # Safety
+    /// `buffer` must be a valid AHardwareBuffer and `texture` a valid GL texture.
     pub unsafe fn render_ahardwarebuffer_using_texture(
         &self,
         buffer: *const c_void,
         texture: gl::Texture,
         render_cb: impl FnOnce(),
-    ) {
-        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
-
-        if !buffer.is_null() {
-            let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
-            check_error(&self.gl_context, "get_native_client_buffer");
-
-            let image = unsafe {
-                (self.create_image)(
-                    self.egl_display.as_ptr(),
-                    egl::NO_CONTEXT,
-                    EGL_NATIVE_BUFFER_ANDROID,
-                    client_buffer,
-                    ptr::null(),
-                )
-            };
-            check_error(&self.gl_context, "create_image");
-
-            unsafe {
-                self.gl_context
-                    .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture))
-            };
-            check_error(&self.gl_context, "bind texture OES");
-
-            unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
-            check_error(&self.gl_context, "image_target_texture_2d");
-
-            render_cb();
-
-            unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
-            check_error(&self.gl_context, "destroy_image");
+    ) -> bool {
+        if !unsafe { self.bind_ahardwarebuffer(buffer, texture) } {
+            return false;
         }
+        render_cb();
+        true
     }
 }
 

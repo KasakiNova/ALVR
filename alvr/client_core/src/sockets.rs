@@ -302,6 +302,16 @@ impl Drop for AnnouncerSocket {
             );
             send_usb_ncm_mdns_packet(&goodbye, &ncm);
         }
+
+        // Dropping the handle alone leaves the mDNS thread and all its sockets alive.
+        match self.daemon.shutdown() {
+            Ok(status) => {
+                if let Err(err) = status.recv_timeout(std::time::Duration::from_secs(1)) {
+                    alvr_common::warn!("mDNS daemon did not confirm shutdown: {err}");
+                }
+            }
+            Err(err) => alvr_common::warn!("Could not shut down the mDNS daemon: {err}"),
+        }
     }
 }
 
