@@ -299,14 +299,23 @@ VideoEncoderNVENC::AcquireDirectSliceInputTexture(uint32_t slotIndex, DXGI_FORMA
 }
 
 void VideoEncoderNVENC::EmitSlicePackets(
-    std::vector<std::vector<uint8_t>>& vPacket, const alvr_slice_stream::SliceEncodeRequest& req
+    std::vector<std::vector<uint8_t>>& vPacket, const alvr_slice_stream::SliceEncodeRequest& req,
+    const std::vector<uint64_t>* frameIndices
 ) {
     const uint64_t done_us = GetTimestampUs();
-    const uint32_t offset_us = (done_us >= req.submit_time_us)
-        ? static_cast<uint32_t>(done_us - req.submit_time_us)
-        : 0u;
-
-    for (std::vector<uint8_t>& packet : vPacket) {
+    const alvr_slice_stream::SliceEncodeStamp direct {
+        req.frame_index, req.target_timestamp_ns, req.submit_time_us, req.insert_idr
+    };
+    for (size_t i = 0; i < vPacket.size(); ++i) {
+        const auto* stamp = frameIndices ? m_sliceStamps.Find((*frameIndices)[i]) : &direct;
+        if (!stamp) {
+            Error("[slice-stream] NVENC output has no matching frame index");
+            continue;
+        }
+        const uint32_t offset_us = (done_us >= stamp->submit_time_us)
+            ? static_cast<uint32_t>(done_us - stamp->submit_time_us)
+            : 0u;
+        auto& packet = vPacket[i];
         uint8_t* buf = packet.data();
         int len = static_cast<int>(packet.size());
 
@@ -330,14 +339,14 @@ void VideoEncoderNVENC::EmitSlicePackets(
         ParseSliceFrameNals(
             req.slice_id,
             req.slice_count,
-            req.frame_index,
+            stamp->frame_index,
             req.encoded_width,
             req.encoded_height,
             m_codec,
             buf,
             len,
-            req.target_timestamp_ns,
-            req.insert_idr,
+            stamp->target_timestamp_ns,
+            stamp->insert_idr,
             offset_us
         );
     }
@@ -409,8 +418,15 @@ void VideoEncoderNVENC::TransmitSlice(
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
 
-    m_NvNecoder->EncodeFrameSplit(vPacket, &picParams, req.d3d_submit_mutex);
-    EmitSlicePackets(vPacket, req);
+    if (m_NvNecoder->IsZeroOutputDelay()) {
+        m_NvNecoder->EncodeFrameSplit(vPacket, &picParams, req.d3d_submit_mutex);
+        EmitSlicePackets(vPacket, req);
+    } else {
+        picParams.inputTimeStamp = req.frame_index;
+        m_sliceStamps.Store(req);
+        m_NvNecoder->EncodeFrameSplit(vPacket, &picParams, req.d3d_submit_mutex, &m_delayedFrameIndices);
+        EmitSlicePackets(vPacket, req, &m_delayedFrameIndices);
+    }
 }
 #endif
 

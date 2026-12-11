@@ -356,13 +356,14 @@ void VideoEncoderSW::TransmitSlice(
     unmap_staging();
 
     m_encoderFrame->pict_type = req.insert_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-    m_encoderFrame->pts = req.target_timestamp_ns;
+    m_encoderFrame->pts = req.frame_index;
 
     int err = avcodec_send_frame(m_codecContext, m_encoderFrame);
     if (err < 0) {
         Error("SW slice avcodec_send_frame failed: %d", err);
         return;
     }
+    m_sliceStamps.Store(req);
 
     while (true) {
         AVPacket* packet = av_packet_alloc();
@@ -371,21 +372,27 @@ void VideoEncoderSW::TransmitSlice(
             av_packet_free(&packet);
             break;
         }
+        const auto* stamp = m_sliceStamps.Find(packet->pts);
+        if (!stamp) {
+            Error("[slice-stream] software encoder output has no matching frame index");
+            av_packet_free(&packet);
+            continue;
+        }
         const uint64_t done_us = GetTimestampUs();
-        const uint32_t offset_us = (done_us >= req.submit_time_us)
-            ? static_cast<uint32_t>(done_us - req.submit_time_us)
+        const uint32_t offset_us = (done_us >= stamp->submit_time_us)
+            ? static_cast<uint32_t>(done_us - stamp->submit_time_us)
             : 0u;
         const bool isIdr = (packet->flags & AV_PKT_FLAG_KEY) != 0;
         ParseSliceFrameNals(
             req.slice_id,
             req.slice_count,
-            req.frame_index,
+            stamp->frame_index,
             req.encoded_width,
             req.encoded_height,
             m_codec,
             packet->data,
             packet->size,
-            static_cast<unsigned long long>(packet->pts),
+            stamp->target_timestamp_ns,
             isIdr,
             offset_us
         );

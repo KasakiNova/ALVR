@@ -20,7 +20,7 @@ alvr_filesystem = { path = "alvr/filesystem" }
 alvr_graphics = { path = "alvr/graphics", default-features = false }
 alvr_gui_common = { path = "alvr/gui_common" }
 alvr_packets = { path = "alvr/packets" }
-alvr_server_core = { path = "alvr/server_core"}
+alvr_server_core = { path = "alvr/server_core", default-features = false }
 alvr_server_io = { path = "alvr/server_io" }
 alvr_session = { path = "alvr/session" }
 alvr_sockets = { path = "alvr/sockets" }

@@ -617,12 +617,13 @@ impl StreamContext {
             let ctx = Arc::clone(&self.core_context);
             match video_decoder::create_slice_decoder_pool(pool_cfg, move |event| match event {
                 SliceDecoderEvent::SliceDecoded {
-                    timestamp,
+                    frame_index,
+                    timestamp: _,
                     ready_at,
                     slice_id,
                     frame_completed,
                 } => {
-                    ctx.report_slice_decoded(timestamp, ready_at, slice_id, frame_completed);
+                    ctx.report_slice_decoded(frame_index, ready_at, slice_id, frame_completed);
                 }
                 SliceDecoderEvent::SliceError {
                     slice_id,
@@ -664,8 +665,8 @@ impl StreamContext {
                 Ok(Some(mut sink)) => {
                     self.core_context.set_slice_decoder_input_callback(
                         slice_id,
-                        Box::new(move |timestamp, buffer| -> bool {
-                            sink.push_nal(timestamp, buffer)
+                        Box::new(move |frame_index, timestamp, buffer| -> bool {
+                            sink.push_nal(frame_index, timestamp, buffer)
                         }),
                     );
                 }
@@ -718,7 +719,7 @@ impl StreamContext {
                 if let Some(assembled) = maybe_assembled {
                     frame_ready_at = Some(assembled.ready_at);
                     if let Some(metadata) = self.core_context.report_slice_compositor_start(
-                        assembled.timestamp,
+                        assembled.frame_index,
                         assembled.decoded_mask,
                         assembled.carried_over_mask,
                     ) {
@@ -938,6 +939,11 @@ impl StreamContext {
             foveation_shifts,
         );
 
+        #[cfg(feature = "slice-stream-gpl")]
+        let submitted_frame_index = slice_frame_to_render
+            .as_ref()
+            .map(|frame| frame.frame_index);
+
         let staging_updated = stream_render_timing.staging_updated;
         let frame_timing = StreamFrameTiming {
             last_ready_to_render,
@@ -970,10 +976,16 @@ impl StreamContext {
         }
 
         if has_new_frame && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
-            self.core_context.report_submit(
-                timestamp,
-                vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
-            );
+            let vsync_queue =
+                vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64));
+            #[cfg(feature = "slice-stream-gpl")]
+            if let Some(frame_index) = submitted_frame_index {
+                self.core_context.report_slice_submit(frame_index, vsync_queue);
+            } else {
+                self.core_context.report_submit(timestamp, vsync_queue);
+            }
+            #[cfg(not(feature = "slice-stream-gpl"))]
+            self.core_context.report_submit(timestamp, vsync_queue);
         }
 
         let rect = xr::Rect2Di {

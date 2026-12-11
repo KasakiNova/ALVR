@@ -35,5 +35,8 @@ public:
     ) {
         Transmit(pTexture, req.presentation_time_us, req.target_timestamp_ns, req.insert_idr);
     }
+
+protected:
+    alvr_slice_stream::SliceEncodeStamps m_sliceStamps;
 #endif
 };

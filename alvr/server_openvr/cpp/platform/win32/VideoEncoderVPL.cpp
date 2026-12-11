@@ -187,6 +187,8 @@ void VideoEncoderVPL::TransmitSlice(
     if (!encSurface.surface) {
         return;
     }
+    encSurface.surface->Data.TimeStamp = req.frame_index;
+    m_sliceStamps.Store(req);
 
     mfxEncodeCtrl encodeCtrl = {};
     encodeCtrl.FrameType = req.insert_idr ? MFX_FRAMETYPE_IDR : 0;
@@ -225,21 +227,28 @@ void VideoEncoderVPL::TransmitSlice(
         } while (sts == MFX_WRN_IN_EXECUTION);
 
         if (sts == MFX_ERR_NONE) {
+            const auto* stamp = m_sliceStamps.Find(m_vplBitstream.TimeStamp);
+            if (!stamp) {
+                m_vplBitstream.DataOffset = 0;
+                m_vplBitstream.DataLength = 0;
+                VPL_WARN("slice output has no matching frame index");
+                return;
+            }
             const uint64_t done_us = GetTimestampUs();
-            const uint32_t offset_us = (done_us >= req.submit_time_us)
-                ? static_cast<uint32_t>(done_us - req.submit_time_us)
+            const uint32_t offset_us = (done_us >= stamp->submit_time_us)
+                ? static_cast<uint32_t>(done_us - stamp->submit_time_us)
                 : 0u;
             ParseSliceFrameNals(
                 req.slice_id,
                 req.slice_count,
-                req.frame_index,
+                stamp->frame_index,
                 req.encoded_width,
                 req.encoded_height,
                 m_codec,
                 reinterpret_cast<uint8_t*>(m_vplBitstream.Data + m_vplBitstream.DataOffset),
                 static_cast<int>(m_vplBitstream.DataLength),
-                req.target_timestamp_ns,
-                req.insert_idr,
+                stamp->target_timestamp_ns,
+                stamp->insert_idr,
                 offset_us
             );
             m_vplBitstream.DataOffset = 0;

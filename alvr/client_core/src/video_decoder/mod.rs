@@ -114,6 +114,7 @@ pub struct SliceDecoderPoolConfig {
 #[derive(Debug, Clone)]
 pub enum SliceDecoderEvent {
     SliceDecoded {
+        frame_index: u64,
         timestamp: Duration,
         ready_at: Instant,
         slice_id: u8,
@@ -129,6 +130,7 @@ pub enum SliceDecoderEvent {
 
 #[cfg(feature = "slice-stream-gpl")]
 pub struct AssembledSliceFrame {
+    pub frame_index: u64,
     pub timestamp: Duration,
     pub ready_at: Instant,
     pub surfaces: Vec<DecodedSliceSurface>,
@@ -155,10 +157,11 @@ pub struct SliceDecoderSliceSink {
 #[cfg(feature = "slice-stream-gpl")]
 impl SliceDecoderSliceSink {
     #[allow(unused_variables)]
-    pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {
+    pub fn push_nal(&mut self, frame_index: u64, timestamp: Duration, nal: &[u8]) -> bool {
         #[cfg(target_os = "android")]
         {
-            alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal)).unwrap_or(false)
+            alvr_common::show_err(self.inner.push_slice_frame_nal(frame_index, timestamp, nal))
+                .unwrap_or(false)
         }
         #[cfg(not(target_os = "android"))]
         false
@@ -236,4 +239,30 @@ pub fn create_slice_decoder_pool(
     }
     #[cfg(not(target_os = "android"))]
     Ok(SliceDecoderPoolSource {})
+}
+
+#[cfg(all(feature = "slice-stream-gpl", any(target_os = "android", test)))]
+fn take_pending_slice_frame(
+    pending: &mut std::collections::VecDeque<(u64, u64, u64)>,
+    seq: u64,
+) -> Option<(u64, u64)> {
+    // Out-of-order callbacks must not discard the earlier frame's association.
+    let position = pending.iter().position(|&(entry_seq, _, _)| entry_seq == seq)?;
+    let (_, frame_index, timestamp_ns) = pending.remove(position)?;
+    Some((frame_index, timestamp_ns))
+}
+
+#[cfg(all(test, feature = "slice-stream-gpl"))]
+mod slice_pts_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn fake_pts_keeps_repeated_pose_timestamps_and_out_of_order_outputs() {
+        let mut pending = VecDeque::from([(1, 10, 100), (2, 11, 100), (3, 12, 200)]);
+        assert_eq!(take_pending_slice_frame(&mut pending, 2), Some((11, 100)));
+        assert_eq!(take_pending_slice_frame(&mut pending, 1), Some((10, 100)));
+        assert_eq!(take_pending_slice_frame(&mut pending, 3), Some((12, 200)));
+        assert_eq!(take_pending_slice_frame(&mut pending, 3), None);
+    }
 }

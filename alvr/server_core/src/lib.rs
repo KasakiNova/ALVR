@@ -726,12 +726,15 @@ impl ServerCoreContext {
         let (evicted, completed) = {
             let mut guard = self.connection_context.slice_telemetry_joiner.lock();
             if let Some(joiner) = guard.as_mut() {
-                let evicted = if joiner.accumulator().find_record(target_ts_ns).is_none() {
-                    joiner.begin_frame(target_ts_ns, submit_ns, game_time_us, server_compositor_us)
-                } else {
-                    None
-                };
+                let evicted = joiner.begin_frame(
+                    frame_index,
+                    target_ts_ns,
+                    submit_ns,
+                    game_time_us,
+                    server_compositor_us,
+                );
                 let completed = joiner.record_slice_encoded(
+                    frame_index,
                     target_ts_ns,
                     slice_id,
                     now_ns,

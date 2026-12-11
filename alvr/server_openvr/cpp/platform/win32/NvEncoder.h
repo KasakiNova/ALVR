@@ -135,7 +135,8 @@ public:
     void EncodeFrameSplit(
         std::vector<std::vector<uint8_t>>& vPacket,
         NV_ENC_PIC_PARAMS* pPicParams,
-        std::mutex* submitMutex
+        std::mutex* submitMutex,
+        std::vector<uint64_t>* frameIndices = nullptr
     );
 
     /**

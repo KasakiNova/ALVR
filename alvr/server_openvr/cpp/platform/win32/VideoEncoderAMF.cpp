@@ -934,6 +934,8 @@ void VideoEncoderAMF::TransmitSlice(
     amf_pts start_time = amf_high_precision_clock();
     surface->SetProperty(START_TIME_PROPERTY, start_time);
     surface->SetProperty(FRAME_INDEX_PROPERTY, req.target_timestamp_ns);
+    surface->SetProperty(L"ALVRSliceFrameIndex", req.frame_index);
+    surface->SetProperty(L"ALVRSliceSubmitUs", req.submit_time_us);
     ApplyFrameProperties(surface, req.insert_idr);
 
     struct ActiveSliceGuard {
@@ -982,14 +984,21 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
 
 #ifdef ALVR_SLICE_STREAM_GPL
     if (m_activeSliceReq != nullptr) {
+        uint64_t frameIndex = 0;
+        uint64_t submitUs = 0;
+        if (data->GetProperty(L"ALVRSliceFrameIndex", &frameIndex) != AMF_OK
+            || data->GetProperty(L"ALVRSliceSubmitUs", &submitUs) != AMF_OK || frameIndex == 0) {
+            Error("[slice-stream] AMF output has no matching frame index");
+            return;
+        }
         const uint64_t done_us = GetTimestampUs();
-        const uint32_t offset_us = (done_us >= m_activeSliceReq->submit_time_us)
-            ? static_cast<uint32_t>(done_us - m_activeSliceReq->submit_time_us)
+        const uint32_t offset_us = (done_us >= submitUs)
+            ? static_cast<uint32_t>(done_us - submitUs)
             : 0u;
         ParseSliceFrameNals(
             m_activeSliceReq->slice_id,
             m_activeSliceReq->slice_count,
-            m_activeSliceReq->frame_index,
+            frameIndex,
             m_activeSliceReq->encoded_width,
             m_activeSliceReq->encoded_height,
             m_codec,

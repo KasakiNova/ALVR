@@ -138,6 +138,8 @@ fn should_request_slice_initial_sync(last_req: Option<Instant>, now: Instant) ->
 }
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+#[cfg(feature = "slice-stream-gpl")]
+pub type SliceDecoderCallback = dyn FnMut(u64, Duration, &[u8]) -> bool + Send;
 
 #[cfg(feature = "slice-stream-gpl")]
 fn slice_view_params_to_alvr(v: SliceViewParams) -> ViewParams {
@@ -161,6 +163,7 @@ pub(crate) fn send_slice_idr_request(
     slice_mask: u32,
     reason: SliceIdrRequestReason,
     last_good_timestamp_ns: u64,
+    last_good_frame_index: Option<u64>,
 ) {
     let payload = SliceControlMessage::RequestSliceIdr {
         slice_mask,
@@ -175,8 +178,10 @@ pub(crate) fn send_slice_idr_request(
             .send_header(&ClientControlPacket::ReservedBuffer(payload))
             .ok();
     }
-    if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-        stats.report_slice_idr_requested(Duration::from_nanos(last_good_timestamp_ns), slice_mask);
+    if let Some(frame_index) = last_good_frame_index
+        && let Some(stats) = &mut *ctx.statistics_manager.lock()
+    {
+        stats.report_slice_idr_requested(frame_index, slice_mask);
     }
     warn!(
         "[slice-stream] requesting partial IDR: slice_mask=0x{slice_mask:x} reason={reason:?} ts={last_good_timestamp_ns}"
@@ -189,6 +194,8 @@ pub(crate) struct FrameStatistics {
     pub standard: Option<ClientStatistics>,
     #[cfg(feature = "slice-stream-gpl")]
     pub slice: Option<SliceClientFrameMetrics>,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_frame_index: Option<u64>,
 }
 
 #[derive(Default)]
@@ -203,10 +210,12 @@ pub struct ConnectionContext {
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
     #[cfg(feature = "slice-stream-gpl")]
-    pub slice_decoder_callbacks: [Mutex<Option<Box<DecoderCallback>>>; MAX_SLICES],
+    pub slice_decoder_callbacks: [Mutex<Option<Box<SliceDecoderCallback>>>; MAX_SLICES],
     #[cfg(feature = "slice-stream-gpl")]
     pub slice_decoder_failed: AtomicBool,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
+    #[cfg(feature = "slice-stream-gpl")]
+    pub slice_frame_metadata_queue: Mutex<VecDeque<(u64, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
 }
 
@@ -464,6 +473,8 @@ fn connection_pipeline(
     // ---------- VIDEO STREAM ----------
 
     ctx.video_frame_metadata_queue.lock().clear();
+    #[cfg(feature = "slice-stream-gpl")]
+    ctx.slice_frame_metadata_queue.lock().clear();
 
     #[cfg(feature = "slice-stream-gpl")]
     let negotiated_slice_config = if negotiated_config.ext_str.trim().is_empty() {
@@ -523,20 +534,23 @@ fn connection_pipeline(
             slice_receive_threads.push(thread::spawn(move || {
                 let mut slice_corrupted = true;
                 let mut decoder_initialized = false;
-                let mut last_good_ts_ns: u64 = 0;
+                let mut last_good_frame = None;
                 let mut last_idr_req: Option<Instant> = None;
                 let mut last_initial_sync_req: Option<Instant> = None;
                 let mut logged_pre_config_frame = false;
                 let slice_mask = 1u32 << slice_id;
 
                 let mut maybe_request_idr =
-                    |ctx: &ConnectionContext, reason: SliceIdrRequestReason, ts_ns: u64| {
+                    |ctx: &ConnectionContext, reason: SliceIdrRequestReason, last_good: Option<(u64, u64)>| {
                         let now = Instant::now();
                         if last_idr_req
                             .is_none_or(|prev| now.saturating_duration_since(prev) >= idr_cooldown)
                         {
                             last_idr_req = Some(now);
-                            send_slice_idr_request(ctx, slice_mask, reason, ts_ns);
+                            let (frame_index, timestamp_ns) = last_good.unzip();
+                            send_slice_idr_request(
+                                ctx, slice_mask, reason, timestamp_ns.unwrap_or_default(), frame_index,
+                            );
                         }
                     };
 
@@ -555,6 +569,7 @@ fn connection_pipeline(
                             slice_mask,
                             SliceIdrRequestReason::InitialSync,
                             0,
+                            None,
                         );
                     }
                 };
@@ -571,7 +586,7 @@ fn connection_pipeline(
                     };
                     let Ok((header, nal)) = data.get() else {
                         slice_corrupted = true;
-                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_ts_ns);
+                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_frame);
                         continue;
                     };
                     if header.slice_id != slice_id {
@@ -585,6 +600,7 @@ fn connection_pipeline(
                     let timestamp = Duration::from_nanos(header.timestamp_ns);
                     if let Some(stats) = &mut *ctx.statistics_manager.lock() {
                         stats.report_slice_packet_received(
+                            header.frame_index,
                             timestamp,
                             slice_id,
                             header.slice_count,
@@ -613,17 +629,20 @@ fn connection_pipeline(
                         // On TCP (adb reverse), had_packet_loss() is false unless local buffers
                         // overflowed; on UDP this isolates loss strictly to this slice stream.
                         slice_corrupted = true;
-                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_ts_ns);
+                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_frame);
                     }
 
                     if !slice_corrupted || !avoid_video_glitching {
                         if let Some(meta) = header.frame_meta {
-                            let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
-                            let already_present =
-                                queue_mut.iter().rev().take(8).any(|(ts, _)| *ts == timestamp);
+                            let queue_mut = &mut *ctx.slice_frame_metadata_queue.lock();
+                            let already_present = queue_mut
+                                .iter()
+                                .rev()
+                                .take(8)
+                                .any(|(index, _)| *index == header.frame_index);
                             if !already_present {
                                 queue_mut.push_back((
-                                    timestamp,
+                                    header.frame_index,
                                     VideoFrameMetadata {
                                         view_params: [
                                             slice_view_params_to_alvr(meta.global_view_params[0]),
@@ -641,19 +660,21 @@ fn connection_pipeline(
                         let submit_state = {
                             let mut cb_guard =
                                 ctx.slice_decoder_callbacks[usize::from(slice_id)].lock();
-                            cb_guard.as_mut().map(|callback| callback(timestamp, nal))
+                            cb_guard
+                                .as_mut()
+                                .map(|callback| callback(header.frame_index, timestamp, nal))
                         };
 
                         match submit_state {
                             Some(true) => {
-                                last_good_ts_ns = header.timestamp_ns;
+                                last_good_frame = Some((header.frame_index, header.timestamp_ns));
                             }
                             Some(false) => {
                                 slice_corrupted = true;
                                 maybe_request_idr(
                                     &ctx,
                                     SliceIdrRequestReason::DecoderSaturation,
-                                    last_good_ts_ns,
+                                    last_good_frame,
                                 );
                                 warn!(
                                     "[slice-stream] dropped slice {slice_id} packet: decoder saturation"
@@ -666,7 +687,7 @@ fn connection_pipeline(
                             }
                         }
                     } else {
-                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_ts_ns);
+                        maybe_request_idr(&ctx, SliceIdrRequestReason::PacketLoss, last_good_frame);
                     }
                 }
             }));
@@ -942,7 +963,17 @@ fn connection_pipeline(
                 }
                 #[cfg(feature = "slice-stream-gpl")]
                 if let (Some(sender), Some(stats)) = (&mut slice_telemetry_sender, snapshot.slice) {
-                    sender.send_header(&stats).ok();
+                    // Header semantics stay unchanged; newer servers read the frame index from
+                    // the trailing raw payload. Terminal deadline misses keep the payload empty.
+                    if stats.is_deadline_miss() {
+                        sender.send_header(&stats).ok();
+                    } else if let Some(frame_index) = snapshot.slice_frame_index {
+                        sender
+                            .send_header_with_payload(&stats, &frame_index.to_le_bytes())
+                            .ok();
+                    } else {
+                        sender.send_header(&stats).ok();
+                    }
                 }
             }
         }
@@ -1232,6 +1263,8 @@ mod tests {
             }),
             #[cfg(feature = "slice-stream-gpl")]
             slice: None,
+            #[cfg(feature = "slice-stream-gpl")]
+            slice_frame_index: None,
         };
         for frame in 0..=STATISTICS_QUEUE_CAPACITY as u64 {
             ctx.enqueue_statistics(snapshot(frame));

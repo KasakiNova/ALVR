@@ -1,6 +1,6 @@
 use super::VideoDecoderConfig;
 #[cfg(feature = "slice-stream-gpl")]
-use super::{AssembledSliceFrame, SliceDecoderEvent, SliceDecoderPoolConfig};
+use super::{AssembledSliceFrame, SliceDecoderEvent, SliceDecoderPoolConfig, take_pending_slice_frame};
 use alvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
@@ -76,13 +76,22 @@ pub struct VideoDecoderSink {
 unsafe impl Send for VideoDecoderSink {}
 
 impl VideoDecoderSink {
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn push_slice_frame_nal(
+        &mut self,
+        frame_index: u64,
+        timestamp: Duration,
+        data: &[u8],
+    ) -> Result<bool> {
+        if let Some(async_input) = &self.slice_async {
+            async_input.push_frame_nal(frame_index, timestamp, data)
+        } else {
+            Ok(false)
+        }
+    }
+
     // Block until an input buffer is available or timeout is reached. Returns false if timeout.
     pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8]) -> Result<bool> {
-        #[cfg(feature = "slice-stream-gpl")]
-        if let Some(async_input) = &self.slice_async {
-            return async_input.push_frame_nal(timestamp, data);
-        }
-
         let Some(decoder) = self.inner.lock().as_ref().map(Arc::clone) else {
             // This might happen only during destruction
             return Ok(false);
@@ -510,7 +519,8 @@ pub fn video_decoder_split(
 // Adapted from WiVRn (client/decoder/android/android_decoder.cpp):
 // Pass realistic 10 ms microsecond PTS steps to AMediaCodec (so vendor VPU clock/low-latency
 // heuristics see ~100 Hz pacing instead of 11-second gaps from raw nanosecond timestamps) and
-// resolve the exact 64-bit OpenXR target_timestamp_ns when AImageReader delivers the buffer.
+// resolve the original frame index and target_timestamp_ns when AImageReader delivers the buffer.
+// Timestamps alone cannot identify the frame because the server may reuse one tracking timestamp.
 #[cfg(feature = "slice-stream-gpl")]
 const SLICE_PTS_STEP_US: u64 = 10_000;
 #[cfg(feature = "slice-stream-gpl")]
@@ -529,33 +539,13 @@ fn monotonic_ns(epoch: Instant) -> u64 {
 }
 
 #[cfg(feature = "slice-stream-gpl")]
-fn resolve_pending_timestamp(pending: &Mutex<VecDeque<(u64, u64)>>, seq: u64) -> Option<u64> {
-    let mut queue = pending.lock();
-    while let Some(&(front_seq, _)) = queue.front() {
-        if front_seq < seq {
-            queue.pop_front();
-        } else {
-            break;
-        }
-    }
-    if let Some(&(front_seq, ts_ns)) = queue.front()
-        && front_seq == seq
-    {
-        queue.pop_front();
-        Some(ts_ns)
-    } else {
-        None
-    }
-}
-
-#[cfg(feature = "slice-stream-gpl")]
 struct SliceAsyncInput {
     slice_id: u8,
     running: Arc<RelaxedAtomic>,
     codec: Arc<RwLock<Option<SharedMediaCodec>>>,
     available_inputs: Arc<Mutex<VecDeque<usize>>>,
     input_available_cv: Arc<Condvar>,
-    pending_timestamps: Arc<Mutex<VecDeque<(u64, u64)>>>,
+    pending_timestamps: Arc<Mutex<VecDeque<(u64, u64, u64)>>>,
     next_seq: AtomicU64,
 }
 
@@ -569,7 +559,12 @@ impl SliceAsyncInput {
     // Adapted from WiVRn (client/decoder/android/android_decoder.cpp):
     // consumes an input buffer index pre-notified by on_input_available without polling
     // dequeueInputBuffer, eliminating input/output lock contention on AMediaCodec.
-    fn push_frame_nal(&self, timestamp: Duration, data: &[u8]) -> Result<bool> {
+    fn push_frame_nal(
+        &self,
+        frame_index: u64,
+        timestamp: Duration,
+        data: &[u8],
+    ) -> Result<bool> {
         if !self.running.value() {
             return Ok(false);
         }
@@ -634,14 +629,11 @@ impl SliceAsyncInput {
             while pending.len() >= MAX_PENDING_SLICE_TIMESTAMPS {
                 pending.pop_front();
             }
-            pending.push_back((seq, ts_ns));
+            pending.push_back((seq, frame_index, ts_ns));
         }
 
         if let Err(e) = decoder.queue_input_buffer_by_index(index, 0, data.len(), pts_us, 0) {
-            let mut pending = self.pending_timestamps.lock();
-            if pending.back().is_some_and(|&(s, _)| s == seq) {
-                pending.pop_back();
-            }
+            let _ = take_pending_slice_frame(&mut self.pending_timestamps.lock(), seq);
             bail!(
                 "[slice-stream] slice {} queue_input_buffer_by_index failed: {e}",
                 self.slice_id
@@ -660,6 +652,7 @@ enum SliceWorkerJob {
 
 #[cfg(feature = "slice-stream-gpl")]
 struct DecodedSliceImage {
+    frame_index: u64,
     slice_id: u8,
     image: AcquiredSliceImage,
     reader_generation: u64,
@@ -1088,7 +1081,7 @@ impl SliceDecoderPoolSource {
         let codec_lock = Arc::new(RwLock::new(None::<SharedMediaCodec>));
         let available_inputs = Arc::new(Mutex::new(VecDeque::<usize>::new()));
         let input_available_cv = Arc::new(Condvar::new());
-        let pending_timestamps = Arc::new(Mutex::new(VecDeque::<(u64, u64)>::new()));
+        let pending_timestamps = Arc::new(Mutex::new(VecDeque::<(u64, u64, u64)>::new()));
         let async_input = Arc::new(SliceAsyncInput {
             slice_id,
             running: Arc::clone(&slot_running),
@@ -1218,8 +1211,8 @@ impl SliceDecoderPoolSource {
                                     };
                                     let decode_seq = fake_ts_ns.saturating_add(SLICE_PTS_ROUNDING_NS)
                                         / SLICE_PTS_STEP_NS;
-                                    let Some(ts_ns) =
-                                        resolve_pending_timestamp(&pending_timestamps, decode_seq)
+                                    let Some((frame_index, ts_ns)) =
+                                        take_pending_slice_frame(&mut pending_timestamps.lock(), decode_seq)
                                     else {
                                         warn!(
                                             "[slice-stream] slice {slice_id} unmatched decode_seq={decode_seq} (raw_ts={fake_ts_ns}); dropping image"
@@ -1269,6 +1262,7 @@ impl SliceDecoderPoolSource {
                                     }
                                     let hardware_buffer = hw_buf.as_ptr().cast();
                                     let decoded = DecodedSliceImage {
+                                        frame_index,
                                         slice_id,
                                         image: acquired,
                                         reader_generation,
@@ -1287,15 +1281,18 @@ impl SliceDecoderPoolSource {
                                         }
                                         let ready_at = Instant::now();
                                         let now_ns = ready_at.duration_since(epoch).as_nanos() as u64;
-                                        let outcome =
-                                            guard.push_slice(slice_id, ts_ns, now_ns, decoded);
-                                        let frame_completed = outcome.completed_timestamp_ns.is_some();
+                                        let frame_index = decoded.frame_index;
+                                        let outcome = guard
+                                            .push_slice(slice_id, frame_index, ts_ns, now_ns, decoded);
+                                        let frame_completed =
+                                            outcome.completed_frame_index.is_some();
                                         // A renderer may see the frame before waiting on the condvar.
                                         // Publish its timing before releasing the assembler lock.
                                         if outcome.events.iter().any(|event| matches!(
                                             event, alvr_slice_stream::AssemblerEvent::Inserted { .. }
                                         )) && let Some(cb) = event_callback.upgrade() {
                                             cb(SliceDecoderEvent::SliceDecoded {
+                                                frame_index,
                                                 timestamp: Duration::from_nanos(ts_ns),
                                                 ready_at,
                                                 slice_id,
@@ -1653,6 +1650,7 @@ impl SliceDecoderPoolSource {
         }
 
         Some(AssembledSliceFrame {
+            frame_index: frame.frame_index,
             timestamp,
             ready_at: self.epoch + Duration::from_nanos(frame.last_arrival_ns),
             surfaces,

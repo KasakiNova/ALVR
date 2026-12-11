@@ -59,10 +59,12 @@ private:
     NV_ENC_BUFFER_FORMAT m_bufferFormat = NV_ENC_BUFFER_FORMAT_UNDEFINED;
 #ifdef ALVR_SLICE_STREAM_GPL
     uint32_t m_sliceRingSlots = 0;
+    std::vector<uint64_t> m_delayedFrameIndices;
 
     void EmitSlicePackets(
         std::vector<std::vector<uint8_t>>& vPacket,
-        const alvr_slice_stream::SliceEncodeRequest& req
+        const alvr_slice_stream::SliceEncodeRequest& req,
+        const std::vector<uint64_t>* frameIndices = nullptr
     );
 #endif
 };

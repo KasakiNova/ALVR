@@ -572,9 +572,14 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
 void NvEncoder::EncodeFrameSplit(
     std::vector<std::vector<uint8_t>>& vPacket,
     NV_ENC_PIC_PARAMS* pPicParams,
-    std::mutex* submitMutex
+    std::mutex* submitMutex,
+    std::vector<uint64_t>* frameIndices
 ) {
     vPacket.clear();
+    if (frameIndices) {
+        frameIndices->clear();
+        frameIndices->reserve(m_nEncoderBuffer);
+    }
     if (!IsHWEncoderInitialized()) {
         NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
     }
@@ -612,6 +617,9 @@ void NvEncoder::EncodeFrameSplit(
         lockBitstreamData.outputBitstream = m_vBitstreamOutputBuffer[gotIdx];
         lockBitstreamData.doNotWait = false;
         NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
+        if (frameIndices) {
+            frameIndices->push_back(lockBitstreamData.outputTimeStamp);
+        }
 
         uint8_t* pData = (uint8_t*)lockBitstreamData.bitstreamBufferPtr;
         if (vPacket.size() < i + 1) {

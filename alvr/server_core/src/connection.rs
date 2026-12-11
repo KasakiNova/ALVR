@@ -1576,6 +1576,7 @@ fn connection_pipeline(
             nonlinear_foveation,
             #[cfg(feature = "slice-stream-gpl")]
             slice_stream: negotiated_slice_stream.clone(),
+            ..Default::default()
         }),
     )
     .to_con()?;
@@ -1805,7 +1806,7 @@ fn connection_pipeline(
                         Err(ConnectionError::TryAgain(_)) => continue,
                         Err(ConnectionError::Other(_)) => break,
                     };
-                    let Ok(client_metrics) = data.get_header() else {
+                    let Ok((client_metrics, payload)) = data.get() else {
                         continue;
                     };
                     if client_metrics.is_deadline_miss() {
@@ -1818,14 +1819,19 @@ fn connection_pipeline(
                         }
                         continue;
                     }
+                    let Ok(frame_index) = alvr_slice_stream::decode_client_frame_index(payload)
+                    else {
+                        continue;
+                    };
 
                     let now_us = u64::try_from(ctx_clone.slice_session_epoch.elapsed().as_micros())
                         .unwrap_or(u64::MAX);
-                    let joined = ctx_clone
-                        .slice_telemetry_joiner
-                        .lock()
-                        .as_mut()
-                        .and_then(|joiner| joiner.join_client_metrics(&client_metrics, now_us));
+                    let joined = {
+                        let mut joiner_guard = ctx_clone.slice_telemetry_joiner.lock();
+                        joiner_guard.as_mut().and_then(|joiner| {
+                            joiner.join_client_metrics(&client_metrics, frame_index, now_us)
+                        })
+                    };
 
                     if let Some(telem) = joined {
                         let settings = crate::settings();

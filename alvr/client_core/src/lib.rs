@@ -34,6 +34,8 @@ use alvr_session::CodecType;
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_slice_stream::{SliceClientCapabilities, SliceColorSpace, SliceIdrRequestReason};
 use alvr_system_info::Platform;
+#[cfg(feature = "slice-stream-gpl")]
+use connection::SliceDecoderCallback;
 use connection::{ConnectionContext, DecoderCallback};
 use std::{
     collections::{HashSet, VecDeque},
@@ -303,7 +305,11 @@ impl ClientCoreContext {
     }
 
     #[cfg(feature = "slice-stream-gpl")]
-    pub fn set_slice_decoder_input_callback(&self, slice_id: u8, callback: Box<DecoderCallback>) {
+    pub fn set_slice_decoder_input_callback(
+        &self,
+        slice_id: u8,
+        callback: Box<SliceDecoderCallback>,
+    ) {
         dbg_client_core!("set_slice_decoder_input_callback");
 
         if let Some(slot) = self
@@ -317,6 +323,7 @@ impl ClientCoreContext {
                 1u32 << slice_id,
                 SliceIdrRequestReason::InitialSync,
                 0,
+                None,
             );
         }
     }
@@ -333,41 +340,59 @@ impl ClientCoreContext {
             slice_mask,
             reason,
             last_good_timestamp_ns,
+            None,
         );
     }
 
     #[cfg(feature = "slice-stream-gpl")]
     pub fn report_slice_decoded(
         &self,
-        timestamp: Duration,
+        frame_index: u64,
         ready_at: Instant,
         slice_id: u8,
         frame_completed: bool,
     ) {
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_slice_decoded(timestamp, ready_at, slice_id, frame_completed);
+            stats.report_slice_decoded(frame_index, ready_at, slice_id, frame_completed);
         }
     }
 
     #[cfg(feature = "slice-stream-gpl")]
     pub fn report_slice_compositor_start(
         &self,
-        timestamp: Duration,
+        frame_index: u64,
         decoded_mask: u32,
         carried_over_mask: u32,
     ) -> Option<VideoFrameMetadata> {
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_slice_compositor_start(timestamp, decoded_mask, carried_over_mask);
+            stats.report_slice_compositor_start(frame_index, decoded_mask, carried_over_mask);
         }
 
         self.connection_context
-            .video_frame_metadata_queue
+            .slice_frame_metadata_queue
             .lock()
             .iter()
             .rev()
-            .find_map(|(frame_timestamp, metadata)| {
-                (*frame_timestamp == timestamp).then_some(*metadata)
-            })
+            .find_map(|(index, metadata)| (*index == frame_index).then_some(*metadata))
+    }
+
+    #[cfg(feature = "slice-stream-gpl")]
+    pub fn report_slice_submit(&self, frame_index: u64, vsync_queue: Duration) {
+        let snapshot = {
+            let mut guard = self.connection_context.statistics_manager.lock();
+            let Some(stats) = guard.as_mut() else {
+                return;
+            };
+            let Some(standard) = stats.report_slice_submit(frame_index, vsync_queue) else {
+                return;
+            };
+            connection::FrameStatistics {
+                standard: Some(standard),
+                slice: stats.slice_summary(frame_index),
+                slice_frame_index: Some(frame_index),
+            }
+        };
+        self.connection_context.enqueue_statistics(snapshot);
     }
 
     #[cfg(feature = "slice-stream-gpl")]
@@ -377,6 +402,7 @@ impl ClientCoreContext {
             slice: Some(alvr_slice_stream::SliceClientFrameMetrics::missed_deadline(
                 predicted_display_time.as_nanos() as u64,
             )),
+            slice_frame_index: None,
         });
     }
 
@@ -437,7 +463,9 @@ impl ClientCoreContext {
             connection::FrameStatistics {
                 standard: Some(standard),
                 #[cfg(feature = "slice-stream-gpl")]
-                slice: stats.slice_summary(timestamp),
+                slice: None,
+                #[cfg(feature = "slice-stream-gpl")]
+                slice_frame_index: None,
             }
         };
         self.connection_context.enqueue_statistics(snapshot);
