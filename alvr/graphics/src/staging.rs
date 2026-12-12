@@ -110,11 +110,12 @@ const GL_QUERY_RESULT_AVAILABLE_EXT: u32 = 0x8867;
 const GL_QUERY_RESULT_EXT: u32 = 0x8866;
 const GL_GPU_DISJOINT_EXT: u32 = 0x8FBB;
 
-struct StagingGpuTimer {
+struct GpuTimer {
     queries: [u32; GPU_QUERY_SLOTS],
-    // None is free. Some(false) has a pending but invalid result.
-    pending: [Option<bool>; GPU_QUERY_SLOTS],
+    // (valid across disjoint checks, reuse of the previous staging image).
+    pending: [Option<(bool, bool)>; GPU_QUERY_SLOTS],
     next: usize,
+    checked: [bool; 2],
     begin: unsafe extern "system" fn(u32, u32),
     end: unsafe extern "system" fn(u32),
     available: unsafe extern "system" fn(u32, u32, *mut u32),
@@ -122,7 +123,7 @@ struct StagingGpuTimer {
     delete: unsafe extern "system" fn(i32, *const u32),
 }
 
-impl StagingGpuTimer {
+impl GpuTimer {
     #[cfg(target_os = "android")]
     fn new(context: &GraphicsContext) -> Option<Self> {
         if !context.gl_context.supported_extensions().contains("GL_EXT_disjoint_timer_query") {
@@ -139,6 +140,7 @@ impl StagingGpuTimer {
             queries: [0; GPU_QUERY_SLOTS],
             pending: [None; GPU_QUERY_SLOTS],
             next: 0,
+            checked: [false; 2],
             begin: load!("glBeginQueryEXT", unsafe extern "system" fn(u32, u32)),
             end: load!("glEndQueryEXT", unsafe extern "system" fn(u32)),
             available: load!("glGetQueryObjectuivEXT", unsafe extern "system" fn(u32, u32, *mut u32)),
@@ -155,35 +157,35 @@ impl StagingGpuTimer {
         None
     }
 
-    fn poll(&mut self, gl: &gl::Context) -> Option<Duration> {
-        let slot = self.next;
-        let valid = self.pending[slot]?;
+    fn is_available(&self) -> bool {
+        if self.pending[self.next].is_none() {
+            return false;
+        }
         let mut available = 0;
-        unsafe { (self.available)(self.queries[slot], GL_QUERY_RESULT_AVAILABLE_EXT, &mut available) };
-        if available == 0 {
-            return None;
-        }
-        self.pending[slot] = None;
-        if unsafe { gl.get_parameter_i32(GL_GPU_DISJOINT_EXT) } != 0 {
-            for valid in self.pending.iter_mut().flatten() {
-                *valid = false;
-            }
-        } else if valid {
-            let mut nanos = 0;
-            unsafe { (self.result)(self.queries[slot], GL_QUERY_RESULT_EXT, &mut nanos) };
-            return Some(Duration::from_nanos(nanos));
-        }
-        None
+        unsafe {
+            (self.available)(self.queries[self.next], GL_QUERY_RESULT_AVAILABLE_EXT, &mut available)
+        };
+        available != 0
     }
 
-    fn begin(&mut self) -> bool {
+    fn take_available(&mut self) -> Option<(Duration, bool)> {
+        let (valid, reused) = self.pending[self.next].take().unwrap();
+        if !valid {
+            return None;
+        }
+        let mut nanos = 0;
+        unsafe { (self.result)(self.queries[self.next], GL_QUERY_RESULT_EXT, &mut nanos) };
+        (nanos != 0).then(|| (Duration::from_nanos(nanos), reused))
+    }
+
+    fn begin(&mut self, reused: bool) -> bool {
         let slot = self.next;
         self.next = (slot + 1) % GPU_QUERY_SLOTS;
         if self.pending[slot].is_some() {
             return false;
         }
         unsafe { (self.begin)(GL_TIME_ELAPSED_EXT, self.queries[slot]) };
-        self.pending[slot] = Some(true);
+        self.pending[slot] = Some((true, reused));
         true
     }
 
@@ -192,10 +194,49 @@ impl StagingGpuTimer {
     }
 }
 
-impl Drop for StagingGpuTimer {
+impl Drop for GpuTimer {
     fn drop(&mut self) {
         unsafe { (self.delete)(GPU_QUERY_SLOTS as i32, self.queries.as_ptr()) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn delayed_gpu_query_keeps_original_reuse_tag_and_drops_disjoint_samples() {
+    unsafe extern "system" fn begin(_: u32, _: u32) {}
+    unsafe extern "system" fn end(_: u32) {}
+    unsafe extern "system" fn available(id: u32, _: u32, output: *mut u32) {
+        unsafe { *output = u32::from(id != 2) };
+    }
+    unsafe extern "system" fn result(id: u32, _: u32, output: *mut u64) {
+        assert_eq!(id, 1, "must not read unavailable or disjoint queries");
+        unsafe { *output = 175_000 };
+    }
+    unsafe extern "system" fn delete(_: i32, _: *const u32) {}
+
+    let mut timer = GpuTimer {
+        queries: [1, 2, 3, 4],
+        pending: [None; GPU_QUERY_SLOTS],
+        next: 0,
+        checked: [false; 2],
+        begin,
+        end,
+        available,
+        result,
+        delete,
+    };
+    for reused in [true, false, false, false] {
+        assert!(!timer.is_available());
+        assert!(timer.begin(reused));
+    }
+    assert!(timer.is_available());
+    assert_eq!(timer.take_available(), Some((Duration::from_micros(175), true)));
+    assert!(timer.begin(false));
+    assert!(!timer.is_available());
+    assert!(!timer.begin(false));
+    timer.pending[2] = Some((false, false));
+    assert!(timer.is_available());
+    assert_eq!(timer.take_available(), None);
 }
 
 fn create_program(
@@ -262,7 +303,7 @@ pub struct StagingRenderer {
     fix_limited_range: bool,
     #[cfg(feature = "slice-stream-gpl")]
     slice_program: OnceCell<StagingSliceProgram>,
-    gpu_timer: RefCell<Option<StagingGpuTimer>>,
+    gpu_timers: RefCell<Option<[GpuTimer; 2]>>,
 }
 
 impl StagingRenderer {
@@ -275,8 +316,20 @@ impl StagingRenderer {
         let gl = &context.gl_context;
         context.make_current();
 
-        let gpu_timer = StagingGpuTimer::new(&context);
-        alvr_common::info!("[stream-perf] staging_gpu_timer={}", gpu_timer.is_some());
+        let gpu_timers = GpuTimer::new(&context)
+            .and_then(|staging| GpuTimer::new(&context).map(|eyes| [staging, eyes]));
+        #[cfg(target_os = "android")]
+        let wgpu_timestamp_query = context
+            .adapter
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY);
+        #[cfg(not(target_os = "android"))]
+        let wgpu_timestamp_query = false;
+        alvr_common::info!(
+            "[stream-perf] staging_gpu_timer={} stream_gpu_timer={} wgpu_timestamp_query={wgpu_timestamp_query}",
+            gpu_timers.is_some(),
+            gpu_timers.is_some(),
+        );
 
         unsafe {
             // This is an external surface and storage should not be initialized
@@ -318,7 +371,7 @@ impl StagingRenderer {
                 fix_limited_range,
                 #[cfg(feature = "slice-stream-gpl")]
                 slice_program: OnceCell::new(),
-                gpu_timer: RefCell::new(gpu_timer),
+                gpu_timers: RefCell::new(gpu_timers),
             }
         }
     }
@@ -441,23 +494,79 @@ impl StagingRenderer {
         }
     }
 
+    pub(super) fn submit_eyes_timed(
+        &self,
+        reused: bool,
+        submit: impl FnOnce(),
+    ) -> (Option<Duration>, Option<(Duration, bool)>) {
+        let mut timers = self.gpu_timers.borrow_mut();
+        let Some([staging, eyes]) = timers.as_mut() else {
+            submit();
+            return (None, None);
+        };
+
+        self.context.make_current();
+        let staging_ready = staging.is_available();
+        let eyes_ready = eyes.is_available();
+        // Reading GPU_DISJOINT_EXT clears the context-wide flag for both pools.
+        if (staging_ready || eyes_ready)
+            && unsafe { self.context.gl_context.get_parameter_i32(GL_GPU_DISJOINT_EXT) } != 0
+        {
+            for (valid, _) in staging
+                .pending
+                .iter_mut()
+                .chain(&mut eyes.pending)
+                .flatten()
+            {
+                *valid = false;
+            }
+        }
+        let staging_gpu = staging_ready
+            .then(|| staging.take_available())
+            .flatten()
+            .map(|(time, _)| time);
+        let stream_gpu = eyes_ready.then(|| eyes.take_available()).flatten();
+
+        // Pass 1 has ended. wgpu submits with this same EGL context but unbinds it on unlock.
+        let checked = &mut eyes.checked[usize::from(reused)];
+        let check = !*checked && eyes.pending[eyes.next].is_none();
+        if check {
+            *checked = true;
+        }
+        let gl = &self.context.gl_context;
+        let prior_error = check.then(|| unsafe { gl.get_error() });
+        let active = eyes.begin(reused);
+        let begin_error = check.then(|| unsafe { gl.get_error() });
+        submit();
+        if active {
+            self.context.make_current();
+            eyes.end();
+            if let (Some(prior), Some(begin)) = (prior_error, begin_error) {
+                let end = unsafe { gl.get_error() };
+                alvr_common::info!(
+                    "[stream-perf] stream_gpu_query_check reuse={reused} gl_errors={prior:#x}/{begin:#x}/{end:#x}"
+                );
+            }
+        }
+        (staging_gpu, stream_gpu)
+    }
+
     #[cfg(feature = "slice-stream-gpl")]
     pub fn render_slices(
         &self,
         slices: &mut [DecodedSliceSurface],
         config: &SliceStreamConfig,
         partial_carryover: bool,
-    ) -> (SliceCompletion, Option<Duration>) {
+    ) -> SliceCompletion {
         let gl = &self.context.gl_context;
         self.context.make_current();
-        let gpu_time = self.gpu_timer.borrow_mut().as_mut().and_then(|timer| timer.poll(gl));
         let Some(slice_prog) = self.slice_program.get() else {
-            return (SliceCompletion::default(), gpu_time);
+            return SliceCompletion::default();
         };
 
         let mut textures = [None; alvr_slice_stream::MAX_SLICES];
         if slices.len() > textures.len() {
-            return (SliceCompletion::default(), gpu_time);
+            return SliceCompletion::default();
         }
         #[cfg(target_os = "android")]
         let prepared = {
@@ -501,7 +610,7 @@ impl StagingRenderer {
 
         // A failed wait or import must leave both eyes' staging pixels intact.
         if !prepared {
-            return (SliceCompletion::default(), gpu_time);
+            return SliceCompletion::default();
         }
 
         let eye_w = self.viewport_size.x.max(1) as u32;
@@ -519,8 +628,9 @@ impl StagingRenderer {
                 }
             }
         }
-        let mut timer = self.gpu_timer.borrow_mut();
-        let query_active = timer.as_mut().is_some_and(StagingGpuTimer::begin);
+        let mut timers = self.gpu_timers.borrow_mut();
+        let mut timer = timers.as_mut().map(|timers| &mut timers[0]);
+        let query_active = timer.as_mut().is_some_and(|timer| timer.begin(false));
         let mut sampled_mask = 0;
         unsafe {
             ck!(gl.use_program(Some(slice_prog.program)));
@@ -668,27 +778,24 @@ impl StagingRenderer {
         if query_active {
             timer.as_ref().unwrap().end();
         }
-        (
-            SliceCompletion {
-                sampled_mask,
-                #[cfg(target_os = "android")]
-                fence: if sampled_mask != 0 {
-                    self.context.create_completion_native_fence_fd()
-                } else {
-                    None
-                },
+        SliceCompletion {
+            sampled_mask,
+            #[cfg(target_os = "android")]
+            fence: if sampled_mask != 0 {
+                self.context.create_completion_native_fence_fd()
+            } else {
+                None
             },
-            gpu_time,
-        )
+        }
     }
-    pub fn render(&self, hardware_buffer: *mut c_void) -> (bool, Option<Duration>) {
+
+    pub fn render(&self, hardware_buffer: *mut c_void) -> bool {
         let gl = &self.context.gl_context;
         self.context.make_current();
-        let gpu_time = self.gpu_timer.borrow_mut().as_mut().and_then(|timer| timer.poll(gl));
 
         unsafe {
             if !self.context.bind_ahardwarebuffer(hardware_buffer, self.surface_texture) {
-                return (false, gpu_time);
+                return false;
             }
             let program = self.program.get_or_init(|| {
                 let mut frag_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
@@ -717,8 +824,9 @@ impl StagingRenderer {
             ck!(gl.depth_mask(false));
             ck!(gl.bind_sampler(0, None));
 
-            let mut timer = self.gpu_timer.borrow_mut();
-            let query_active = timer.as_mut().is_some_and(StagingGpuTimer::begin);
+            let mut timers = self.gpu_timers.borrow_mut();
+            let mut timer = timers.as_mut().map(|timers| &mut timers[0]);
+            let query_active = timer.as_mut().is_some_and(|timer| timer.begin(false));
             for (i, framebuffer) in self.framebuffers.iter().enumerate() {
                 ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
                 ck!(gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]));
@@ -730,7 +838,7 @@ impl StagingRenderer {
                 timer.as_ref().unwrap().end();
             }
         }
-        (true, gpu_time)
+        true
     }
 }
 
@@ -747,7 +855,7 @@ impl Drop for StagingRenderer {
             if let Some(slice_prog) = self.slice_program.get() {
                 ck!(gl.delete_program(slice_prog.program));
             }
-            self.gpu_timer.get_mut().take();
+            self.gpu_timers.get_mut().take();
             ck!(gl.delete_texture(self.surface_texture));
             #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
             self.slice_cache.get_mut().clear(&self.context);

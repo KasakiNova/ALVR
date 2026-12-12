@@ -144,6 +144,7 @@ pub struct StreamFrameTiming {
     pub last_ready_to_render: Option<Duration>,
     pub staging_cpu: Option<Duration>,
     pub staging_gpu: Option<Duration>,
+    pub stream_gpu: Option<(Duration, bool)>,
     pub stream_submit_cpu: Duration,
     pub swapchain_wait: Duration,
     pub frame_poll_wait: Duration,
@@ -158,6 +159,7 @@ struct WindowSample {
     last_ready_to_render_us: Option<u64>,
     staging_cpu_us: Option<u64>,
     staging_gpu_us: Option<u64>,
+    stream_gpu_us: Option<(u64, bool)>,
     stream_submit_cpu_us: u64,
     swapchain_wait_us: u64,
     frame_poll_wait_us: u64,
@@ -194,6 +196,7 @@ impl RenderPerfSampler {
                 .map(|time| time.as_micros() as u64),
             staging_cpu_us: timing.staging_cpu.map(|time| time.as_micros() as u64),
             staging_gpu_us: timing.staging_gpu.map(|time| time.as_micros() as u64),
+            stream_gpu_us: timing.stream_gpu.map(|(time, reused)| (time.as_micros() as u64, reused)),
             stream_submit_cpu_us: timing.stream_submit_cpu.as_micros() as u64,
             swapchain_wait_us: timing.swapchain_wait.as_micros() as u64,
             frame_poll_wait_us: timing.frame_poll_wait.as_micros() as u64,
@@ -218,6 +221,7 @@ impl RenderPerfSampler {
         let mut ready = [0; PERF_WINDOW_FRAMES];
         let mut staging_cpu = [0; PERF_WINDOW_FRAMES];
         let mut staging_gpu = [0; PERF_WINDOW_FRAMES];
+        let mut stream_gpu = [0; PERF_WINDOW_FRAMES];
         let mut submit = [0; PERF_WINDOW_FRAMES];
         let mut swapchain = [0; PERF_WINDOW_FRAMES];
         let mut frame_poll = [0; PERF_WINDOW_FRAMES];
@@ -225,6 +229,8 @@ impl RenderPerfSampler {
         let mut ready_count = 0;
         let mut staging_cpu_count = 0;
         let mut staging_gpu_count = 0;
+        let mut stream_gpu_count = 0;
+        let mut stream_gpu_reuse_count = 0;
         let mut complete = 0;
         let mut partial = 0;
         let mut reuse = 0;
@@ -247,6 +253,11 @@ impl RenderPerfSampler {
                 staging_gpu[staging_gpu_count] = time;
                 staging_gpu_count += 1;
             }
+            if let Some((time, reused)) = sample.stream_gpu_us {
+                stream_gpu[stream_gpu_count] = time;
+                stream_gpu_count += 1;
+                stream_gpu_reuse_count += usize::from(reused);
+            }
             complete += u32::from(sample.complete_frame);
             partial += u32::from(sample.partial_frame);
             reuse += u32::from(sample.reuse_frame);
@@ -254,10 +265,11 @@ impl RenderPerfSampler {
         }
 
         info!(
-            "[stream-perf] 300-frame p50/p95/p99 us: last_ready_to_render={:?} staging_cpu={:?} staging_gpu={:?} stream_submit_cpu={:?} frame_poll_wait_us={:?} swapchain_wait={:?} xr_end_frame={:?}; gpu_samples={staging_gpu_count} deadline_miss={deadline_miss} complete={complete} partial={partial} reuse={reuse}",
+            "[stream-perf] 300-frame p50/p95/p99 us: last_ready_to_render={:?} staging_cpu={:?} staging_gpu={:?} stream_gpu_us={:?} stream_submit_cpu={:?} frame_poll_wait_us={:?} swapchain_wait={:?} xr_end_frame={:?}; gpu_samples={staging_gpu_count} stream_gpu_samples={stream_gpu_count} stream_gpu_reuse_samples={stream_gpu_reuse_count} deadline_miss={deadline_miss} complete={complete} partial={partial} reuse={reuse}",
             percentiles(&mut ready[..ready_count]),
             percentiles(&mut staging_cpu[..staging_cpu_count]),
             percentiles(&mut staging_gpu[..staging_gpu_count]),
+            percentiles(&mut stream_gpu[..stream_gpu_count]),
             percentiles(&mut submit),
             percentiles(&mut frame_poll),
             percentiles(&mut swapchain),
@@ -280,6 +292,83 @@ fn percentiles(values: &mut [u64]) -> Option<(u64, u64, u64)> {
 fn render_percentiles_handle_empty_and_sparse_samples() {
     assert_eq!(percentiles(&mut []), None);
     assert_eq!(percentiles(&mut [800, 12]), Some((12, 800, 800)));
+}
+
+// Outer None skips the extension; Some(None) creates the base spec's no-foveation profile.
+fn foveation_profile_request(
+    config: Option<&ClientsideFoveationConfig>,
+    supports_foveation: bool,
+    supports_levels: bool,
+) -> Option<Option<xr::FoveationLevelProfile>> {
+    if !supports_foveation {
+        return None;
+    }
+
+    match (config, supports_levels) {
+        (None, false) => Some(None),
+        (None, true) => Some(Some(xr::FoveationLevelProfile {
+            level: xr::FoveationLevelFB::NONE,
+            vertical_offset: 0.0,
+            dynamic: xr::FoveationDynamicFB::DISABLED,
+        })),
+        (Some(config), true) => {
+            let (level, dynamic) = match config.mode {
+                ClientsideFoveationMode::Static { level } => {
+                    (level, xr::FoveationDynamicFB::DISABLED)
+                }
+                ClientsideFoveationMode::Dynamic { max_level } => {
+                    (max_level, xr::FoveationDynamicFB::LEVEL_ENABLED)
+                }
+            };
+            Some(Some(xr::FoveationLevelProfile {
+                level: xr::FoveationLevelFB::from_raw(level as i32),
+                vertical_offset: config.vertical_offset_deg,
+                dynamic,
+            }))
+        }
+        (Some(_), false) => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn foveation_off_requests_an_explicit_reset_and_preserves_enabled_profiles() {
+    use alvr_session::ClientsideFoveationLevel;
+
+    assert!(foveation_profile_request(None, false, true).is_none());
+    assert!(matches!(
+        foveation_profile_request(None, true, false),
+        Some(None)
+    ));
+    let profile = foveation_profile_request(None, true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(profile.level, xr::FoveationLevelFB::NONE);
+    assert_eq!(profile.dynamic, xr::FoveationDynamicFB::DISABLED);
+    assert_eq!(profile.vertical_offset, 0.0);
+
+    let mut config = ClientsideFoveationConfig {
+        mode: ClientsideFoveationMode::Static {
+            level: ClientsideFoveationLevel::High,
+        },
+        vertical_offset_deg: -4.0,
+    };
+    assert!(foveation_profile_request(Some(&config), true, false).is_none());
+    let profile = foveation_profile_request(Some(&config), true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(profile.level, xr::FoveationLevelFB::HIGH);
+    assert_eq!(profile.dynamic, xr::FoveationDynamicFB::DISABLED);
+    assert_eq!(profile.vertical_offset, -4.0);
+
+    config.mode = ClientsideFoveationMode::Dynamic {
+        max_level: ClientsideFoveationLevel::Medium,
+    };
+    let profile = foveation_profile_request(Some(&config), true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(profile.level, xr::FoveationLevelFB::MEDIUM);
+    assert_eq!(profile.dynamic, xr::FoveationDynamicFB::LEVEL_ENABLED);
 }
 
 pub struct StreamContext {
@@ -324,26 +413,23 @@ impl StreamContext {
                 .unwrap();
         }
 
-        let foveation_profile = if let Some(config) = &config.clientside_foveation_config
-            && xr_exts.fb_swapchain_update_state.is_some()
-            && xr_exts.fb_foveation.is_some()
-            && xr_exts.fb_foveation_configuration.is_some()
-        {
-            let (level, dynamic) = match config.mode {
-                ClientsideFoveationMode::Static { level } => (level, false),
-                ClientsideFoveationMode::Dynamic { max_level } => (max_level, true),
-            };
-
+        let foveation_requested = config.clientside_foveation_config.is_some();
+        let profile_request = foveation_profile_request(
+            config.clientside_foveation_config.as_ref(),
+            xr_exts.fb_swapchain_update_state.is_some() && xr_exts.fb_foveation.is_some(),
+            xr_exts.fb_foveation_configuration.is_some(),
+        );
+        let foveation_supported = profile_request.is_some();
+        let level = profile_request
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map_or(xr::FoveationLevelFB::NONE, |profile| profile.level);
+        let foveation_profile = profile_request.and_then(|profile| {
             xr_session
-                .create_foveation_profile(Some(xr::FoveationLevelProfile {
-                    level: xr::FoveationLevelFB::from_raw(level as i32),
-                    vertical_offset: config.vertical_offset_deg,
-                    dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
-                }))
+                .create_foveation_profile(profile)
+                .inspect_err(|err| warn!("OpenXR foveation profile creation failed: {err:?}"))
                 .ok()
-        } else {
-            None
-        };
+        });
 
         let target_view_resolution = alvr_graphics::compute_target_view_resolution(
             config.view_resolution,
@@ -366,18 +452,30 @@ impl StreamContext {
         let create_swapchain = |profile| {
             graphics::create_swapchain(&xr_session, &gfx_ctx, target_view_resolution, format, profile)
         };
-        let (left, left_active) = create_swapchain(foveation_profile.as_ref());
-        let (right, right_active) = create_swapchain(if left_active { foveation_profile.as_ref() } else { None });
-        let swapchains = if left_active && !right_active {
+        let (left, left_updated) = create_swapchain(foveation_profile.as_ref());
+        let (right, right_updated) = create_swapchain(if left_updated {
+            foveation_profile.as_ref()
+        } else {
+            None
+        });
+        let swapchains = if left_updated && !right_updated {
             drop(left);
             [create_swapchain(None).0, right]
         } else {
             [left, right]
         };
+        // The update copies the profile state; the handle is not needed during rendering or teardown.
+        drop(foveation_profile);
+        let updated = left_updated && right_updated;
+        let active = updated && foveation_requested;
+        let foveation_mode = match (foveation_supported, updated, foveation_requested) {
+            (false, _, _) => "unsupported",
+            (true, false, _) => "update_failed",
+            (true, true, false) => "disabled_explicit_reset",
+            (true, true, true) => "enabled",
+        };
         info!(
-            "[stream] OpenXR swapchain foveation requested={} active={}",
-            config.clientside_foveation_config.is_some(),
-            left_active && right_active,
+            "[stream] OpenXR swapchain foveation requested={foveation_requested} active={active} foveation_mode={foveation_mode} level={level:?}"
         );
 
         #[allow(unused_mut)]
@@ -421,7 +519,7 @@ impl StreamContext {
         let egl_cache_cap = 0;
         info!(
             target: "alvr::stream_diagnostics",
-            "[stream-perf] renderer init color_space={negotiated_color_space:?} raw_range=pending_decoder_output fix_limited_range={fix_limited_range} slice_layout={layout_mode} egl_cache_cap={egl_cache_cap}"
+            "[stream-perf] renderer init color_space={negotiated_color_space:?} raw_range=pending_decoder_output fix_limited_range={fix_limited_range} slice_layout={layout_mode} egl_cache_cap={egl_cache_cap} staging_swapchain_gl_format={format:#x}"
         );
         #[cfg(feature = "slice-stream-gpl")]
         if config.slice_config.is_some() {
@@ -949,6 +1047,7 @@ impl StreamContext {
             last_ready_to_render,
             staging_cpu: stream_render_timing.staging_cpu,
             staging_gpu: stream_render_timing.staging_gpu,
+            stream_gpu: stream_render_timing.stream_gpu,
             stream_submit_cpu: stream_render_timing.stream_submit_cpu,
             swapchain_wait,
             frame_poll_wait,

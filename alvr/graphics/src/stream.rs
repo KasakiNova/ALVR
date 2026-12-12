@@ -52,6 +52,7 @@ pub struct StreamViewParams {
 pub struct StreamRenderTiming {
     pub staging_cpu: Option<Duration>,
     pub staging_gpu: Option<Duration>,
+    pub stream_gpu: Option<(Duration, bool)>,
     pub stream_submit_cpu: Duration,
     pub staging_updated: bool,
 }
@@ -374,13 +375,13 @@ impl StreamRenderer {
         release: impl FnOnce(SliceCompletion) -> bool,
     ) -> StreamRenderTiming {
         let staging_start = Instant::now();
-        let (completion, staging_gpu, staging_cpu) = if slices.is_empty() {
-            (SliceCompletion::default(), None, None)
+        let (completion, staging_cpu) = if slices.is_empty() {
+            (SliceCompletion::default(), None)
         } else {
-            let (completion, gpu) = self
+            let completion = self
                 .staging_renderer
                 .render_slices(slices, config, partial_carryover);
-            (completion, gpu, Some(staging_start.elapsed()))
+            (completion, Some(staging_start.elapsed()))
         };
         let staging_updated = completion.sampled_mask != 0;
         let released = release(completion);
@@ -392,10 +393,16 @@ impl StreamRenderer {
         let _ = released;
 
         let submit_start = std::time::Instant::now();
-        self.render_eyes(view_params, passthrough, foveation_center_shifts);
+        let (staging_gpu, stream_gpu) = self.render_eyes(
+            view_params,
+            passthrough,
+            foveation_center_shifts,
+            !staging_updated,
+        );
         StreamRenderTiming {
             staging_cpu,
             staging_gpu,
+            stream_gpu,
             stream_submit_cpu: submit_start.elapsed(),
             staging_updated,
         }
@@ -412,18 +419,24 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) -> StreamRenderTiming {
-        let (staging_updated, staging_gpu, staging_cpu) = if !hardware_buffer.is_null() {
+        let (staging_updated, staging_cpu) = if !hardware_buffer.is_null() {
             let start = Instant::now();
-            let (updated, gpu) = self.staging_renderer.render(hardware_buffer);
-            (updated, gpu, Some(start.elapsed()))
+            let updated = self.staging_renderer.render(hardware_buffer);
+            (updated, Some(start.elapsed()))
         } else {
-            (false, None, None)
+            (false, None)
         };
         let submit_start = Instant::now();
-        self.render_eyes(view_params, passthrough, foveation_center_shifts);
+        let (staging_gpu, stream_gpu) = self.render_eyes(
+            view_params,
+            passthrough,
+            foveation_center_shifts,
+            !staging_updated,
+        );
         StreamRenderTiming {
             staging_cpu,
             staging_gpu,
+            stream_gpu,
             stream_submit_cpu: submit_start.elapsed(),
             staging_updated,
         }
@@ -434,8 +447,8 @@ impl StreamRenderer {
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
-    ) {
-
+        reused: bool,
+    ) -> (Option<Duration>, Option<(Duration, bool)>) {
         if let Some(config) = &self.foveated_encoding
             && self.last_foveation_center_shifts.get() != foveation_center_shifts
         {
@@ -520,7 +533,10 @@ impl StreamRenderer {
             render_pass.draw(0..4, 0..1);
         }
 
-        self.context.queue.submit(iter::once(encoder.finish()));
+        let commands = encoder.finish();
+        self.staging_renderer.submit_eyes_timed(reused, || {
+            self.context.queue.submit(iter::once(commands));
+        })
     }
 }
 
