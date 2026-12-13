@@ -17,6 +17,62 @@ const GAMMA: vec3f = vec3f(2.4);
 
 override ENABLE_SRGB_CORRECTION: bool;
 override ENCODING_GAMMA: f32;
+override HDR_PQ_GAMUT: u32 = 0u;
+override SDR10_DITHER: bool = false;
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((c + vec3f(0.055)) * DIV1, GAMMA), c * DIV12, c <= vec3f(THRESHOLD));
+}
+
+fn dither_hash(seed: u32) -> f32 {
+    let state = seed * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return f32(((word >> 22u) ^ word) >> 8u) * (1.0 / 16777216.0);
+}
+
+fn dither_srgb8(linear: vec3f, pixel: vec2u) -> vec3f {
+    let c = clamp(linear, vec3f(0.0), vec3f(1.0));
+    // The measured OES black floor is one RGB10 code, which rounds to zero in SDR8.
+    if all(c <= vec3f(DIV12 * (1.0 / 1023.0))) {
+        return c;
+    }
+    let srgb = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - vec3f(0.055), 12.92 * c, c <= vec3f(0.0031308));
+    let seed = pixel.x + pixel.y * 65536u;
+    let noise = (dither_hash(seed) - dither_hash(seed ^ 0x9e3779b9u)) / 255.0;
+    let shifted = clamp(srgb + vec3f(noise), vec3f(0.0), vec3f(1.0));
+    return srgb_to_linear(select(vec3f(0.0), shifted, srgb > vec3f(0.0)));
+}
+
+fn pq_to_display_linear(pq: vec3f) -> vec3f {
+    let v = pow(clamp(pq, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 78.84375));
+    // OpenXR color-space selection changes primaries, not the EOTF. Match PC scRGB's 80 nit white.
+    let linear = 125.0 * pow(
+        max(v - vec3f(0.8359375), vec3f(0.0)) / (18.8515625 - 18.6875 * v),
+        vec3f(1.0 / 0.1593017578125),
+    );
+    if HDR_PQ_GAMUT == 2u { // P3 D65
+        return mat3x3f(
+            vec3f(1.34357825, -0.06529745, 0.00282179),
+            vec3f(-0.28217967, 1.07578792, -0.01959849),
+            vec3f(-0.06139858, -0.01049046, 1.01677671),
+        ) * linear;
+    }
+    if HDR_PQ_GAMUT == 3u { // Quest, with Bradford D65 → D75 adaptation
+        return mat3x3f(
+            vec3f(1.22339188, -0.10904871, 0.00471848),
+            vec3f(-0.18217300, 1.08552159, -0.02369197),
+            vec3f(-0.04121888, 0.02352713, 1.01897348),
+        ) * linear;
+    }
+    if HDR_PQ_GAMUT == 4u { // Rec.709
+        return mat3x3f(
+            vec3f(1.66049100, -0.12455047, -0.01815076),
+            vec3f(-0.58764114, 1.13289990, -0.10057890),
+            vec3f(-0.07284986, -0.00834942, 1.11872966),
+        ) * linear;
+    }
+    return linear;
+}
 
 override ENABLE_UPSCALING: bool = false;
 override UPSCALE_USE_EDGE_DIRECTION: bool = true;
@@ -58,7 +114,7 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 }
 
 @fragment
-fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+fn fragment_main(@location(0) uv: vec2f, @builtin(position) pos: vec4f) -> @location(0) vec4f {
     var corrected_uv = uv;
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
@@ -139,6 +195,10 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         color = textureSample(stream_texture, stream_sampler, corrected_uv).rgb;
     }
 
+    if HDR_PQ_GAMUT != 0u {
+        color = pq_to_display_linear(color);
+    }
+
     if ENABLE_SRGB_CORRECTION {
         let condition = vec3f(f32(color.r < THRESHOLD), f32(color.g < THRESHOLD), f32(color.b < THRESHOLD));
         let lowValues = color * DIV12;
@@ -166,6 +226,9 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         alpha = mask;
     }
 
+    if SDR10_DITHER {
+        color = dither_srgb8(color, vec2u(pos.xy));
+    }
     return vec4f(color, alpha);
 }
 

@@ -105,6 +105,10 @@ pub enum ClientConnectionResult {
 pub struct NegotiatedStreamingConfigExt {
     #[serde(default)]
     pub nonlinear_foveation: bool,
+    #[serde(default)]
+    pub hdr_pq: bool,
+    #[serde(default)]
+    pub sdr_10bit: bool,
     #[cfg(feature = "slice-stream-gpl")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_stream: Option<alvr_slice_stream::SliceStreamConfig>,
@@ -132,6 +136,8 @@ impl ClientNegotiatedStreamingConfig {
     pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
         let ext_json = json::from_str::<json::Value>(&self.ext_str)?;
         let nonlinear_foveation = ext_json["nonlinear_foveation"].as_bool().unwrap_or(false);
+        let hdr_pq = ext_json["hdr_pq"].as_bool().unwrap_or(false);
+        let sdr_10bit = ext_json["sdr_10bit"].as_bool().unwrap_or(false);
 
         #[cfg(feature = "slice-stream-gpl")]
         {
@@ -142,15 +148,58 @@ impl ClientNegotiatedStreamingConfig {
                 .transpose()?;
             Ok(NegotiatedStreamingConfigExt {
                 nonlinear_foveation,
+                hdr_pq,
+                sdr_10bit,
                 slice_stream,
             })
         }
 
         #[cfg(not(feature = "slice-stream-gpl"))]
         {
-            Ok(NegotiatedStreamingConfigExt { nonlinear_foveation })
+            Ok(NegotiatedStreamingConfigExt { nonlinear_foveation, hdr_pq, sdr_10bit })
         }
     }
+}
+
+#[test]
+fn hdr_pq_is_negotiated_explicitly_without_changing_legacy_hdr() {
+    let config = ClientNegotiatedStreamingConfig {
+        view_resolution: UVec2::ONE,
+        refresh_rate_hint: 90.0,
+        game_audio_sample_rate: 0,
+        foveated_encoding: None,
+        encoding_gamma: 1.0,
+        enable_hdr: true,
+        ext_str: String::from(r#"{"nonlinear_foveation":true}"#),
+    };
+    let legacy = config.ext().unwrap();
+    assert!(!legacy.hdr_pq);
+    assert!(legacy.nonlinear_foveation);
+    let pq = config.with_ext(NegotiatedStreamingConfigExt {
+        hdr_pq: true,
+        ..legacy
+    });
+    assert!(pq.ext().unwrap().hdr_pq);
+}
+
+#[test]
+fn sdr_10bit_is_opt_in_for_legacy_negotiation() {
+    let config = ClientNegotiatedStreamingConfig {
+        view_resolution: UVec2::ONE,
+        refresh_rate_hint: 90.0,
+        game_audio_sample_rate: 0,
+        foveated_encoding: None,
+        encoding_gamma: 1.0,
+        enable_hdr: false,
+        ext_str: String::from(r#"{"hdr_pq":false}"#),
+    };
+    assert!(!config.ext().unwrap().sdr_10bit);
+    let ext = config.with_ext(NegotiatedStreamingConfigExt {
+        sdr_10bit: true,
+        ..Default::default()
+    }).ext().unwrap();
+    assert!(ext.sdr_10bit);
+    assert!(!ext.hdr_pq);
 }
 
 #[derive(Serialize, Deserialize)]

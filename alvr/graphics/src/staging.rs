@@ -301,6 +301,8 @@ pub struct StagingRenderer {
     framebuffers: [gl::Framebuffer; 2],
     viewport_size: IVec2,
     fix_limited_range: bool,
+    high_precision: bool,
+    sdr10: bool,
     #[cfg(feature = "slice-stream-gpl")]
     slice_program: OnceCell<StagingSliceProgram>,
     gpu_timers: RefCell<Option<[GpuTimer; 2]>>,
@@ -312,6 +314,8 @@ impl StagingRenderer {
         staging_textures: [gl::Texture; 2],
         view_resolution: UVec2,
         fix_limited_range: bool,
+        high_precision: bool,
+        sdr10: bool,
     ) -> Self {
         let gl = &context.gl_context;
         context.make_current();
@@ -369,6 +373,8 @@ impl StagingRenderer {
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
                 fix_limited_range,
+                high_precision,
+                sdr10,
                 #[cfg(feature = "slice-stream-gpl")]
                 slice_program: OnceCell::new(),
                 gpu_timers: RefCell::new(gpu_timers),
@@ -388,7 +394,12 @@ impl StagingRenderer {
         }
         let egl_cache_cap = slice_cache_capacity(slice_count);
         let restore_oes_full_range = restore_oes_full_range && !is_hdr;
-        if restore_oes_full_range {
+        if is_hdr {
+            alvr_common::info!("[stream-color] slice_staging=highp hdr=true oes_range_mode=0");
+        } else if self.sdr10 {
+            let mode = if restore_oes_full_range { 3 } else { 0 };
+            alvr_common::info!("[stream-color] slice_staging=highp sdr10=true full_range_oes_mode={mode}");
+        } else if restore_oes_full_range {
             alvr_common::info!("[stream-perf] Quest 2 SDR OES full-range normalization enabled");
         }
 
@@ -402,6 +413,8 @@ impl StagingRenderer {
         .collect();
         if is_hdr {
             frag_lines.insert(1, "#define STAGING_HDR");
+        } else if self.sdr10 {
+            frag_lines.insert(1, "#define STAGING_SDR10");
         }
         let frag_str = frag_lines.join("\n");
 
@@ -803,6 +816,11 @@ impl StagingRenderer {
                     .collect();
                 if self.fix_limited_range {
                     frag_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
+                }
+                if self.high_precision {
+                    frag_lines.insert(1, "#define STAGING_HDR");
+                } else if self.sdr10 {
+                    frag_lines.insert(1, "#define STAGING_SDR10");
                 }
                 let fragment_source = frag_lines.join("\n");
                 let program = create_program(

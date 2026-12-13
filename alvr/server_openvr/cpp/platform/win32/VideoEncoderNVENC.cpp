@@ -3,10 +3,26 @@
 
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "alvr_server/Settings.h"
+#include "d3d-render-utils/RenderUtils.h"
 #ifdef ALVR_SLICE_STREAM_GPL
 #include <algorithm>
 #endif
+
+static_assert([] {
+    Settings settings {};
+    settings.m_codec = ALVR_CODEC_HEVC;
+    settings.m_use10bitEncoder = true;
+    if (UsesHdrPq(settings)) {
+        return false; // SDR Main 10 does not use PQ.
+    }
+    settings.m_enableHdr = true;
+    if (!UsesHdrPq(settings)) {
+        return false;
+    }
+    settings.m_codec = ALVR_CODEC_H264;
+    return !UsesHdrPq(settings);
+}());
 
 VideoEncoderNVENC::VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int width, int height)
     : m_pD3DRender(pD3DRender)
@@ -17,6 +33,26 @@ VideoEncoderNVENC::VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int
     , m_bitrateInMBits(30) { }
 
 VideoEncoderNVENC::~VideoEncoderNVENC() { }
+
+static bool SupportsSdr10Bit(NvEncoder& encoder) {
+    return encoder.SupportsInputFormat(NV_ENC_CODEC_HEVC_GUID, NV_ENC_BUFFER_FORMAT_ABGR10)
+        && encoder.GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE);
+}
+
+extern "C" bool ProbeNvencSdr10Bit(unsigned int adapterIndex) {
+    try {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        device.Attach(d3d_render_utils::CreateDevice(adapterIndex));
+        NvEncoderD3D11 probe(device.Get(), 128, 128, NV_ENC_BUFFER_FORMAT_ABGR10, 0);
+        if (SupportsSdr10Bit(probe)) return true;
+        Warn("NVENC HEVC SDR: ABGR10 or 10-bit HEVC capability absent; keeping legacy 8->10 input.");
+    } catch (const Exception& e) {
+        Warn("NVENC HEVC SDR: adapter probe failed; keeping legacy 8->10 input: %s", e.what());
+    } catch (const std::exception& e) {
+        Warn("NVENC HEVC SDR: NVENC probe failed; keeping legacy 8->10 input: %s", e.what());
+    }
+    return false;
+}
 
 void VideoEncoderNVENC::Initialize() {
     //
@@ -40,10 +76,9 @@ void VideoEncoderNVENC::Initialize() {
             Warn("NVENC H.264 does not support 10-bit encoding; using 8-bit.\n");
         } else if (Settings_Instance()->m_enableHdr) {
             format = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        } else if (m_codec == ALVR_CODEC_HEVC && Settings_Instance()->m_sdr10bit) {
+            format = NV_ENC_BUFFER_FORMAT_ABGR10;
         }
-        // In SDR mode (!m_enableHdr), FrameRender outputs 8-bit DXGI_FORMAT_R8G8B8A8_UNORM_SRGB.
-        // Keep NV_ENC_BUFFER_FORMAT_ABGR and let NVENC 13.0 convert 8-bit input -> 10-bit output
-        // via inputBitDepth=NV_ENC_BIT_DEPTH_8 / outputBitDepth=NV_ENC_BIT_DEPTH_10.
     }
     m_bufferFormat = format;
 
@@ -58,6 +93,9 @@ void VideoEncoderNVENC::Initialize() {
         m_NvNecoder = std::make_shared<NvEncoderD3D11>(
             m_pD3DRender->GetDevice(), m_renderWidth, m_renderHeight, format, 0
         );
+        if (format == NV_ENC_BUFFER_FORMAT_ABGR10 && !SupportsSdr10Bit(*m_NvNecoder)) {
+            throw MakeException("Negotiated SDR10 ABGR10 is not supported on the streaming device.");
+        }
     } catch (const NVENCException& e) {
         if (e.getErrorCode() == NV_ENC_ERR_INVALID_VERSION
             || e.getErrorCode() == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
@@ -97,6 +135,9 @@ void VideoEncoderNVENC::Initialize() {
 #endif
     try {
         m_NvNecoder->CreateEncoder(&initializeParams);
+        if (format == NV_ENC_BUFFER_FORMAT_ABGR10) {
+            Info("sdr_10bit_input=ABGR10(10->10), profile=Main10, vui=BT.709/sRGB/full");
+        }
     } catch (const NVENCException& e) {
         if (e.getErrorCode() == NV_ENC_ERR_INVALID_VERSION
             || e.getErrorCode() == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
@@ -586,6 +627,12 @@ void VideoEncoderNVENC::FillEncodeConfig(
         config.inputBitDepth = surfaceInputBitDepth;
         config.outputBitDepth
             = Settings_Instance()->m_use10bitEncoder ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+        if (config.outputBitDepth == NV_ENC_BIT_DEPTH_10) {
+            encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
+        }
+        if (logFeatureSelection && UsesHdrPq(*Settings_Instance())) {
+            Info("NVENC HEVC HDR: P010 input, Main 10, BT.2020 NCL / ST.2084 / full range.\n");
+        }
         if (logFeatureSelection && config.inputBitDepth == NV_ENC_BIT_DEPTH_8
             && config.outputBitDepth == NV_ENC_BIT_DEPTH_10) {
             Info(
@@ -604,8 +651,9 @@ void VideoEncoderNVENC::FillEncodeConfig(
         config.hevcVUIParameters.colourDescriptionPresentFlag = 1;
         if (Settings_Instance()->m_enableHdr) {
             config.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-            config.hevcVUIParameters.transferCharacteristics
-                = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
+            config.hevcVUIParameters.transferCharacteristics = UsesHdrPq(*Settings_Instance())
+                ? NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084
+                : NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
             config.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
         } else {
             config.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;

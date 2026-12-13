@@ -20,7 +20,9 @@ CEncoder::~CEncoder() {
 
 void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     m_FrameRender = std::make_shared<FrameRender>(d3dRender);
-    m_FrameRender->Startup();
+    if (!m_FrameRender->Startup()) {
+        throw MakeException("Failed to initialize frame rendering.");
+    }
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
@@ -41,6 +43,13 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     }
 #endif
+
+    // A negotiated RGB10 surface must never be sent to a legacy 8-bit backend.
+    if (Settings_Instance()->m_sdr10bit) {
+        m_videoEncoder = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
+        m_videoEncoder->Initialize();
+        return;
+    }
 
     Exception vplException;
     Exception vceException;

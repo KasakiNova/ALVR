@@ -1,6 +1,7 @@
 // Compress to rectangular slices
 
 #include "FoveatedRendering.hlsli"
+#include "Sdr10Transfer.hlsli"
 
 
 
@@ -46,5 +47,6 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
 		CompressAxis(eyeUV.y, centerSize.y, centerShift.y, edgeRatio.y)
 	);
 
-	return compositionTexture.Sample(trilinearSampler, EyeToTextureUV(compressedUV, isRightEye));
+	float4 color = compositionTexture.Sample(trilinearSampler, EyeToTextureUV(compressedUV, isRightEye));
+	return packSdr10 ? PackSdr10(color.rgb) : color;
 }

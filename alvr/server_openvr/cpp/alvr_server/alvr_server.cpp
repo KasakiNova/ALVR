@@ -194,6 +194,8 @@ const unsigned char* QUAD_SHADER_CSO_PTR;
 unsigned int QUAD_SHADER_CSO_LEN;
 const unsigned char* COMPRESS_AXIS_ALIGNED_CSO_PTR;
 unsigned int COMPRESS_AXIS_ALIGNED_CSO_LEN;
+const unsigned char* SDR10_OUTPUT_CSO_PTR;
+unsigned int SDR10_OUTPUT_CSO_LEN;
 const unsigned char* COLOR_CORRECTION_CSO_PTR;
 unsigned int COLOR_CORRECTION_CSO_LEN;
 const unsigned char* RGBTOYUV420_CSO_PTR;

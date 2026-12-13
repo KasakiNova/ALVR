@@ -109,6 +109,7 @@ private:
 
     std::unique_ptr<FFR> m_ffr;
     bool enableFFE;
+    std::unique_ptr<d3d_render_utils::RenderPipeline> m_sdr10Pipeline;
 
     std::unique_ptr<d3d_render_utils::RenderPipelineYUV> m_yuvPipeline;
 

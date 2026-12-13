@@ -1560,6 +1560,10 @@ fn connection_pipeline(
         )
     };
 
+    let sdr_10bit = codec == CodecType::Hevc && enable_10_bits_encoding && !enable_hdr
+        && !initial_settings.video.encoder_config.software.force_software_encoding
+        && ctx.supports_sdr_10bit.is_some_and(|probe| probe(initial_settings.video.adapter_index));
+
     dbg_connection!("connection_pipeline: send streaming config");
     let stream_config_packet = StreamConfigPacket::new(
         session_manager_lock.session(),
@@ -1574,6 +1578,9 @@ fn connection_pipeline(
         }
         .with_ext(NegotiatedStreamingConfigExt {
             nonlinear_foveation,
+            // Match the Windows encoder's P010 → Main 10 PQ path.
+            hdr_pq: cfg!(windows) && enable_hdr && enable_10_bits_encoding && codec == CodecType::Hevc,
+            sdr_10bit,
             #[cfg(feature = "slice-stream-gpl")]
             slice_stream: negotiated_slice_stream.clone(),
             ..Default::default()
@@ -2729,6 +2736,7 @@ fn connection_pipeline(
                 codec,
                 h264_profile: encoder_profile,
                 use_10bit_encoder: enable_10_bits_encoding,
+                sdr_10bit,
                 encoding_gamma,
                 enable_hdr,
                 #[cfg(feature = "slice-stream-gpl")]

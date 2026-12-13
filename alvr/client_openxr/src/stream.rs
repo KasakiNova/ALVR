@@ -22,7 +22,7 @@ use alvr_common::{
     parking_lot::RwLock,
     warn,
 };
-use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
+use alvr_graphics::{GraphicsContext, PqOutputGamut, Sdr10Rendering, StreamRenderer, StreamViewParams};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -81,6 +81,8 @@ pub struct ParsedStreamConfig {
     pub refresh_rate_hint: f32,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
+    pub hdr_pq: bool,
+    pub sdr_10bit: bool,
     pub passthrough: Option<PassthroughMode>,
     pub foveated_encoding_config: Option<AlvrFoveatedEncodingParams>,
     pub nonlinear_foveation: bool,
@@ -102,6 +104,10 @@ impl ParsedStreamConfig {
         let nonlinear_foveation = negotiated_ext
             .as_ref()
             .is_some_and(|ext| ext.nonlinear_foveation);
+        let hdr_pq = config.negotiated_config.enable_hdr
+            && negotiated_ext.as_ref().is_some_and(|ext| ext.hdr_pq);
+        let sdr_10bit = !config.negotiated_config.enable_hdr
+            && negotiated_ext.as_ref().is_some_and(|ext| ext.sdr_10bit);
         #[cfg(feature = "slice-stream-gpl")]
         let slice_config = negotiated_ext
             .and_then(|ext| ext.slice_stream)
@@ -112,6 +118,8 @@ impl ParsedStreamConfig {
             refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
             encoding_gamma: config.negotiated_config.encoding_gamma,
             enable_hdr: config.negotiated_config.enable_hdr,
+            hdr_pq,
+            sdr_10bit,
             passthrough: config.settings.video.passthrough.as_option().cloned(),
             foveated_encoding_config: config.negotiated_config.foveated_encoding,
             nonlinear_foveation,
@@ -400,6 +408,7 @@ impl StreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: ParsedStreamConfig,
+        actual_color_space: Option<xr::ColorSpaceFB>,
     ) -> StreamContext {
         interaction_ctx
             .write()
@@ -478,6 +487,13 @@ impl StreamContext {
             "[stream] OpenXR swapchain foveation requested={foveation_requested} active={active} foveation_mode={foveation_mode} level={level:?}"
         );
 
+        let pq_gamut = config.hdr_pq.then(|| match actual_color_space {
+            Some(xr::ColorSpaceFB::REC2020) => PqOutputGamut::Rec2020,
+            Some(xr::ColorSpaceFB::P3) => PqOutputGamut::P3,
+            Some(xr::ColorSpaceFB::QUEST) => PqOutputGamut::Quest,
+            _ => PqOutputGamut::Rec709,
+        });
+
         #[allow(unused_mut)]
         let mut renderer = StreamRenderer::new(
             gfx_ctx,
@@ -502,9 +518,18 @@ impl StreamContext {
             config.nonlinear_foveation,
             !(matches!(core_ctx.platform(), Platform::SamsungGalaxyXR) || core_ctx.platform().is_pico())
                 || !config.enable_hdr,
-            fix_limited_range,
+            if config.sdr_10bit {
+                core_ctx.platform() == Platform::Quest2
+            } else {
+                fix_limited_range
+            },
             config.encoding_gamma,
             config.upscaling.clone(),
+            pq_gamut,
+            config.sdr_10bit.then_some(Sdr10Rendering {
+                packed_staging: true,
+                dither: true,
+            }),
         );
 
         #[cfg(feature = "slice-stream-gpl")]
@@ -519,7 +544,7 @@ impl StreamContext {
         let egl_cache_cap = 0;
         info!(
             target: "alvr::stream_diagnostics",
-            "[stream-perf] renderer init color_space={negotiated_color_space:?} raw_range=pending_decoder_output fix_limited_range={fix_limited_range} slice_layout={layout_mode} egl_cache_cap={egl_cache_cap} staging_swapchain_gl_format={format:#x}"
+            "[stream-perf] renderer init color_space={negotiated_color_space:?} raw_range=pending_decoder_output fix_limited_range={fix_limited_range} slice_layout={layout_mode} egl_cache_cap={egl_cache_cap} swapchain_gl_format={format:#x}"
         );
         #[cfg(feature = "slice-stream-gpl")]
         if config.slice_config.is_some() {

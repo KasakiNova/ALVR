@@ -27,7 +27,61 @@ pub fn swapchain_format(
     gfx_ctx.make_current();
 
     let formats = session.enumerate_swapchain_formats().unwrap();
-    alvr_graphics::choose_swapchain_format(&formats, enable_hdr)
+    let selected = alvr_graphics::choose_swapchain_format(&formats, enable_hdr);
+    alvr_common::info!(
+        "[stream-color] swapchain_formats={formats:#x?} hdr={enable_hdr} selected={selected:#x}"
+    );
+    selected
+}
+
+fn color_space_preference(hdr: bool) -> [xr::ColorSpaceFB; 4] {
+    use xr::ColorSpaceFB as Cs;
+    if hdr {
+        [Cs::REC2020, Cs::P3, Cs::QUEST, Cs::REC709]
+    } else {
+        [Cs::REC709, Cs::P3, Cs::QUEST, Cs::REC2020]
+    }
+}
+
+fn supported_color_spaces(
+    supported: &[xr::ColorSpaceFB],
+    hdr: bool,
+) -> impl Iterator<Item = xr::ColorSpaceFB> + '_ {
+    color_space_preference(hdr)
+        .into_iter()
+        .filter(move |space| supported.contains(space))
+}
+
+pub(crate) fn set_session_color_space(
+    session: &xr::Session<xr::OpenGlEs>,
+    supported: &[xr::ColorSpaceFB],
+    hdr: bool,
+    phase: &str,
+) -> Option<xr::ColorSpaceFB> {
+    let requested = color_space_preference(hdr)[0];
+    let actual = supported_color_spaces(supported, hdr).find(|&space| {
+        session.set_color_space(space).inspect_err(|err| {
+            alvr_common::warn!("[stream-color] setting {space:?} failed: {err:?}");
+        }).is_ok()
+    });
+    alvr_common::info!("[stream-color] phase={phase} requested={requested:?} actual={actual:?}");
+    actual
+}
+
+#[test]
+fn hdr_and_sdr_choose_supported_gamut_independently_on_reconnect() {
+    use xr::ColorSpaceFB as Cs;
+    let supported = [Cs::QUEST, Cs::REC709, Cs::REC2020, Cs::P3];
+    assert_eq!(
+        [false, true, false].map(|hdr| supported_color_spaces(&supported, hdr).next()),
+        [Some(Cs::REC709), Some(Cs::REC2020), Some(Cs::REC709)],
+    );
+    let fallback = [Cs::REC709, Cs::QUEST, Cs::P3];
+    assert_eq!(
+        supported_color_spaces(&fallback, true).collect::<Vec<_>>(),
+        [Cs::P3, Cs::QUEST, Cs::REC709],
+    );
+    assert_eq!(supported_color_spaces(&[Cs::UNMANAGED], true).next(), None);
 }
 
 pub fn create_swapchain(

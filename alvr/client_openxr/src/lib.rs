@@ -474,11 +474,16 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
             vec![90.0]
         };
 
-        if selected_exts.fb_color_space {
-            xr_session
-                .set_color_space(xr::ColorSpaceFB::REC709)
-                .unwrap();
-        }
+        let color_spaces = if selected_exts.fb_color_space {
+            xr_session.enumerate_color_spaces().unwrap_or_else(|err| {
+                alvr_common::warn!("[stream-color] xrEnumerateColorSpacesFB failed: {err:?}");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        info!("[stream-color] runtime_color_spaces={color_spaces:?}");
+        graphics::set_session_color_space(&xr_session, &color_spaces, false, "lobby");
 
         let capabilities = ClientCapabilities {
             platform,
@@ -687,6 +692,9 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
                     }
                     ClientCoreEvent::StreamingStarted(config) => {
                         let config = ParsedStreamConfig::new(&config);
+                        let actual_color_space = graphics::set_session_color_space(
+                            &xr_session, &color_spaces, config.enable_hdr, "stream",
+                        );
 
                         let context = StreamContext::new(
                             Arc::clone(&core_context),
@@ -694,6 +702,7 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
                             Rc::clone(&graphics_context),
                             Arc::clone(&interaction_context),
                             config,
+                            actual_color_space,
                         );
 
                         if !context.uses_passthrough() {
@@ -716,6 +725,9 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
 
                         if let Some(stream) = stream_context.take() {
                             drop(stream);
+                            graphics::set_session_color_space(
+                                &xr_session, &color_spaces, false, "lobby_reset",
+                            );
                             #[cfg(target_os = "android")]
                             alvr_client_core::log_stream_fds("xr_stopped");
                         }

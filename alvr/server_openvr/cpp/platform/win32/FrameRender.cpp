@@ -1,7 +1,7 @@
 #include "FrameRender.h"
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "alvr_server/Settings.h"
 
 extern uint64_t g_DriverTestMode;
 
@@ -106,7 +106,7 @@ bool FrameRender::Startup() {
     ZeroMemory(&compositionTextureDesc, sizeof(compositionTextureDesc));
     compositionTextureDesc.Width = Settings_Instance()->m_renderWidth;
     compositionTextureDesc.Height = Settings_Instance()->m_renderHeight;
-    compositionTextureDesc.Format = Settings_Instance()->m_enableHdr
+    compositionTextureDesc.Format = (Settings_Instance()->m_enableHdr || Settings_Instance()->m_sdr10bit)
         ? DXGI_FORMAT_R16G16B16A16_FLOAT
         : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     compositionTextureDesc.MipLevels = 1;
@@ -257,7 +257,9 @@ bool FrameRender::Startup() {
         float _align2;
     };
     FrameRenderBuffer frameRenderStruct
-        = { (float)(1.0 / Settings_Instance()->m_encodingGamma), 0.0f, 0.0f, 0.0f };
+        = { UsesHdrPq(*Settings_Instance()) ? 1.0f
+                                           : (float)(1.0 / Settings_Instance()->m_encodingGamma),
+            0.0f, 0.0f, 0.0f };
     m_pFrameRenderCBuffer = CreateBuffer(m_pD3DRender->GetDevice(), frameRenderStruct);
 
     //
@@ -402,8 +404,7 @@ bool FrameRender::Startup() {
             m_pD3DRender->GetDevice(),
             Settings_Instance()->m_renderWidth,
             Settings_Instance()->m_renderHeight,
-            Settings_Instance()->m_enableHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                                             : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            compositionTextureDesc.Format
         );
 
         struct ColorCorrection {
@@ -443,6 +444,15 @@ bool FrameRender::Startup() {
         m_ffr->Initialize(m_pStagingTexture.Get());
 
         m_pStagingTexture = m_ffr->GetOutputTexture();
+    } else if (Settings_Instance()->m_sdr10bit) {
+        std::vector<uint8_t> shader(SDR10_OUTPUT_CSO_PTR, SDR10_OUTPUT_CSO_PTR + SDR10_OUTPUT_CSO_LEN);
+        ComPtr<ID3D11Texture2D> output = CreateTexture(
+            m_pD3DRender->GetDevice(), compositionTextureDesc.Width, compositionTextureDesc.Height,
+            DXGI_FORMAT_R10G10B10A2_UNORM
+        );
+        m_sdr10Pipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        m_sdr10Pipeline->Initialize({ m_pStagingTexture.Get() }, quadVertexShader.Get(), shader, output.Get(), nullptr);
+        m_pStagingTexture = output;
     }
 
     if (Settings_Instance()->m_enableHdr) {
@@ -467,7 +477,7 @@ bool FrameRender::Startup() {
 
             float renderWidth;
             float renderHeight;
-            float _padding0;
+            float applyPq;
             float _padding1;
         };
 
@@ -521,6 +531,7 @@ bool FrameRender::Startup() {
             paramStruct = paramStruct_bt2020_8bit_full;
         }
 
+        paramStruct.applyPq = UsesHdrPq(*Settings_Instance()) ? 1.0f : 0.0f;
         ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
 
         m_yuvPipeline = std::make_unique<RenderPipelineYUV>(m_pD3DRender->GetDevice());
@@ -667,7 +678,23 @@ bool FrameRender::RenderFrame(
         }
 
         uint32_t inputColorAdjust = 0;
-        if (Settings_Instance()->m_enableHdr) {
+        if (UsesHdrPq(*Settings_Instance()) || Settings_Instance()->m_sdr10bit) {
+            // Float input is linear; sRGB SRVs already decode in hardware.
+            const auto format = SRVDesc.Format;
+            const bool hardwareSrgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+            const bool sdrUnorm = format == DXGI_FORMAT_R8G8B8A8_UNORM
+                || format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM;
+            const bool packedSdr = Settings_Instance()->m_sdr10bit
+                && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+            if (!hardwareSrgb && (sdrUnorm || packedSdr || Settings_Instance()->m_forceHdrSrgbCorrection)) {
+                inputColorAdjust = 2;
+            }
+            if (Settings_Instance()->m_clampHdrExtendedRange) {
+                inputColorAdjust |= 0x20; // Clamp after input transfer decoding.
+            }
+        } else if (Settings_Instance()->m_enableHdr) {
             if (SRVDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
                 || SRVDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
                 || SRVDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
@@ -871,6 +898,8 @@ bool FrameRender::RenderFrame(
 
     if (enableFFE) {
         m_ffr->Render(targetTimestampNs);
+    } else if (m_sdr10Pipeline) {
+        m_sdr10Pipeline->Render();
     }
 
     if (Settings_Instance()->m_enableHdr) {

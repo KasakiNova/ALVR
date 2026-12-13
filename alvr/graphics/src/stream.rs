@@ -6,6 +6,7 @@ use alvr_common::{
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use alvr_session::{PassthroughMode, UpscalingConfig};
+use glow::{self as gl, HasContext};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_slice_stream::SliceStreamConfig;
 use std::time::{Duration, Instant};
@@ -63,6 +64,91 @@ struct ViewObjects {
     render_target: Vec<TextureView>,
 }
 
+// Discriminants are the HDR_PQ_GAMUT shader override values.
+#[derive(Clone, Copy, Debug)]
+pub enum PqOutputGamut {
+    Rec2020 = 1,
+    P3,
+    Quest,
+    Rec709,
+}
+
+fn stream_transfer_settings(pq: bool, srgb: bool, gamma: f32) -> (bool, f32) {
+    if pq { (false, 0.0) } else { (srgb, gamma) }
+}
+
+#[test]
+fn negotiated_pq_replaces_both_legacy_transfers() {
+    assert_eq!(stream_transfer_settings(true, true, 1.4), (false, 0.0));
+    assert_eq!(stream_transfer_settings(false, true, 1.4), (true, 1.4));
+    assert_eq!(stream_transfer_settings(false, false, 1.0), (false, 1.0));
+}
+
+#[derive(Clone, Copy)]
+pub struct Sdr10Rendering {
+    pub packed_staging: bool,
+    pub dither: bool,
+}
+
+fn stream_formats(
+    target: u32,
+    pq: bool,
+    fp16: bool,
+    sdr10: Option<Sdr10Rendering>,
+    packed_supported: bool,
+) -> (u32, bool) {
+    if pq {
+        (if fp16 { gl::RGBA16F } else { target }, false)
+    } else if let Some(sdr10) = sdr10 {
+        let staging = if sdr10.packed_staging && packed_supported {
+            gl::RGB10_A2
+        } else {
+            target
+        };
+        (staging, sdr10.dither && target == gl::SRGB8_ALPHA8)
+    } else {
+        (target, false)
+    }
+}
+
+fn supports_packed_staging(context: &GraphicsContext) -> bool {
+    context.make_current();
+    let gl = &context.gl_context;
+    unsafe {
+        let Ok(texture) = gl.create_texture() else {
+            return false;
+        };
+        let Ok(fbo) = gl.create_framebuffer() else {
+            gl.delete_texture(texture);
+            return false;
+        };
+        gl.bind_texture(gl::TEXTURE_2D, Some(texture));
+        gl.tex_storage_2d(gl::TEXTURE_2D, 1, gl::RGB10_A2, 1, 1);
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(gl::DRAW_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, Some(texture), 0);
+        let status = gl.check_framebuffer_status(gl::DRAW_FRAMEBUFFER);
+        let error = gl.get_error();
+        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, None);
+        gl.bind_texture(gl::TEXTURE_2D, None);
+        gl.delete_framebuffer(fbo);
+        gl.delete_texture(texture);
+        alvr_common::info!("[stream-color] RGB10_A2 framebuffer_status={status:#x} gl_error={error:#x}");
+        status == gl::FRAMEBUFFER_COMPLETE && error == gl::NO_ERROR
+    }
+}
+
+#[test]
+fn sdr10_targets_only_sdr_and_keeps_the_srgb_swapchain() {
+    let settings = Some(Sdr10Rendering { packed_staging: true, dither: true });
+    let sdr = gl::SRGB8_ALPHA8;
+    assert_eq!(stream_formats(sdr, false, true, None, true), (sdr, false));
+    assert_eq!(stream_formats(sdr, false, true, settings, true), (gl::RGB10_A2, true));
+    assert_eq!(stream_formats(sdr, false, true, settings, false), (sdr, true));
+    assert_eq!(stream_formats(gl::RGBA8, false, true, settings, true), (gl::RGB10_A2, false));
+    assert_eq!(stream_formats(gl::RGBA16F, true, true, settings, true), (gl::RGBA16F, false));
+    assert_eq!(super::gl_format_to_wgpu(gl::RGB10_A2), wgpu::TextureFormat::Rgb10a2Unorm);
+}
+
 pub struct StreamRenderer {
     context: Rc<GraphicsContext>,
     staging_renderer: StagingRenderer,
@@ -89,9 +175,32 @@ impl StreamRenderer {
         fix_limited_range: bool,
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
+        pq_gamut: Option<PqOutputGamut>,
+        sdr10: Option<Sdr10Rendering>,
     ) -> Self {
         let device = &context.device;
 
+        let extensions = context.gl_context.supported_extensions();
+        let fp16 = extensions.contains("GL_EXT_color_buffer_half_float")
+            || extensions.contains("GL_EXT_color_buffer_float");
+        let sdr10 = sdr10.filter(|_| pq_gamut.is_none());
+        let packed_supported =
+            sdr10.is_some_and(|s| s.packed_staging) && supports_packed_staging(&context);
+        let (staging_gl_format, dither) =
+            stream_formats(target_format, pq_gamut.is_some(), fp16, sdr10, packed_supported);
+        if let Some(sdr10) = sdr10 {
+            let fallback = sdr10.packed_staging && !packed_supported;
+            alvr_common::info!("[stream-color] sdr_10bit_staging={staging_gl_format:#x} fallback={fallback} swapchain={target_format:#x} dither={dither}");
+        }
+        // Both staging formats contain SDR video codes after texture sampling. RGB10_A2 has
+        // no hardware sRGB sampling conversion, so the video EOTF still runs exactly once.
+        let (enable_srgb_correction, encoding_gamma) = stream_transfer_settings(
+            pq_gamut.is_some(), enable_srgb_correction || sdr10.is_some(), encoding_gamma,
+        );
+        alvr_common::info!(
+            "[stream-color] pq_gamut={pq_gamut:?} staging_gl_format={staging_gl_format:#x} swapchain_gl_format={target_format:#x} srgb_correction={enable_srgb_correction} encoding_gamma={encoding_gamma}"
+        );
+        let staging_format = super::gl_format_to_wgpu(staging_gl_format);
         let target_format = super::gl_format_to_wgpu(target_format);
 
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -144,7 +253,9 @@ impl StreamRenderer {
 
         constants.extend([
             ("ENABLE_SRGB_CORRECTION", enable_srgb_correction.into()),
+            ("SDR10_DITHER", dither.into()),
             ("ENCODING_GAMMA", encoding_gamma.into()),
+            ("HDR_PQ_GAMUT", pq_gamut.map_or(0.0, |gamut| f64::from(gamut as u32))),
         ]);
 
         let (staging_resolution, initial_foveation_uniforms) =
@@ -247,7 +358,7 @@ impl StreamRenderer {
         let mut view_objects = vec![];
         let mut staging_textures_gl = vec![];
         for target_swapchain in &swapchain_textures {
-            let staging_texture = super::create_texture(device, staging_resolution, target_format);
+            let staging_texture = super::create_texture(device, staging_resolution, staging_format);
 
             let bind_group = device.create_bind_group(&BindGroupDescriptor {
                 label: None,
@@ -301,6 +412,8 @@ impl StreamRenderer {
             staging_textures_gl.try_into().unwrap(),
             staging_resolution,
             fix_limited_range,
+            pq_gamut.is_some(),
+            sdr10.is_some(),
         );
 
         Self {

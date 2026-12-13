@@ -4,7 +4,7 @@
 
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "alvr_server/Settings.h"
 
 #include <algorithm>
 #include <array>
@@ -90,7 +90,7 @@ void VideoEncoderSW::Initialize() {
     m_codecContext->color_range = AVCOL_RANGE_JPEG;
     if (settings->m_enableHdr) {
         m_codecContext->color_primaries = AVCOL_PRI_BT2020;
-        m_codecContext->color_trc = AVCOL_TRC_GAMMA22;
+        m_codecContext->color_trc = UsesHdrPq(*settings) ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_GAMMA22;
         m_codecContext->colorspace = AVCOL_SPC_BT2020_NCL;
     } else {
         m_codecContext->color_primaries = AVCOL_PRI_BT709;

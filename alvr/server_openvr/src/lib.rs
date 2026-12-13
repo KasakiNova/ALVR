@@ -208,6 +208,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_codec: codec,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
+        m_sdr10bit: negotiated.is_some_and(|config| config.sdr_10bit),
         m_encodingGamma: encoding_gamma,
         m_enableHdr: enable_hdr,
         m_forceHdrSrgbCorrection: hdr.force_hdr_srgb_correction,
@@ -1047,10 +1048,14 @@ pub extern "C" fn initialize_runtime() {
             CppInit(init_data.early_hmd_initialization, make_settings(None));
         }
 
-        let (context, events_receiver) = ServerCoreContext::new_with_nonlinear_foveation(cfg!(all(
-            feature = "slice-stream-gpl",
-            any(target_os = "windows", target_os = "linux")
-        )));
+        #[cfg(target_os = "windows")]
+        let supports_sdr_10bit: Option<fn(u32) -> bool> = Some(|index| unsafe { ProbeNvencSdr10Bit(index) });
+        #[cfg(not(target_os = "windows"))]
+        let supports_sdr_10bit = None;
+        let (context, events_receiver) = ServerCoreContext::new_with_driver_capabilities(
+            cfg!(all(feature = "slice-stream-gpl", any(target_os = "windows", target_os = "linux"))),
+            supports_sdr_10bit,
+        );
 
         *SERVER_CORE_CONTEXT.write() = Some(context);
 

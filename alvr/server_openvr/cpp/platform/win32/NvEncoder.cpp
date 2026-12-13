@@ -1223,6 +1223,19 @@ uint32_t NvEncoder::GetChromaWidthInBytes(const NV_ENC_BUFFER_FORMAT bufferForma
 }
 
 
+bool NvEncoder::SupportsInputFormat(GUID codec, NV_ENC_BUFFER_FORMAT format)
+{
+    uint32_t count = 0;
+    NVENC_API_CALL(m_nvenc.nvEncGetInputFormatCount(m_hEncoder, codec, &count));
+    if (count == 0) return false;
+    std::vector<NV_ENC_BUFFER_FORMAT> formats(count);
+    NVENC_API_CALL(m_nvenc.nvEncGetInputFormats(m_hEncoder, codec, formats.data(), count, &count));
+    for (uint32_t i = 0; i < count; ++i) {
+        if (formats[i] == format) return true;
+    }
+    return false;
+}
+
 bool NvEncoder::TryGetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery, int& outValue)
 {
     outValue = 0;

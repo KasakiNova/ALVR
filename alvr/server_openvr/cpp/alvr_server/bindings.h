@@ -134,6 +134,7 @@ struct Settings {
     int m_codec;
     int m_h264Profile;
     bool m_use10bitEncoder;
+    bool m_sdr10bit;
     double m_encodingGamma;
     bool m_enableHdr;
     bool m_forceHdrSrgbCorrection;
@@ -197,6 +198,8 @@ extern "C" const unsigned char* QUAD_SHADER_CSO_PTR;
 extern "C" unsigned int QUAD_SHADER_CSO_LEN;
 extern "C" const unsigned char* COMPRESS_AXIS_ALIGNED_CSO_PTR;
 extern "C" unsigned int COMPRESS_AXIS_ALIGNED_CSO_LEN;
+extern "C" const unsigned char* SDR10_OUTPUT_CSO_PTR;
+extern "C" unsigned int SDR10_OUTPUT_CSO_LEN;
 extern "C" const unsigned char* COLOR_CORRECTION_CSO_PTR;
 extern "C" unsigned int COLOR_CORRECTION_CSO_LEN;
 extern "C" const unsigned char* RGBTOYUV420_CSO_PTR;
@@ -259,6 +262,9 @@ extern "C" void PaceAfterPresent(unsigned int throttleFrames);
 extern "C" unsigned int TakeSkippedVsyncs();
 
 extern "C" void CppInit(bool earlyHmdInitialization, Settings settings);
+#ifdef _WIN32
+extern "C" bool ProbeNvencSdr10Bit(unsigned int adapterIndex);
+#endif
 extern "C" void* CppOpenvrEntryPoint(const char* pInterfaceName, int* pReturnCode);
 extern "C" void InitializeRuntime();
 extern "C" bool InitializeStreaming(Settings settings);

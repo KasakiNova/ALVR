@@ -707,6 +707,7 @@ struct SliceOutputFormatMeta {
     color_standard: ColorStandard,
     raw_std: Option<i32>,
     raw_range: Option<i32>,
+    raw_transfer: Option<i32>,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -781,6 +782,7 @@ fn parse_output_format_meta(
     });
     let raw_std = fmt.i32("color-standard");
     let raw_range = fmt.i32("color-range");
+    let raw_transfer = fmt.i32("color-transfer");
     // Android MediaFormat: COLOR_STANDARD_BT601_PAL = 2, COLOR_STANDARD_BT601_NTSC = 4
     let color_standard = match raw_std {
         Some(2 | 4) => ColorStandard::Bt601,
@@ -793,6 +795,7 @@ fn parse_output_format_meta(
         color_standard,
         raw_std,
         raw_range,
+        raw_transfer,
     }
 }
 
@@ -1163,6 +1166,7 @@ impl SliceDecoderPoolSource {
                     color_standard: default_color_standard(color_space),
                     raw_std: None,
                     raw_range: None,
+                    raw_transfer: None,
                 }));
 
                 let listener_res = image_reader.set_image_listener(Box::new({
@@ -1174,7 +1178,7 @@ impl SliceDecoderPoolSource {
                     let format_meta = Arc::clone(&format_meta);
                     let pending_timestamps = Arc::clone(&pending_timestamps);
                     let event_callback = Arc::downgrade(&event_callback);
-                    let mut previous_range = None;
+                    let mut previous_color = None;
                     move |reader| {
                         if !pool_running.value() || !slot_running.value() {
                             return;
@@ -1249,16 +1253,17 @@ impl SliceDecoderPoolSource {
                                         valid_h,
                                         buffer_extent,
                                     );
-                                    if previous_range != Some(meta.raw_range) {
+                                    let raw_color = (meta.raw_std, meta.raw_range, meta.raw_transfer);
+                                    if previous_color != Some(raw_color) {
                                         let effective_fix_limited_range = effective_slice_fix_limited_range(
                                             color_space.is_hdr(), meta.raw_range, fallback_fix_limited_range,
                                         );
                                         info!(
                                             target: "alvr::stream_diagnostics",
-                                            "[slice-stream] slice {slice_id} output frame: negotiated_color_space={color_space:?} color_std={:?} raw_std={:?} raw_range={:?} effective_fix_limited_range={effective_fix_limited_range} slice_layout={layout_mode} crop={crop_rect:?}",
-                                            meta.color_standard, meta.raw_std, meta.raw_range,
+                                            "[slice-stream] slice {slice_id} output frame: negotiated_color_space={color_space:?} color_std={:?} raw_std={:?} raw_range={:?} raw_transfer={:?} hwbuf_format={:?} effective_fix_limited_range={effective_fix_limited_range} slice_layout={layout_mode} crop={crop_rect:?}",
+                                            meta.color_standard, meta.raw_std, meta.raw_range, meta.raw_transfer, desc.format,
                                         );
-                                        previous_range = Some(meta.raw_range);
+                                        previous_color = Some(raw_color);
                                     }
                                     let hardware_buffer = hw_buf.as_ptr().cast();
                                     let decoded = DecodedSliceImage {

@@ -6,6 +6,7 @@ cbuffer FoveationVars {
 	float2 centerShiftLeft;
 	float2 centerShiftRight;
 	float2 edgeRatio;
+	uint packSdr10;
 };
 
 float2 TextureToEyeUV(float2 textureUV, bool isRightEye) {

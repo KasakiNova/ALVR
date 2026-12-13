@@ -5,7 +5,7 @@
 #ifdef ALVR_SLICE_STREAM_GPL
 #include "alvr_server/Utils.h"
 #endif
-#include "alvr_server/bindings.h"
+#include "alvr_server/Settings.h"
 
 #define AMF_THROW_IF(expr)                                                                         \
     {                                                                                              \
@@ -426,8 +426,9 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             );
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
-                AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
-            ); // sRGB
+                UsesHdrPq(*Settings_Instance()) ? AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084
+                                                : AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
+            );
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020
             );
@@ -438,8 +439,9 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             );
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
-                AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
-            ); // sRGB
+                UsesHdrPq(*Settings_Instance()) ? AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084
+                                                : AMF_COLOR_TRANSFER_CHARACTERISTIC_GAMMA22
+            );
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT2020
             );

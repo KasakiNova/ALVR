@@ -1,7 +1,7 @@
 #include "VideoEncoderVPL.h"
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "alvr_server/Settings.h"
 #ifdef ALVR_SLICE_STREAM_GPL
 #include <algorithm>
 #endif
@@ -367,7 +367,7 @@ void VideoEncoderVPL::InitVplEncode() {
     m_vplExtVideoSignalInfo.ColourDescriptionPresent = 1;
     if (Settings_Instance()->m_enableHdr) {
         m_vplExtVideoSignalInfo.ColourPrimaries = 9; // BT.2020
-        m_vplExtVideoSignalInfo.TransferCharacteristics = 13; // sRGB
+        m_vplExtVideoSignalInfo.TransferCharacteristics = UsesHdrPq(*Settings_Instance()) ? 16 : 13;
         m_vplExtVideoSignalInfo.MatrixCoefficients = 9; // BT.2020 NCL
     } else {
         m_vplExtVideoSignalInfo.ColourPrimaries = 1; // BT.709

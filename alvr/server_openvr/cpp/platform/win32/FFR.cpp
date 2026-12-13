@@ -27,7 +27,8 @@ struct FoveationVars {
     float centerShiftRightY;
     float edgeRatioX;
     float edgeRatioY;
-    float padding[2];
+    uint32_t packSdr10;
+    float padding;
     float curvature[2][2] = {};
 };
 
@@ -51,7 +52,7 @@ FoveationVars CalculateFoveationVars() {
              params.centerShifts[1][1],
              params.edgeRatio[0],
              params.edgeRatio[1],
-             { 0.0f, 0.0f } };
+             Settings_Instance()->m_sdr10bit ? 1u : 0u, 0.0f };
 }
 }
 
@@ -78,8 +79,9 @@ void FFR::Initialize(ID3D11Texture2D* compositionTexture) {
         mDevice.Get(),
         fovVars.optimizedEyeWidth * 2,
         fovVars.optimizedEyeHeight,
-        Settings_Instance()->m_enableHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                                         : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        Settings_Instance()->m_sdr10bit ? DXGI_FORMAT_R10G10B10A2_UNORM
+            : Settings_Instance()->m_enableHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                              : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
     );
 
     if (Settings_Instance()->m_enableFoveatedEncoding) {

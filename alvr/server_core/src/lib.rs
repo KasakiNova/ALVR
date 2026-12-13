@@ -84,6 +84,7 @@ pub struct ServerNegotiatedStreamingConfig {
     pub codec: CodecType,
     pub h264_profile: H264Profile,
     pub use_10bit_encoder: bool,
+    pub sdr_10bit: bool,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     #[cfg(feature = "slice-stream-gpl")]
@@ -181,6 +182,7 @@ pub struct ConnectionContext {
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     active_stream: Mutex<()>,
     supports_nonlinear_foveation: bool,
+    supports_sdr_10bit: Option<fn(u32) -> bool>,
     encoder_failed: AtomicBool,
     failed_encoder_config: Mutex<Option<(u64, CodecType)>>,
     #[cfg(feature = "slice-stream-gpl")]
@@ -294,11 +296,12 @@ pub struct ServerCoreContext {
 
 impl ServerCoreContext {
     pub fn new() -> (Self, mpsc::Receiver<ServerCoreEvent>) {
-        Self::new_with_nonlinear_foveation(false)
+        Self::new_with_driver_capabilities(false, None)
     }
 
-    pub fn new_with_nonlinear_foveation(
+    pub fn new_with_driver_capabilities(
         supports_nonlinear_foveation: bool,
+        supports_sdr_10bit: Option<fn(u32) -> bool>,
     ) -> (Self, mpsc::Receiver<ServerCoreEvent>) {
         dbg_server_core!("Creating");
 
@@ -363,6 +366,7 @@ impl ServerCoreContext {
             haptics_sender: Mutex::new(None),
             active_stream: Mutex::new(()),
             supports_nonlinear_foveation,
+            supports_sdr_10bit,
             encoder_failed: AtomicBool::new(false),
             failed_encoder_config: Mutex::new(None),
             #[cfg(feature = "slice-stream-gpl")]

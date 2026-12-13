@@ -177,6 +177,7 @@ public:
     *  dimensions, support for lookahead or the ME-only mode etc.
     */
     int GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery);
+    bool SupportsInputFormat(GUID codec, NV_ENC_BUFFER_FORMAT format);
 
     /**
     *  @brief  Safe capability probe that distinguishes query failure from a 0 value.
