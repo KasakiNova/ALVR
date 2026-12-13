@@ -2,6 +2,17 @@
 mod android;
 
 use alvr_common::anyhow::Result;
+#[cfg(target_os = "android")]
+use alvr_graphics::{DecodedVideoSurface, VideoBufferInvalidations};
+#[cfg(target_os = "android")]
+use std::{os::fd::OwnedFd, sync::Arc};
+
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+pub struct DecoderGraphics {
+    pub native_fence_sync: bool,
+    pub buffer_invalidations: Arc<VideoBufferInvalidations>,
+}
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_graphics::DecodedSliceSurface;
 use alvr_session::{CodecType, MediacodecProperty};
@@ -53,6 +64,21 @@ impl VideoDecoderSource {
         None
     }
 
+    #[cfg(target_os = "android")]
+    pub fn render_surface(&mut self) -> Option<DecodedVideoSurface> {
+        self.inner.render_surface()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn release_rendered_frame(&mut self, fence: Option<OwnedFd>) -> bool {
+        self.inner.release_rendered_frame(fence)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn take_reader_metrics(&mut self) -> VideoReaderMetrics {
+        self.inner.take_reader_metrics()
+    }
+
     /// Wait until `deadline` for a frame, returning its timestamp, buffer and local ready time.
     #[allow(unused_variables)]
     pub fn wait_for_frame(
@@ -72,6 +98,7 @@ impl VideoDecoderSource {
 #[allow(unused_variables)]
 pub fn create_decoder(
     config: VideoDecoderConfig,
+    #[cfg(target_os = "android")] graphics: Option<DecoderGraphics>,
     report_frame_decoded: impl Fn(Result<Duration>) + Send + Sync + 'static,
 ) -> (VideoDecoderSink, VideoDecoderSource) {
     #[cfg(target_os = "android")]
@@ -79,6 +106,7 @@ pub fn create_decoder(
         let (sink, source) = android::video_decoder_split(
             config.clone(),
             config.config_buffer,
+            graphics,
             report_frame_decoded,
         )
         .unwrap();
@@ -107,7 +135,7 @@ pub struct SliceDecoderPoolConfig {
     #[cfg(target_os = "android")]
     pub native_fence_sync: bool,
     #[cfg(target_os = "android")]
-    pub buffer_invalidations: std::sync::Arc<alvr_graphics::SliceBufferInvalidations>,
+    pub buffer_invalidations: Arc<VideoBufferInvalidations>,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -139,9 +167,9 @@ pub struct AssembledSliceFrame {
     pub is_carryover_partial: bool,
 }
 
-#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+#[cfg(target_os = "android")]
 #[derive(Default)]
-pub struct SliceReaderMetrics {
+pub struct VideoReaderMetrics {
     pub max_images_acquired_errs: u64,
     pub acquire_dup_errors: u64,
     pub rel_ok: u64,
@@ -220,7 +248,7 @@ impl SliceDecoderPoolSource {
     }
 
     #[cfg(target_os = "android")]
-    pub fn take_reader_metrics(&mut self) -> SliceReaderMetrics {
+    pub fn take_reader_metrics(&mut self) -> VideoReaderMetrics {
         self.inner.take_reader_metrics()
     }
 }
@@ -265,4 +293,31 @@ mod slice_pts_tests {
         assert_eq!(take_pending_slice_frame(&mut pending, 3), Some((12, 200)));
         assert_eq!(take_pending_slice_frame(&mut pending, 3), None);
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn release_rendered_image<T, F>(
+    current: &mut Option<T>,
+    fence: Option<F>,
+    release: impl FnOnce(T, F),
+) -> bool {
+    let Some(fence) = fence else {
+        return false;
+    };
+    release(current.take().unwrap(), fence);
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn failed_completion_keeps_rendered_image_pinned_until_release() {
+    let mut pinned = Some(String::from("rendered image"));
+    assert!(!release_rendered_image(&mut pinned, None::<u32>, |_, _| {
+        panic!("released a sampled image without a fence");
+    }));
+    assert_eq!(pinned.as_deref(), Some("rendered image"));
+    assert!(release_rendered_image(&mut pinned, Some(7), |image, fence| {
+        assert_eq!((image.as_str(), fence), ("rendered image", 7));
+    }));
+    assert!(pinned.is_none());
 }

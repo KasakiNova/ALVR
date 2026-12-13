@@ -12,6 +12,8 @@ use alvr_client_core::{
     alvr_slice_stream::{SliceColorSpace, SliceEyeTarget, SliceIdrRequestReason, SliceStreamConfig},
     video_decoder::{SliceDecoderEvent, SliceDecoderPoolConfig, SliceDecoderPoolSource},
 };
+#[cfg(target_os = "android")]
+use alvr_client_core::video_decoder::{DecoderGraphics, VideoReaderMetrics};
 use alvr_common::{
     AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
@@ -22,7 +24,7 @@ use alvr_common::{
     parking_lot::RwLock,
     warn,
 };
-use alvr_graphics::{GraphicsContext, PqOutputGamut, Sdr10Rendering, StreamRenderer, StreamViewParams};
+use alvr_graphics::{GraphicsContext, PqOutputGamut, Sdr10Rendering, StreamRenderTiming, StreamRenderer, StreamViewParams};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -532,33 +534,26 @@ impl StreamContext {
             }),
         );
 
+        let egl_cache_cap = renderer.single_video_cache_capacity();
         #[cfg(feature = "slice-stream-gpl")]
-        let egl_cache_cap = config.slice_config.as_ref().map_or(0, |slice_config| {
+        let egl_cache_cap = config.slice_config.as_ref().map_or(egl_cache_cap, |slice_config| {
             renderer.enable_slice_rendering(
                 slice_config.slice_count,
                 slice_config.color_space.is_hdr(),
                 core_ctx.platform() == Platform::Quest2,
             )
         });
-        #[cfg(not(feature = "slice-stream-gpl"))]
-        let egl_cache_cap = 0;
         info!(
             target: "alvr::stream_diagnostics",
             "[stream-perf] renderer init color_space={negotiated_color_space:?} raw_range=pending_decoder_output fix_limited_range={fix_limited_range} slice_layout={layout_mode} egl_cache_cap={egl_cache_cap} swapchain_gl_format={format:#x}"
         );
-        #[cfg(feature = "slice-stream-gpl")]
-        if config.slice_config.is_some() {
-            info!(
-                "[stream-perf] native_fence_sync_active={} ahb_get_id_available={}",
-                renderer.supports_native_fence_sync(),
-                {
-                    #[cfg(target_os = "android")]
-                    { alvr_graphics::ahb_get_id_available() }
-                    #[cfg(not(target_os = "android"))]
-                    { false }
-                },
-            );
-        }
+        #[cfg(target_os = "android")]
+        info!(
+            target: "alvr::stream_diagnostics",
+            "[stream-perf] native_fence_sync_active={} ahb_get_id_available={}",
+            renderer.supports_native_fence_sync(),
+            alvr_graphics::ahb_get_id_available(),
+        );
 
         {
             let int_ctx = interaction_ctx.read();
@@ -683,7 +678,16 @@ impl StreamContext {
         };
 
         if let Some(config) = maybe_config {
-            let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
+            #[cfg(target_os = "android")]
+            let graphics = {
+                // Reinitializing a codec can drop its last pinned image before the next poll.
+                self.renderer.complete_deferred_video_release();
+                Some(DecoderGraphics {
+                    native_fence_sync: self.renderer.supports_native_fence_sync(),
+                    buffer_invalidations: self.renderer.video_buffer_invalidations(),
+                })
+            };
+            let (mut sink, source) = video_decoder::create_decoder(config.clone(), #[cfg(target_os = "android")] graphics, {
                 let ctx = Arc::clone(&self.core_context);
                 move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
                     Ok(timestamp) => ctx.report_frame_decoded(timestamp),
@@ -713,7 +717,7 @@ impl StreamContext {
         };
 
         #[cfg(target_os = "android")]
-        self.renderer.complete_deferred_slice_release();
+        self.renderer.complete_deferred_video_release();
 
         if self.slice_decoder_pool.is_none() {
             let frame_interval =
@@ -734,7 +738,7 @@ impl StreamContext {
                 #[cfg(target_os = "android")]
                 native_fence_sync: self.renderer.supports_native_fence_sync(),
                 #[cfg(target_os = "android")]
-                buffer_invalidations: self.renderer.slice_buffer_invalidations(),
+                buffer_invalidations: self.renderer.video_buffer_invalidations(),
             };
 
             let ctx = Arc::clone(&self.core_context);
@@ -808,13 +812,35 @@ impl StreamContext {
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
     }
 
+    fn render_single_video(
+        &mut self,
+        buffer_ptr: *mut std::ffi::c_void,
+        views: [StreamViewParams; 2],
+        shifts: Option<[Vec2; 2]>,
+    ) -> StreamRenderTiming {
+        #[cfg(target_os = "android")]
+        {
+            let mut source = self.decoder.as_mut().map(|(_, source)| source);
+            let surface = if buffer_ptr.is_null() {
+                None
+            } else {
+                source.as_deref_mut().and_then(VideoDecoderSource::render_surface)
+            };
+            self.renderer.render_video(surface, views, self.config.passthrough.as_ref(), shifts, |fence| {
+                source.unwrap().release_rendered_frame(fence)
+            })
+        }
+        #[cfg(not(target_os = "android"))]
+        self.renderer.render(buffer_ptr, views, self.config.passthrough.as_ref(), shifts)
+    }
+
     pub fn render(
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder<'_>, Duration, StreamFrameTiming) {
-        #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-        self.renderer.complete_deferred_slice_release();
+        #[cfg(target_os = "android")]
+        self.renderer.complete_deferred_video_release();
 
         let poll_start = Instant::now();
         let frame_poll_deadline = poll_start
@@ -1046,21 +1072,11 @@ impl StreamContext {
                 |_| true,
             )
         } else {
-            self.renderer.render(
-                buffer_ptr,
-                stream_view_params,
-                self.config.passthrough.as_ref(),
-                foveation_shifts,
-            )
+            self.render_single_video(buffer_ptr, stream_view_params, foveation_shifts)
         };
 
         #[cfg(not(feature = "slice-stream-gpl"))]
-        let stream_render_timing = self.renderer.render(
-            buffer_ptr,
-            stream_view_params,
-            self.config.passthrough.as_ref(),
-            foveation_shifts,
-        );
+        let stream_render_timing = self.render_single_video(buffer_ptr, stream_view_params, foveation_shifts);
 
         #[cfg(feature = "slice-stream-gpl")]
         let submitted_frame_index = slice_frame_to_render
@@ -1168,16 +1184,10 @@ impl StreamContext {
         (layer, openxr_display_time, frame_timing)
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn log_slice_metrics(&mut self) {
-        if self.config.slice_config.is_none() {
-            return;
-        }
-        let (cache, acquire) = self.renderer.take_slice_metrics();
-        let reader = self
-            .slice_decoder_pool
-            .as_mut()
-            .map_or_else(Default::default, SliceDecoderPoolSource::take_reader_metrics);
+    #[cfg(target_os = "android")]
+    pub fn log_video_metrics(&mut self) {
+        let (cache, acquire) = self.renderer.take_video_metrics();
+        let reader = self.take_video_reader_metrics();
         let acq_err = acquire.errors + reader.acquire_dup_errors;
         let level = if acq_err != 0 || reader.rel_err != 0 || reader.max_images_acquired_errs != 0 {
             alvr_common::log::Level::Warn
@@ -1185,6 +1195,7 @@ impl StreamContext {
             alvr_common::log::Level::Info
         };
         alvr_common::log::log!(
+            target: "alvr::stream_diagnostics",
             level,
             "[stream-perf] 300-frame egl_cache hits={} misses={} evictions={} invalidations={} active_entries={}; native_fence acq_waited={} acq_already_signaled={} acq_err={} rel_ok={} rel_err={}; reader max_images_acquired_errs={}",
             cache.hits, cache.misses, cache.evictions, cache.invalidations, cache.active_entries,
@@ -1192,12 +1203,21 @@ impl StreamContext {
             reader.max_images_acquired_errs,
         );
     }
+
+    #[cfg(target_os = "android")]
+    fn take_video_reader_metrics(&mut self) -> VideoReaderMetrics {
+        #[cfg(feature = "slice-stream-gpl")]
+        if let Some(pool) = &mut self.slice_decoder_pool {
+            return pool.take_reader_metrics();
+        }
+        self.decoder.as_mut().map_or_else(VideoReaderMetrics::default, |(_, source)| source.take_reader_metrics())
+    }
 }
 
 impl Drop for StreamContext {
     fn drop(&mut self) {
-        #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-        self.renderer.complete_deferred_slice_release();
+        #[cfg(target_os = "android")]
+        self.renderer.complete_deferred_video_release();
         self.input_thread_running.set(false);
         self.input_thread.take().unwrap().join().ok();
         self.renderer.prepare_swapchain_destruction();

@@ -936,15 +936,19 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
         },
     };
 
-    let (mut sink, source) =
-        video_decoder::create_decoder(config, |maybe_timestamp: Result<Duration>| {
+    let (mut sink, source) = video_decoder::create_decoder(
+        config,
+        #[cfg(target_os = "android")]
+        None,
+        |maybe_timestamp: Result<Duration>| {
             if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
                 match maybe_timestamp {
                     Ok(timestamp) => context.report_frame_decoded(timestamp),
                     Err(e) => context.report_fatal_decoder_error(&e.to_string()),
                 }
             }
-        });
+        },
+    );
 
     *DECODER_SOURCE.lock() = Some(source);
 

@@ -1,6 +1,10 @@
 use super::{GraphicsContext, MAX_IMMEDIATE_SIZE, staging::StagingRenderer};
 #[cfg(feature = "slice-stream-gpl")]
 use super::staging::{DecodedSliceSurface, SliceCompletion};
+#[cfg(target_os = "android")]
+use super::staging::{DecodedVideoSurface, video_cache_capacity};
+#[cfg(target_os = "android")]
+use std::os::fd::OwnedFd;
 use alvr_common::{
     AlvrFoveatedEncodingParams, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
@@ -455,24 +459,23 @@ impl StreamRenderer {
             .enable_slice_rendering(slice_count, is_hdr, restore_oes_full_range)
     }
 
-    #[cfg(feature = "slice-stream-gpl")]
     pub fn supports_native_fence_sync(&self) -> bool {
         self.context.supports_native_fence_sync()
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn complete_deferred_slice_release(&self) {
-        self.staging_renderer.complete_deferred_slice_release();
+    #[cfg(target_os = "android")]
+    pub fn complete_deferred_video_release(&self) {
+        self.staging_renderer.complete_deferred_video_release();
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn slice_buffer_invalidations(&self) -> std::sync::Arc<crate::SliceBufferInvalidations> {
-        self.staging_renderer.slice_buffer_invalidations()
+    #[cfg(target_os = "android")]
+    pub fn video_buffer_invalidations(&self) -> std::sync::Arc<crate::VideoBufferInvalidations> {
+        self.staging_renderer.video_buffer_invalidations()
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn take_slice_metrics(&self) -> (crate::SliceImportMetrics, crate::SliceAcquireMetrics) {
-        self.staging_renderer.take_slice_metrics()
+    #[cfg(target_os = "android")]
+    pub fn take_video_metrics(&self) -> (crate::VideoImportMetrics, crate::VideoAcquireMetrics) {
+        self.staging_renderer.take_video_metrics()
     }
 
     #[cfg(feature = "slice-stream-gpl")]
@@ -500,7 +503,7 @@ impl StreamRenderer {
         let released = release(completion);
         #[cfg(target_os = "android")]
         if !released {
-            self.staging_renderer.defer_slice_release();
+            self.staging_renderer.defer_video_release();
         }
         #[cfg(not(target_os = "android"))]
         let _ = released;
@@ -521,6 +524,26 @@ impl StreamRenderer {
         }
     }
 
+    pub fn single_video_cache_capacity(&self) -> usize {
+        #[cfg(target_os = "android")]
+        { video_cache_capacity(1) }
+        #[cfg(not(target_os = "android"))]
+        { 0 }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn render_video(
+        &self,
+        surface: Option<DecodedVideoSurface>,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        foveation_center_shifts: Option<[Vec2; 2]>,
+        release: impl FnOnce(Option<OwnedFd>) -> bool,
+    ) -> StreamRenderTiming {
+        self.render_single(surface.map(|surface| move || self.staging_renderer.render_video(surface, release)),
+            view_params, passthrough, foveation_center_shifts)
+    }
+
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
     ///
     /// # Safety
@@ -532,9 +555,22 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) -> StreamRenderTiming {
-        let (staging_updated, staging_cpu) = if !hardware_buffer.is_null() {
+        self.render_single(
+            (!hardware_buffer.is_null()).then_some(|| self.staging_renderer.render(hardware_buffer)),
+            view_params, passthrough, foveation_center_shifts,
+        )
+    }
+
+    fn render_single(
+        &self,
+        stage: Option<impl FnOnce() -> bool>,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        foveation_center_shifts: Option<[Vec2; 2]>,
+    ) -> StreamRenderTiming {
+        let (staging_updated, staging_cpu) = if let Some(stage) = stage {
             let start = Instant::now();
-            let updated = self.staging_renderer.render(hardware_buffer);
+            let updated = stage();
             (updated, Some(start.elapsed()))
         } else {
             (false, None)

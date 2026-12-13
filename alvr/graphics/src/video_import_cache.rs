@@ -1,4 +1,7 @@
 use alvr_common::parking_lot::Mutex;
+use std::collections::HashMap;
+
+type CacheKey = (u64, BufferKey);
 
 const INVALIDATION_QUEUE_CAPACITY: usize = 64;
 
@@ -15,10 +18,28 @@ enum Invalidation {
     All,
 }
 
-#[derive(Default)]
-pub struct SliceBufferInvalidations(Mutex<Vec<Invalidation>>);
+impl Invalidation {
+    fn apply<T>(self, entries: &mut HashMap<CacheKey, T>, mut remove: impl FnMut(T)) {
+        match self {
+            Self::Buffer(generation, key) => {
+                if let Some(entry) = entries.remove(&(generation, key)) {
+                    remove(entry);
+                }
+            }
+            Self::Generation(generation) => {
+                for (_, entry) in entries.extract_if(|(reader, _), _| *reader == generation) {
+                    remove(entry);
+                }
+            }
+            Self::All => entries.drain().for_each(|(_, entry)| remove(entry)),
+        }
+    }
+}
 
-impl SliceBufferInvalidations {
+#[derive(Default)]
+pub struct VideoBufferInvalidations(Mutex<Vec<Invalidation>>);
+
+impl VideoBufferInvalidations {
     pub fn invalidate_buffer(&self, generation: u64, key: BufferKey) {
         self.push(Invalidation::Buffer(generation, key));
     }
@@ -47,7 +68,7 @@ impl SliceBufferInvalidations {
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{BufferKey, Invalidation, SliceBufferInvalidations};
+    use super::{BufferKey, CacheKey, VideoBufferInvalidations};
     use crate::{GL_TEXTURE_EXTERNAL_OES, GraphicsContext};
     use glow::{self as gl, HasContext};
     use std::{
@@ -98,8 +119,6 @@ mod android {
         }
     }
 
-    type CacheKey = (u64, BufferKey);
-
     struct Import {
         egl_image: khronos_egl::EGLImage,
         texture: gl::Texture,
@@ -118,7 +137,7 @@ mod android {
     }
 
     #[derive(Default)]
-    pub struct SliceImportMetrics {
+    pub struct VideoImportMetrics {
         pub hits: u64,
         pub misses: u64,
         pub evictions: u64,
@@ -127,39 +146,24 @@ mod android {
     }
 
     #[derive(Default)]
-    pub(crate) struct SliceImportCache {
+    pub(crate) struct VideoImportCache {
         entries: HashMap<CacheKey, Import>,
         frame: u64,
-        metrics: SliceImportMetrics,
+        metrics: VideoImportMetrics,
     }
 
-    impl SliceImportCache {
+    impl VideoImportCache {
         pub(crate) fn begin_frame(
             &mut self,
             context: &GraphicsContext,
-            invalidations: &SliceBufferInvalidations,
+            invalidations: &VideoBufferInvalidations,
         ) {
             self.frame += 1;
             for event in invalidations.take() {
-                match event {
-                    Invalidation::Buffer(generation, key) => {
-                        if let Some(entry) = self.entries.remove(&(generation, key)) {
-                            entry.destroy(context);
-                            self.metrics.invalidations += 1;
-                        }
-                    }
-                    Invalidation::Generation(generation) => {
-                        // Removing a generation is rare; don't scan or allocate on cache hits.
-                        for (_, entry) in self.entries.extract_if(|(reader, _), _| *reader == generation) {
-                            entry.destroy(context);
-                            self.metrics.invalidations += 1;
-                        }
-                    }
-                    Invalidation::All => {
-                        self.metrics.invalidations += self.entries.len() as u64;
-                        self.clear(context);
-                    }
-                }
+                event.apply(&mut self.entries, |entry| {
+                    entry.destroy(context);
+                    self.metrics.invalidations += 1;
+                });
             }
         }
 
@@ -207,7 +211,7 @@ mod android {
             Some(texture)
         }
 
-        pub(crate) fn take_metrics(&mut self) -> SliceImportMetrics {
+        pub(crate) fn take_metrics(&mut self) -> VideoImportMetrics {
             let mut metrics = std::mem::take(&mut self.metrics);
             metrics.active_entries = self.entries.len();
             metrics
@@ -222,17 +226,32 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{SliceImportMetrics, ahb_get_id_available, hardware_buffer_key};
+pub use android::{VideoImportMetrics, ahb_get_id_available, hardware_buffer_key};
 #[cfg(target_os = "android")]
-pub(crate) use android::SliceImportCache;
+pub(crate) use android::VideoImportCache;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn invalidating_a_reader_does_not_evict_reused_buffer_ids_from_its_successor() {
+        let key = BufferKey::Ptr(42);
+        let mut entries = HashMap::from([((7, key), "old import"), ((8, key), "replacement import")]);
+        let queue = VideoBufferInvalidations::default();
+        queue.purge_generation(7);
+        queue.invalidate_buffer(7, key);
+        let mut destroyed = Vec::new();
+        for event in queue.take() {
+            event.apply(&mut entries, |entry| destroyed.push(entry));
+        }
+        assert_eq!(destroyed, ["old import"]);
+        assert_eq!(entries.get(&(8, key)), Some(&"replacement import"));
+    }
+
+    #[test]
     fn invalidations_do_not_drop_generations_when_queue_fills() {
-        let queue = SliceBufferInvalidations::default();
+        let queue = VideoBufferInvalidations::default();
         queue.invalidate_buffer(7, BufferKey::Id(42));
         queue.purge_generation(8);
         assert_eq!(

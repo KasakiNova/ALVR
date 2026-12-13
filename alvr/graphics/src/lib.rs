@@ -1,18 +1,18 @@
 mod lobby;
-#[cfg(all(feature = "slice-stream-gpl", any(target_os = "android", test)))]
-mod slice_import_cache;
+#[cfg(any(target_os = "android", test))]
+mod video_import_cache;
 mod staging;
 mod stream;
 
 pub use lobby::*;
 #[cfg(feature = "slice-stream-gpl")]
 pub use staging::{DecodedSliceSurface, SliceCompletion, effective_slice_fix_limited_range};
-#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-pub use slice_import_cache::{
-    BufferKey, SliceBufferInvalidations, SliceImportMetrics, ahb_get_id_available, hardware_buffer_key,
+#[cfg(target_os = "android")]
+pub use video_import_cache::{
+    BufferKey, VideoBufferInvalidations, VideoImportMetrics, ahb_get_id_available, hardware_buffer_key,
 };
-#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-pub use staging::SliceAcquireMetrics;
+#[cfg(target_os = "android")]
+pub use staging::{DecodedVideoSurface, VideoAcquireMetrics};
 pub use stream::*;
 
 use alvr_common::{

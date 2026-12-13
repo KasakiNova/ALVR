@@ -1,4 +1,4 @@
-use super::VideoDecoderConfig;
+use super::{DecoderGraphics, VideoDecoderConfig, VideoReaderMetrics, release_rendered_image};
 #[cfg(feature = "slice-stream-gpl")]
 use super::{AssembledSliceFrame, SliceDecoderEvent, SliceDecoderPoolConfig, take_pending_slice_frame};
 use alvr_common::{
@@ -10,11 +10,9 @@ use alvr_common::{
 };
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_common::parking_lot::RwLock;
+use alvr_graphics::{DecodedVideoSurface, VideoBufferInvalidations, hardware_buffer_key};
 #[cfg(feature = "slice-stream-gpl")]
-use alvr_graphics::{
-    BufferKey, DecodedSliceSurface, SliceBufferInvalidations, SliceCompletion,
-    effective_slice_fix_limited_range, hardware_buffer_key,
-};
+use alvr_graphics::{DecodedSliceSurface, SliceCompletion, effective_slice_fix_limited_range};
 use alvr_session::{CodecType, MediacodecPropType};
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_session::MediacodecProperty;
@@ -34,21 +32,23 @@ use ndk::{
     },
 };
 #[cfg(feature = "slice-stream-gpl")]
-use ndk::{media::media_codec::AsyncNotifyCallback, media_error::MediaError};
+use ndk::media::media_codec::AsyncNotifyCallback;
+use ndk::media_error::MediaError;
 use std::{
     collections::VecDeque,
     ffi::c_void,
     ops::Deref,
+    os::fd::OwnedFd,
     ptr,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 #[cfg(feature = "slice-stream-gpl")]
-use std::{
-    os::fd::OwnedFd,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 const MAX_BUFFERING_FRAMES: usize = 10;
 const INPUT_BUFFER_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(4);
@@ -123,7 +123,8 @@ impl VideoDecoderSink {
 struct QueuedImage {
     timestamp: Duration,
     ready_at: Instant,
-    image: Image,
+    image: AcquiredImage,
+    hardware_buffer: *mut c_void,
 }
 unsafe impl Send for QueuedImage {}
 
@@ -136,6 +137,10 @@ pub struct VideoDecoderSource {
     // Held separately from `image_queue` so `ImageReader` callback overflow/error eviction can
     // never drop the AImage/AHardwareBuffer currently being rendered on the render thread.
     current_image: Option<QueuedImage>,
+    reader_generation: Option<u64>,
+    max_images_acquired_errs: Arc<AtomicU64>,
+    metrics: VideoReaderMetrics,
+    source_dropped: Arc<(Mutex<bool>, Condvar)>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
 }
@@ -180,12 +185,7 @@ impl VideoDecoderSource {
         if let Some(queued_image) = image_queue_lock.pop_front() {
             let timestamp = queued_image.timestamp;
             let ready_at = queued_image.ready_at;
-            let hardware_buffer = queued_image
-                .image
-                .hardware_buffer()
-                .unwrap()
-                .as_ptr()
-                .cast();
+            let hardware_buffer = queued_image.hardware_buffer;
             self.current_image = Some(queued_image);
 
             Some((timestamp, hardware_buffer, ready_at))
@@ -197,11 +197,47 @@ impl VideoDecoderSource {
     }
 }
 
+impl VideoDecoderSource {
+    pub fn render_surface(&mut self) -> Option<DecodedVideoSurface> {
+        let image = self.current_image.as_ref()?;
+        let generation = self.reader_generation?;
+        match image.image.surface(generation, image.hardware_buffer) {
+            Ok(surface) => Some(surface),
+            Err(_) => {
+                self.metrics.acquire_dup_errors += 1;
+                None
+            }
+        }
+    }
+
+    pub fn release_rendered_frame(&mut self, fence: Option<OwnedFd>) -> bool {
+        let released = release_rendered_image(&mut self.current_image, fence, |image, fd| {
+            image.image.release(fd);
+        });
+        if released {
+            self.metrics.rel_ok += 1;
+        } else {
+            self.metrics.rel_err += 1;
+        }
+        released
+    }
+
+    pub fn take_reader_metrics(&mut self) -> VideoReaderMetrics {
+        let mut metrics = std::mem::take(&mut self.metrics);
+        metrics.max_images_acquired_errs = self.max_images_acquired_errs.swap(0, Ordering::Relaxed);
+        metrics
+    }
+}
+
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
         self.current_image = None;
         self.running.set(false);
         self.image_available_notifier.notify_all();
+
+        let (dropped, notify) = &*self.source_dropped;
+        *dropped.lock() = true;
+        notify.notify_one();
 
         // Destruction of decoder, buffered images and ImageReader
         self.dequeue_thread.take().map(|t| t.join());
@@ -263,6 +299,8 @@ fn decoder_lifecycle(
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
     image_available_notifier: Arc<Condvar>,
     image_reader: &mut ImageReader,
+    native_fence_sync: bool,
+    max_images_acquired_errs: Arc<AtomicU64>,
 ) -> Result<()> {
     // 2x: keep the target buffering in the middle of the max amount of queuable frames, while
     // leaving headroom for `current_image` and the next acquire within `MAX_BUFFERING_FRAMES`.
@@ -272,17 +310,27 @@ fn decoder_lifecycle(
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::clone(&image_queue);
         let image_available_notifier = Arc::clone(&image_available_notifier);
+        let running = Arc::clone(&running);
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
+
+            if !running.value() {
+                return;
+            }
 
             if image_queue_lock.len() >= available_buffering_frames {
                 warn!("Video frame queue overflow!");
                 image_queue_lock.pop_front();
             }
 
-            match image_reader.acquire_next_image() {
+            match acquire_image(image_reader, native_fence_sync) {
                 Ok(AcquireResult::Image(image)) => {
-                    let timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
+                    let handle = image.image.as_ref().unwrap();
+                    let (Ok(timestamp), Ok(buffer)) = (handle.timestamp(), handle.hardware_buffer()) else {
+                        return;
+                    };
+                    let timestamp = Duration::from_nanos(timestamp as u64);
+                    let hardware_buffer = buffer.as_ptr().cast();
 
                     if let Some(callback) = frame_result_callback.upgrade() {
                         callback(Ok(timestamp));
@@ -292,12 +340,13 @@ fn decoder_lifecycle(
                         timestamp,
                         ready_at: Instant::now(),
                         image,
+                        hardware_buffer,
                     });
                     image_available_notifier.notify_one();
                 }
-                Ok(e) => {
-                    error!("ImageReader error: {e:?}");
-
+                Ok(AcquireResult::NoBufferAvailable) => (),
+                Ok(AcquireResult::MaxImagesAcquired) => {
+                    max_images_acquired_errs.fetch_add(1, Ordering::Relaxed);
                     image_queue_lock.pop_front();
                 }
                 Err(e) => {
@@ -308,10 +357,6 @@ fn decoder_lifecycle(
             }
         }
     }))?;
-
-    // Documentation says that this call is necessary to properly dispose acquired buffers.
-    // todo: find out how to use it and avoid leaking the ImageReader
-    image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
 
     let mime = mime_for_codec(config.codec);
 
@@ -420,6 +465,7 @@ fn decoder_lifecycle(
 pub fn video_decoder_split(
     config: VideoDecoderConfig,
     csd_0: Vec<u8>,
+    graphics: Option<DecoderGraphics>,
     frame_result_callback: impl Fn(Result<Duration>) + Send + Sync + 'static,
 ) -> Result<(VideoDecoderSink, VideoDecoderSource)> {
     let running = Arc::new(RelaxedAtomic::new(true));
@@ -428,7 +474,14 @@ pub fn video_decoder_split(
     let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
     let image_available_notifier = Arc::new(Condvar::new());
 
+    let generation = graphics.as_ref().map(|graphics| ReaderGeneration::new(Arc::clone(&graphics.buffer_invalidations)));
+    let reader_generation = generation.as_ref().map(|generation| generation.0);
+    let native_fence_sync = graphics.is_some_and(|graphics| graphics.native_fence_sync);
+    let max_images_acquired_errs = Arc::new(AtomicU64::new(0));
+    let source_dropped = Arc::new((Mutex::new(false), Condvar::new()));
     let dequeue_thread = thread::spawn({
+        let source_dropped = Arc::clone(&source_dropped);
+        let max_images_acquired_errs = Arc::clone(&max_images_acquired_errs);
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
@@ -436,6 +489,7 @@ pub fn video_decoder_split(
         let image_queue = Arc::clone(&image_queue);
         let image_available_notifier = Arc::clone(&image_available_notifier);
         move || {
+            let generation = generation;
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
                 1,
@@ -461,7 +515,7 @@ pub fn video_decoder_split(
 
             let frame_result_callback = Arc::new(frame_result_callback);
 
-            if let Err(e) = decoder_lifecycle(
+            if let Err(e) = register_buffer_removal(&mut image_reader, generation.as_ref()).map_err(Into::into).and_then(|()| decoder_lifecycle(
                 config,
                 csd_0,
                 Arc::downgrade(&frame_result_callback),
@@ -471,7 +525,9 @@ pub fn video_decoder_split(
                 Arc::clone(&image_queue),
                 Arc::clone(&image_available_notifier),
                 &mut image_reader,
-            ) {
+                native_fence_sync,
+                max_images_acquired_errs,
+            )) {
                 frame_result_callback(Err(e));
             }
 
@@ -484,6 +540,12 @@ pub fn video_decoder_split(
                 let mut queue_lock = image_queue.lock();
                 queue_lock.clear();
                 image_available_notifier.notify_all();
+            }
+            // The current AImage can outlive a decoder error. Its ImageReader cannot.
+            let (dropped, notify) = &*source_dropped;
+            let mut dropped = dropped.lock();
+            while !*dropped {
+                notify.wait(&mut dropped);
             }
         }
     });
@@ -509,6 +571,10 @@ pub fn video_decoder_split(
         image_queue,
         image_available_notifier,
         current_image: None,
+        reader_generation,
+        max_images_acquired_errs,
+        metrics: VideoReaderMetrics::default(),
+        source_dropped,
         config,
         buffering_running_average: 0.0,
     };
@@ -654,9 +720,8 @@ enum SliceWorkerJob {
 struct DecodedSliceImage {
     frame_index: u64,
     slice_id: u8,
-    image: AcquiredSliceImage,
+    image: AcquiredImage,
     reader_generation: u64,
-    buffer_key: BufferKey,
     hardware_buffer: *mut c_void,
     buffer_extent: BufferExtent,
     crop_rect: CropRect,
@@ -667,21 +732,29 @@ struct DecodedSliceImage {
 #[cfg(feature = "slice-stream-gpl")]
 unsafe impl Send for DecodedSliceImage {}
 
-#[cfg(feature = "slice-stream-gpl")]
-struct AcquiredSliceImage {
+struct AcquiredImage {
     image: Option<Image>,
     acquire_fence: Option<OwnedFd>,
 }
 
-#[cfg(feature = "slice-stream-gpl")]
-impl AcquiredSliceImage {
+impl AcquiredImage {
+    fn surface(&self, reader_generation: u64, hardware_buffer: *mut c_void) -> std::io::Result<DecodedVideoSurface> {
+        // Retain the producer fence so discarding an unsampled image preserves its pending write.
+        let acquire_fence = self.acquire_fence.as_ref().map(OwnedFd::try_clone).transpose()?;
+        Ok(DecodedVideoSurface {
+            hardware_buffer,
+            acquire_fence,
+            reader_generation,
+            buffer_key: unsafe { hardware_buffer_key(hardware_buffer) },
+        })
+    }
+
     fn release(mut self, fence: OwnedFd) {
         self.image.take().unwrap().delete_async(fence);
     }
 }
 
-#[cfg(feature = "slice-stream-gpl")]
-impl Drop for AcquiredSliceImage {
+impl Drop for AcquiredImage {
     fn drop(&mut self) {
         if let (Some(image), Some(fd)) = (self.image.take(), self.acquire_fence.take()) {
             // A discarded async acquire still carries the producer's pending write.
@@ -690,10 +763,43 @@ impl Drop for AcquiredSliceImage {
     }
 }
 
-#[cfg(feature = "slice-stream-gpl")]
-struct ReaderGeneration(u64, Arc<SliceBufferInvalidations>);
+fn acquire_image(reader: &ImageReader, native_fence_sync: bool) -> Result<AcquireResult<AcquiredImage>, MediaError> {
+    let acquired = if native_fence_sync {
+        // Only queue/allocation metadata may be read until the render thread waits on the fence.
+        unsafe { reader.acquire_next_image_async() }?
+    } else {
+        match reader.acquire_next_image()? {
+            AcquireResult::Image(image) => AcquireResult::Image((image, None)),
+            AcquireResult::NoBufferAvailable => AcquireResult::NoBufferAvailable,
+            AcquireResult::MaxImagesAcquired => AcquireResult::MaxImagesAcquired,
+        }
+    };
+    Ok(match acquired {
+        AcquireResult::Image((image, acquire_fence)) => AcquireResult::Image(AcquiredImage { image: Some(image), acquire_fence }),
+        AcquireResult::NoBufferAvailable => AcquireResult::NoBufferAvailable,
+        AcquireResult::MaxImagesAcquired => AcquireResult::MaxImagesAcquired,
+    })
+}
 
-#[cfg(feature = "slice-stream-gpl")]
+struct ReaderGeneration(u64, Arc<VideoBufferInvalidations>);
+
+impl ReaderGeneration {
+    fn new(invalidations: Arc<VideoBufferInvalidations>) -> Self {
+        static NEXT_READER_GENERATION: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_READER_GENERATION.fetch_add(1, Ordering::Relaxed), invalidations)
+    }
+}
+
+fn register_buffer_removal(reader: &mut ImageReader, generation: Option<&ReaderGeneration>) -> Result<(), MediaError> {
+    let generation = generation.map(|g| (g.0, Arc::clone(&g.1)));
+    reader.set_buffer_removed_listener(Box::new(move |_, buffer| {
+        if let Some((generation, invalidations)) = &generation {
+            let key = unsafe { hardware_buffer_key(buffer.as_ptr().cast()) };
+            invalidations.invalidate_buffer(*generation, key);
+        }
+    }))
+}
+
 impl Drop for ReaderGeneration {
     fn drop(&mut self) {
         self.1.purge_generation(self.0);
@@ -1127,9 +1233,8 @@ impl SliceDecoderPoolSource {
             let layout_mode = self.config.layout_mode;
             let epoch = self.epoch;
             let csd_0_clone = csd_0.clone();
-            static NEXT_READER_GENERATION: AtomicU64 = AtomicU64::new(1);
-            let reader_generation = NEXT_READER_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let invalidations = Arc::clone(&self.config.buffer_invalidations);
+            let generation = ReaderGeneration::new(Arc::clone(&self.config.buffer_invalidations));
+            let reader_generation = generation.0;
             let native_fence_sync = self.config.native_fence_sync;
             let max_images_acquired_errs = Arc::clone(&self.max_images_acquired_errs);
 
@@ -1139,7 +1244,7 @@ impl SliceDecoderPoolSource {
                     decoder_ready_notifier.notify_one();
                 };
 
-                let _generation = ReaderGeneration(reader_generation, Arc::clone(&invalidations));
+                let generation = generation;
                 let mut image_reader = match ImageReader::new_with_usage(
                     target_enc_w as i32,
                     target_enc_h as i32,
@@ -1191,23 +1296,8 @@ impl SliceDecoderPoolSource {
                                 break;
                             }
 
-                            let acquired = if native_fence_sync {
-                                // Timestamp, crop and AHB description are queue/allocation
-                                // metadata. Pixel access is deferred to the GLES server wait.
-                                unsafe { reader.acquire_next_image_async() }
-                            } else {
-                                reader.acquire_next_image().map(|result| match result {
-                                    AcquireResult::Image(image) => AcquireResult::Image((image, None)),
-                                    AcquireResult::NoBufferAvailable => AcquireResult::NoBufferAvailable,
-                                    AcquireResult::MaxImagesAcquired => AcquireResult::MaxImagesAcquired,
-                                })
-                            };
-                            match acquired {
-                                Ok(AcquireResult::Image((image, acquire_fence))) => {
-                                    let acquired = AcquiredSliceImage {
-                                        image: Some(image),
-                                        acquire_fence,
-                                    };
+                            match acquire_image(reader, native_fence_sync) {
+                                Ok(AcquireResult::Image(acquired)) => {
                                     let image = acquired.image.as_ref().unwrap();
                                     let fake_ts_ns = match image.timestamp() {
                                         Ok(ts) if ts >= 0 => ts as u64,
@@ -1271,7 +1361,6 @@ impl SliceDecoderPoolSource {
                                         slice_id,
                                         image: acquired,
                                         reader_generation,
-                                        buffer_key: unsafe { hardware_buffer_key(hardware_buffer) },
                                         hardware_buffer,
                                         buffer_extent,
                                         crop_rect,
@@ -1335,12 +1424,7 @@ impl SliceDecoderPoolSource {
                     }
                 }));
 
-                if let Err(e) = listener_res.and_then(|()| {
-                    image_reader.set_buffer_removed_listener(Box::new(move |_, buffer| {
-                        let key = unsafe { hardware_buffer_key(buffer.as_ptr().cast()) };
-                        invalidations.invalidate_buffer(reader_generation, key);
-                    }))
-                })
+                if let Err(e) = listener_res.and_then(|()| register_buffer_removal(&mut image_reader, Some(&generation)))
                 {
                     let msg = format!(
                         "[slice-stream] slice {slice_id} ImageReader listener setup failed: {e}"
@@ -1569,8 +1653,8 @@ impl SliceDecoderPoolSource {
         true
     }
 
-    pub fn take_reader_metrics(&mut self) -> super::SliceReaderMetrics {
-        super::SliceReaderMetrics {
+    pub fn take_reader_metrics(&mut self) -> super::VideoReaderMetrics {
+        super::VideoReaderMetrics {
             max_images_acquired_errs: self.max_images_acquired_errs.swap(0, Ordering::Relaxed),
             acquire_dup_errors: std::mem::take(&mut self.acquire_dup_errors),
             rel_ok: std::mem::take(&mut self.rel_ok),
@@ -1633,9 +1717,8 @@ impl SliceDecoderPoolSource {
 
         let mut surfaces = Vec::with_capacity(frame.slices.len());
         for slice in frame.slices.iter().flatten() {
-            // Keep the original fence available for discard even when EGL consumes its copy.
-            let acquire_fence = match slice.image.acquire_fence.as_ref().map(OwnedFd::try_clone).transpose() {
-                Ok(fd) => fd,
+            let import = match slice.image.surface(slice.reader_generation, slice.hardware_buffer) {
+                Ok(surface) => surface,
                 Err(_) => {
                     self.acquire_dup_errors += 1;
                     return None;
@@ -1643,14 +1726,11 @@ impl SliceDecoderPoolSource {
             };
             surfaces.push(DecodedSliceSurface {
                 slice_id: slice.slice_id,
-                hardware_buffer: slice.hardware_buffer,
                 buffer_extent: slice.buffer_extent,
                 crop_rect: slice.crop_rect,
                 color_standard: slice.color_standard,
                 raw_range: slice.raw_range,
-                reader_generation: slice.reader_generation,
-                buffer_key: slice.buffer_key,
-                acquire_fence,
+                import,
             });
         }
 

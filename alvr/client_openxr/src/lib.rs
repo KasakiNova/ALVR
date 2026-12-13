@@ -868,11 +868,11 @@ fn entry_point_with_quit(quit_requested: Arc<AtomicBool>) {
             let xr_end_frame = end_frame_start.elapsed();
             if let Some(timing) = frame_timing {
                 let logged_window = render_perf.record(timing, xr_end_frame);
-                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                #[cfg(target_os = "android")]
                 if logged_window && let Some(stream) = &mut stream_context {
-                    stream.log_slice_metrics();
+                    stream.log_video_metrics();
                 }
-                #[cfg(not(all(feature = "slice-stream-gpl", target_os = "android")))]
+                #[cfg(not(target_os = "android"))]
                 let _ = logged_window;
             }
 

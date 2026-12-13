@@ -1,5 +1,5 @@
 use super::{GraphicsContext, ck};
-#[cfg(feature = "slice-stream-gpl")]
+#[cfg(any(feature = "slice-stream-gpl", target_os = "android"))]
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use alvr_common::glam::{IVec2, UVec2};
 #[cfg(feature = "slice-stream-gpl")]
@@ -10,25 +10,31 @@ use alvr_slice_stream::{
 use std::cell::{OnceCell, RefCell};
 use glow::{self as gl, HasContext};
 use std::{ffi::c_void, rc::Rc, time::Duration};
-#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+#[cfg(target_os = "android")]
 use std::{cell::Cell, os::fd::OwnedFd, sync::Arc};
-#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-use crate::{BufferKey, SliceBufferInvalidations, slice_import_cache::SliceImportCache};
+#[cfg(target_os = "android")]
+use crate::{BufferKey, VideoBufferInvalidations, video_import_cache::VideoImportCache};
 
 #[cfg(feature = "slice-stream-gpl")]
 #[derive(Debug)]
 pub struct DecodedSliceSurface {
     pub slice_id: u8,
+    #[cfg(not(target_os = "android"))]
     pub hardware_buffer: *mut c_void,
     pub buffer_extent: BufferExtent,
     pub crop_rect: CropRect,
     pub color_standard: ColorStandard,
     pub raw_range: Option<i32>,
     #[cfg(target_os = "android")]
+    pub import: DecodedVideoSurface,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+pub struct DecodedVideoSurface {
+    pub hardware_buffer: *mut c_void,
     pub acquire_fence: Option<OwnedFd>,
-    #[cfg(target_os = "android")]
     pub reader_generation: u64,
-    #[cfg(target_os = "android")]
     pub buffer_key: BufferKey,
 }
 
@@ -40,9 +46,9 @@ pub struct SliceCompletion {
     pub fence: Option<OwnedFd>,
 }
 
-#[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+#[cfg(target_os = "android")]
 #[derive(Default)]
-pub struct SliceAcquireMetrics {
+pub struct VideoAcquireMetrics {
     pub waited: u64,
     pub already_signaled: u64,
     pub errors: u64,
@@ -64,8 +70,8 @@ struct StagingSliceProgram {
     staging_modes_uloc: gl::UniformLocation,
 }
 
-#[cfg(feature = "slice-stream-gpl")]
-fn slice_cache_capacity(slice_count: u8) -> usize {
+#[cfg(any(feature = "slice-stream-gpl", target_os = "android", test))]
+pub(crate) fn video_cache_capacity(slice_count: u8) -> usize {
     (usize::from(slice_count) * 24).clamp(64, 256)
 }
 
@@ -78,17 +84,18 @@ pub fn effective_slice_fix_limited_range(is_hdr: bool, raw_range: Option<i32>, f
     }
 }
 
-#[cfg(all(test, feature = "slice-stream-gpl"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn cache_capacity_covers_large_layouts_with_a_ceiling() {
-        for (count, capacity) in [(2, 64), (3, 72), (4, 96), (8, 192), (u8::MAX, 256)] {
-            assert_eq!(slice_cache_capacity(count), capacity);
+        for (count, capacity) in [(1, 64), (2, 64), (3, 72), (4, 96), (8, 192), (u8::MAX, 256)] {
+            assert_eq!(video_cache_capacity(count), capacity);
         }
     }
 
+    #[cfg(feature = "slice-stream-gpl")]
     #[test]
     fn decoder_range_overrides_sdr_fallback_but_never_hdr() {
         assert!(!effective_slice_fix_limited_range(false, Some(1), true));
@@ -289,13 +296,13 @@ pub struct StagingRenderer {
     surface_texture: gl::Texture,
     #[cfg(all(feature = "slice-stream-gpl", not(target_os = "android")))]
     slice_textures: OnceCell<[gl::Texture; alvr_slice_stream::MAX_SLICES]>,
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    slice_cache: RefCell<SliceImportCache>,
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    slice_invalidations: OnceCell<Arc<SliceBufferInvalidations>>,
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    slice_acquire_metrics: RefCell<SliceAcquireMetrics>,
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+    #[cfg(target_os = "android")]
+    video_cache: RefCell<VideoImportCache>,
+    #[cfg(target_os = "android")]
+    video_invalidations: OnceCell<Arc<VideoBufferInvalidations>>,
+    #[cfg(target_os = "android")]
+    video_acquire_metrics: RefCell<VideoAcquireMetrics>,
+    #[cfg(target_os = "android")]
     // Some(None) still needs a completion barrier: GL fence creation failed.
     deferred_release: Cell<Option<Option<gl::Fence>>>,
     framebuffers: [gl::Framebuffer; 2],
@@ -362,13 +369,13 @@ impl StagingRenderer {
                 surface_texture,
                 #[cfg(all(feature = "slice-stream-gpl", not(target_os = "android")))]
                 slice_textures: OnceCell::new(),
-                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-                slice_cache: RefCell::default(),
-                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-                slice_invalidations: OnceCell::new(),
-                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-                slice_acquire_metrics: RefCell::default(),
-                #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
+                #[cfg(target_os = "android")]
+                video_cache: RefCell::default(),
+                #[cfg(target_os = "android")]
+                video_invalidations: OnceCell::new(),
+                #[cfg(target_os = "android")]
+                video_acquire_metrics: RefCell::default(),
+                #[cfg(target_os = "android")]
                 deferred_release: Cell::new(None),
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
@@ -392,7 +399,7 @@ impl StagingRenderer {
         if let Some(program) = self.slice_program.get() {
             return program.egl_cache_cap;
         }
-        let egl_cache_cap = slice_cache_capacity(slice_count);
+        let egl_cache_cap = video_cache_capacity(slice_count);
         let restore_oes_full_range = restore_oes_full_range && !is_hdr;
         if is_hdr {
             alvr_common::info!("[stream-color] slice_staging=highp hdr=true oes_range_mode=0");
@@ -466,28 +473,28 @@ impl StagingRenderer {
         egl_cache_cap
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn slice_buffer_invalidations(&self) -> Arc<SliceBufferInvalidations> {
-        Arc::clone(self.slice_invalidations.get_or_init(Arc::default))
+    #[cfg(target_os = "android")]
+    pub fn video_buffer_invalidations(&self) -> Arc<VideoBufferInvalidations> {
+        Arc::clone(self.video_invalidations.get_or_init(Arc::default))
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn take_slice_metrics(&self) -> (crate::SliceImportMetrics, SliceAcquireMetrics) {
+    #[cfg(target_os = "android")]
+    pub fn take_video_metrics(&self) -> (crate::VideoImportMetrics, VideoAcquireMetrics) {
         (
-            self.slice_cache.borrow_mut().take_metrics(),
-            std::mem::take(&mut *self.slice_acquire_metrics.borrow_mut()),
+            self.video_cache.borrow_mut().take_metrics(),
+            std::mem::take(&mut *self.video_acquire_metrics.borrow_mut()),
         )
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn defer_slice_release(&self) {
+    #[cfg(target_os = "android")]
+    pub fn defer_video_release(&self) {
         let sync = unsafe { self.context.gl_context.fence_sync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
         debug_assert!(self.deferred_release.get().is_none());
         self.deferred_release.set(Some(sync.ok()));
     }
 
-    #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-    pub fn complete_deferred_slice_release(&self) {
+    #[cfg(target_os = "android")]
+    pub fn complete_deferred_video_release(&self) {
         let Some(sync) = self.deferred_release.take() else {
             return;
         };
@@ -583,29 +590,12 @@ impl StagingRenderer {
         }
         #[cfg(target_os = "android")]
         let prepared = {
-            let mut cache = self.slice_cache.borrow_mut();
-            if let Some(invalidations) = self.slice_invalidations.get() {
+            let mut cache = self.video_cache.borrow_mut();
+            if let Some(invalidations) = self.video_invalidations.get() {
                 cache.begin_frame(&self.context, invalidations);
             }
-            let mut metrics = self.slice_acquire_metrics.borrow_mut();
             slices.iter_mut().zip(&mut textures).all(|(surface, slot)| {
-                if let Some(fd) = surface.acquire_fence.take() {
-                    if self.context.wait_native_fence_fd(fd).is_err() {
-                        metrics.errors += 1;
-                        return false;
-                    }
-                    metrics.waited += 1;
-                } else if self.context.supports_native_fence_sync() {
-                    metrics.already_signaled += 1;
-                }
-                *slot = unsafe {
-                    cache.texture(
-                        &self.context,
-                        (surface.reader_generation, surface.buffer_key),
-                        surface.hardware_buffer,
-                        slice_prog.egl_cache_cap,
-                    )
-                };
+                *slot = self.prepare_surface(&mut cache, &mut surface.import, slice_prog.egl_cache_cap);
                 slot.is_some()
             })
         };
@@ -802,14 +792,74 @@ impl StagingRenderer {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn prepare_surface(
+        &self,
+        cache: &mut VideoImportCache,
+        surface: &mut DecodedVideoSurface,
+        capacity: usize,
+    ) -> Option<gl::Texture> {
+        let mut metrics = self.video_acquire_metrics.borrow_mut();
+        if let Some(fd) = surface.acquire_fence.take() {
+            if self.context.wait_native_fence_fd(fd).is_err() {
+                metrics.errors += 1;
+                return None;
+            }
+            metrics.waited += 1;
+        } else if self.context.supports_native_fence_sync() {
+            metrics.already_signaled += 1;
+        }
+        unsafe {
+            cache.texture(
+                &self.context,
+                (surface.reader_generation, surface.buffer_key),
+                surface.hardware_buffer,
+                capacity,
+            )
+        }
+    }
+
     pub fn render(&self, hardware_buffer: *mut c_void) -> bool {
         let gl = &self.context.gl_context;
         self.context.make_current();
+        if !unsafe { self.context.bind_ahardwarebuffer(hardware_buffer, self.surface_texture) } {
+            return false;
+        }
+        self.draw_single(gl);
+        true
+    }
 
+    #[cfg(target_os = "android")]
+    pub fn render_video(
+        &self,
+        mut surface: DecodedVideoSurface,
+        release: impl FnOnce(Option<OwnedFd>) -> bool,
+    ) -> bool {
+        self.context.make_current();
+        let mut cache = self.video_cache.borrow_mut();
+        if let Some(invalidations) = self.video_invalidations.get() {
+            cache.begin_frame(&self.context, invalidations);
+        }
+        let Some(texture) = self.prepare_surface(&mut cache, &mut surface, video_cache_capacity(1)) else {
+            return false;
+        };
+        drop(cache);
+
+        let gl = &self.context.gl_context;
+        // Rebind after the producer wait so the texture sees the latest buffer contents.
         unsafe {
-            if !self.context.bind_ahardwarebuffer(hardware_buffer, self.surface_texture) {
-                return false;
-            }
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture)));
+        }
+        self.draw_single(gl);
+        if !release(self.context.create_completion_native_fence_fd()) {
+            self.defer_video_release();
+        }
+        true
+    }
+
+    fn draw_single(&self, gl: &gl::Context) {
+        unsafe {
             let program = self.program.get_or_init(|| {
                 let mut frag_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
                     .lines()
@@ -856,7 +906,6 @@ impl StagingRenderer {
                 timer.as_ref().unwrap().end();
             }
         }
-        true
     }
 }
 
@@ -875,8 +924,8 @@ impl Drop for StagingRenderer {
             }
             self.gpu_timers.get_mut().take();
             ck!(gl.delete_texture(self.surface_texture));
-            #[cfg(all(feature = "slice-stream-gpl", target_os = "android"))]
-            self.slice_cache.get_mut().clear(&self.context);
+            #[cfg(target_os = "android")]
+            self.video_cache.get_mut().clear(&self.context);
             #[cfg(all(feature = "slice-stream-gpl", not(target_os = "android")))]
             if let Some(textures) = self.slice_textures.get() {
                 for &texture in textures {
