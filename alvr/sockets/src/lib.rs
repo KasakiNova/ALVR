@@ -368,8 +368,8 @@ impl<H: Serialize> StreamSender<H> {
     }
 
     pub fn send_header_with_payload(&mut self, header: &H, raw_payload: &[u8]) -> Result<()> {
-        let mut buffer = self.get_buffer(header, raw_payload.len())?;
-        buffer.copy_from_slice(raw_payload);
+        let mut buffer = self.get_buffer(header, 0)?;
+        buffer.inner.extend_from_slice(raw_payload);
         self.send(buffer)
     }
 
