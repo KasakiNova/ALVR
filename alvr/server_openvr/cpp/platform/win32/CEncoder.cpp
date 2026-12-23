@@ -136,7 +136,7 @@ void CEncoder::SetViewParams(
 }
 
 bool CEncoder::CopyToStaging(
-    ID3D11Texture2D* pTexture[][2],
+    LayerTexture* pTexture[][2],
     vr::VRTextureBounds_t bounds[][2],
     vr::HmdMatrix34_t poses[],
     int layerCount,
@@ -221,13 +221,17 @@ void CEncoder::NewFrameReady() {
     m_newFrameReady.Set();
 }
 
-void CEncoder::WaitForEncode() {
-    m_encodeFinished.Wait();
+bool CEncoder::WaitForEncode() {
+    if (!m_encodeFinished.Wait()) {
+        LogPeriod("WaitForEncode", "Encoder completion wait failed; dropping frame");
+        return false;
+    }
 #ifdef ALVR_SLICE_STREAM_GPL
     if (m_slicePool && m_slicePool->IsInitialized()) {
         m_slicePool->WaitForNextSlotReady();
     }
 #endif
+    return true;
 }
 
 void CEncoder::OnStreamStart() {

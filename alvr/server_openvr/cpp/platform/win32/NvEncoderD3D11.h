@@ -16,6 +16,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <d3d11.h>
+#include <wrl/client.h>
 #include "NvEncoder.h"
 
 class NvEncoderD3D11 : public NvEncoder
@@ -24,6 +25,9 @@ public:
     NvEncoderD3D11(ID3D11Device* pD3D11Device, uint32_t nWidth, uint32_t nHeight, NV_ENC_BUFFER_FORMAT eBufferFormat, 
         uint32_t nExtraOutputDelay = 3, bool bMotionEstimationOnly = false,  bool bOPInVideoMemory = false);
     virtual ~NvEncoderD3D11();
+
+    bool TryEncodeDirect(ID3D11Texture2D* texture, std::vector<std::vector<uint8_t>>& packets,
+                         NV_ENC_PIC_PARAMS* picParams);
 
 protected:
     /**
@@ -52,4 +56,7 @@ protected:
 
 private:
     ID3D11DeviceContext* m_pD3D11DeviceContext = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_directTexture;
+    NV_ENC_REGISTERED_PTR m_directResource = nullptr;
+    bool m_directDisabled = false;
 };

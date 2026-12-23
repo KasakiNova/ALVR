@@ -47,7 +47,7 @@ private:
     );
 
     std::ofstream fpOut;
-    std::shared_ptr<NvEncoder> m_NvNecoder;
+    std::shared_ptr<NvEncoderD3D11> m_NvNecoder;
 
     std::shared_ptr<CD3DRender> m_pD3DRender;
 

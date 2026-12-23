@@ -18,14 +18,14 @@ void RenderPipeline::Initialize(
     bool enableAlphaBlend,
     bool overrideAlpha
 ) {
-    mInputTextureViews.clear();
-    for (auto tex : inputTextures) {
-        ID3D11ShaderResourceView* resourceView;
+    mInputTextureViews.resize(inputTextures.size());
+    mInputViewPtrs.resize(inputTextures.size());
+    for (size_t i = 0; i < inputTextures.size(); ++i) {
         OK_OR_THROW(
-            mDevice->CreateShaderResourceView(tex, nullptr, &resourceView),
-            "Failed to create input texture resosurce view."
+            mDevice->CreateShaderResourceView(inputTextures[i], nullptr, &mInputTextureViews[i]),
+            "Failed to create input texture resource view."
         );
-        mInputTextureViews.push_back(resourceView);
+        mInputViewPtrs[i] = mInputTextureViews[i].Get();
     }
 
     OK_OR_THROW(
@@ -105,11 +105,7 @@ void RenderPipeline::Render(ID3D11DeviceContext* otherContext) {
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
     }
 
-    std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
-    for (auto texView : mInputTextureViews) {
-        inputTextureViewPtrs.push_back(texView.Get());
-    }
-    context->PSSetShaderResources(0, (UINT)mInputTextureViews.size(), &inputTextureViewPtrs[0]);
+    context->PSSetShaderResources(0, (UINT)mInputViewPtrs.size(), mInputViewPtrs.data());
 
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
     context->PSSetShader(mPixelShader.Get(), nullptr, 0);

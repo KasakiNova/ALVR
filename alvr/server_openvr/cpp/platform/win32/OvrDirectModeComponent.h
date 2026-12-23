@@ -53,7 +53,7 @@ public:
     /** Called to get additional frame timing stats from driver. */
     virtual void GetFrameTiming(vr::DriverDirectMode_FrameTiming* pFrameTiming) override;
 
-    void CopyTexture(uint32_t layerCount);
+    bool CopyTexture(uint32_t layerCount);
 
 private:
     std::shared_ptr<CD3DRender> m_pD3DRender;
@@ -62,7 +62,7 @@ private:
 
     // Resource for each process
     struct ProcessResource {
-        ComPtr<ID3D11Texture2D> textures[3];
+        LayerTexture textures[3];
         HANDLE sharedHandles[3] = {};
         uint32_t pid = 0;
     };

@@ -553,11 +553,14 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
 
     int bfrIdx = m_iToSend % m_nEncoderBuffer;
 
-    MapResources(bfrIdx);
+    if (!m_directInputMapped)
+    {
+        MapResources(bfrIdx);
+    }
 
     NVENCSTATUS nvStatus = DoEncode(m_vMappedInputBuffers[bfrIdx], m_vBitstreamOutputBuffer[bfrIdx], pPicParams);
 
-    if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT)
+    if (nvStatus == NV_ENC_SUCCESS || (!m_directInputMapped && nvStatus == NV_ENC_ERR_NEED_MORE_INPUT))
     {
         m_iToSend++;
         GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
@@ -999,7 +1002,11 @@ void NvEncoder::FlushEncoder()
 
 void NvEncoder::UnregisterInputResources()
 {
-    FlushEncoder();
+    // A failed direct submission has no pending output we can safely wait for.
+    if (!m_directInputMapped)
+    {
+        FlushEncoder();
+    }
     
     if (m_bMotionEstimationOnly)
     {
@@ -1058,14 +1065,18 @@ void NvEncoder::WaitForCompletionEvent(int iEvent)
         return;
     }
 #ifdef DEBUG
-    WaitForSingleObject(m_vpCompletionEvent[iEvent], INFINITE);
-#else
-    // wait for 20s which is infinite on terms of gpu time
-    if (WaitForSingleObject(m_vpCompletionEvent[iEvent], 20000) == WAIT_FAILED)
+    if (!m_directInputMapped)
+    {
+        WaitForSingleObject(m_vpCompletionEvent[iEvent], INFINITE);
+        return;
+    }
+#endif
+    // Never block in LockBitstream after timing out on a borrowed texture.
+    const DWORD result = WaitForSingleObject(m_vpCompletionEvent[iEvent], 20000);
+    if (result == WAIT_FAILED || (m_directInputMapped && result != WAIT_OBJECT_0))
     {
         NVENC_THROW_ERROR("Failed to encode frame", NV_ENC_ERR_GENERIC);
     }
-#endif
 #endif
 }
 

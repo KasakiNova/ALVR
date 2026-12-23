@@ -106,7 +106,7 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 
     for (int i = 0; i < 3; i++) {
         HRESULT hr = m_pD3DRender->GetDevice()->CreateTexture2D(
-            &SharedTextureDesc, NULL, &processResource->textures[i]
+            &SharedTextureDesc, NULL, &processResource->textures[i].texture
         );
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
@@ -119,7 +119,7 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         }
 
         IDXGIResource* pResource = nullptr;
-        hr = processResource->textures[i]->QueryInterface(
+        hr = processResource->textures[i].texture->QueryInterface(
             __uuidof(IDXGIResource), (void**)&pResource
         );
         if (FAILED(hr)) {
@@ -309,13 +309,17 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         }
     }
 
-    CopyTexture(layerCount);
+    const bool copied = CopyTexture(layerCount);
 
     if (useMutex) {
         if (pKeyedMutex) {
             pKeyedMutex->ReleaseSync(0);
             pKeyedMutex->Release();
         }
+    }
+
+    if (!copied) {
+        return;
     }
 
     ReportComposed(m_targetTimestampNs, 0);
@@ -365,65 +369,39 @@ void OvrDirectModeComponent::GetFrameTiming(vr::DriverDirectMode_FrameTiming* pF
     pFrameTiming->m_nReprojectionFlags = 0;
 }
 
-void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
+bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
 
     uint64_t presentationTime = GetTimestampUs();
 
-    ID3D11Texture2D* pTexture[MAX_LAYERS][2];
-    ComPtr<ID3D11Texture2D> Texture[MAX_LAYERS][2];
+    // Present holds m_presentMutex through rendering, including the wait for the encoder.
+    LayerTexture* pTexture[MAX_LAYERS][2] = {};
     vr::VRTextureBounds_t bounds[MAX_LAYERS][2];
     vr::HmdMatrix34_t poses[MAX_LAYERS];
 
     for (uint32_t i = 0; i < layerCount; i++) {
-        // Find left eye texture.
-        HANDLE leftEyeTexture = (HANDLE)m_submitLayers[i][0].hTexture;
-        auto it = m_handleMap.find(leftEyeTexture);
-        if (it == m_handleMap.end()) {
-            // Ignore this layer.
-            Debug(
-                "Submitted texture is not found on HandleMap. eye=right layer=%d/%d Texture "
-                "Handle=%p",
-                i,
-                layerCount,
-                leftEyeTexture
-            );
-        } else {
-            Texture[i][0] = it->second.first->textures[it->second.second];
-            D3D11_TEXTURE2D_DESC desc;
-            Texture[i][0]->GetDesc(&desc);
-
-            // Find right eye texture.
-            HANDLE rightEyeTexture = (HANDLE)m_submitLayers[i][1].hTexture;
-            it = m_handleMap.find(rightEyeTexture);
+        for (int eye = 0; eye < 2; ++eye) {
+            HANDLE handle = (HANDLE)m_submitLayers[i][eye].hTexture;
+            auto it = m_handleMap.find(handle);
             if (it == m_handleMap.end()) {
-                // Ignore this layer
                 Debug(
-                    "Submitted texture is not found on HandleMap. eye=left layer=%d/%d Texture "
-                    "Handle=%p",
-                    i,
-                    layerCount,
-                    rightEyeTexture
+                    "Submitted texture not found. eye=%d layer=%d/%d Texture Handle=%p",
+                    eye, i, layerCount, handle
                 );
-                Texture[i][0].Reset();
-            } else {
-                Texture[i][1] = it->second.first->textures[it->second.second];
+                break;
             }
+            pTexture[i][eye] = &it->second.first->textures[it->second.second];
         }
-
-        pTexture[i][0] = Texture[i][0].Get();
-        pTexture[i][1] = Texture[i][1].Get();
         bounds[i][0] = m_submitLayers[i][0].bounds;
         bounds[i][1] = m_submitLayers[i][1].bounds;
         poses[i] = m_submitLayers[i][0].mHmdPose;
     }
 
-    // This can go away, but is useful to see it as a separate packet on the gpu in traces.
-    m_pD3DRender->GetContext()->Flush();
-
     if (m_pEncoder) {
         // Wait for the encoder to be ready.  This is important because the encoder thread
         // blocks on transmit which uses our shared d3d context (which is not thread safe).
-        m_pEncoder->WaitForEncode();
+        if (!m_pEncoder->WaitForEncode()) {
+            return false;
+        }
 
         std::string debugText;
 
@@ -442,6 +420,8 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             debugText
         );
 
+        // Submit even partial draws before Present releases the keyed mutex and wakes the encoder.
         m_pD3DRender->GetContext()->Flush();
     }
+    return true;
 }

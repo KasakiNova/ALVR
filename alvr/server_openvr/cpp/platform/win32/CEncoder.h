@@ -45,7 +45,7 @@ public:
     );
 
     bool CopyToStaging(
-        ID3D11Texture2D* pTexture[][2],
+        LayerTexture* pTexture[][2],
         vr::VRTextureBounds_t bounds[][2],
         vr::HmdMatrix34_t poses[],
         int layerCount,
@@ -62,7 +62,7 @@ public:
 
     void NewFrameReady();
 
-    void WaitForEncode();
+    bool WaitForEncode();
 
     void OnStreamStart();
 

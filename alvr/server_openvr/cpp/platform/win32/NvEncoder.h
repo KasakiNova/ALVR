@@ -462,6 +462,7 @@ protected:
     std::vector<NvEncInputFrame> m_vReferenceFrames;
     std::vector<NV_ENC_REGISTERED_PTR> m_vRegisteredResourcesForReference;
     std::vector<NV_ENC_INPUT_PTR> m_vMappedInputBuffers;
+    bool m_directInputMapped = false;
     std::vector<NV_ENC_INPUT_PTR> m_vMappedRefBuffers;
     std::vector<void *> m_vpCompletionEvent;
 

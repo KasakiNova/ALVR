@@ -26,19 +26,10 @@ use wgpu::{
     TextureViewDimension, VertexState,
 };
 
-const FLOAT_SIZE: u32 = mem::size_of::<f32>() as u32;
-const U32_SIZE: u32 = mem::size_of::<u32>() as u32;
-const VEC4_SIZE: u32 = mem::size_of::<Vec4>() as u32;
-const TRANSFORM_SIZE: u32 = mem::size_of::<Mat4>() as u32;
-
-const TRANSFORM_CONST_OFFSET: u32 = 0;
-const VIEW_INDEX_CONST_OFFSET: u32 = TRANSFORM_SIZE;
-const PASSTHROUGH_MODE_OFFSET: u32 = VIEW_INDEX_CONST_OFFSET + U32_SIZE;
-const ALPHA_CONST_OFFSET: u32 = PASSTHROUGH_MODE_OFFSET + U32_SIZE;
-const CK_CHANNEL0_CONST_OFFSET: u32 = ALPHA_CONST_OFFSET + FLOAT_SIZE + U32_SIZE;
-const CK_CHANNEL1_CONST_OFFSET: u32 = CK_CHANNEL0_CONST_OFFSET + VEC4_SIZE;
-const CK_CHANNEL2_CONST_OFFSET: u32 = CK_CHANNEL1_CONST_OFFSET + VEC4_SIZE;
-const IMMEDIATE_SIZE: u32 = CK_CHANNEL2_CONST_OFFSET + VEC4_SIZE;
+// stream.wgsl Immediate: transform, view/mode/alpha/padding, three chroma channels.
+const VIEW_INDEX_CONST_OFFSET: u32 = mem::size_of::<Mat4>() as u32;
+const CK_CHANNELS_OFFSET: u32 = VIEW_INDEX_CONST_OFFSET + 4 * mem::size_of::<u32>() as u32;
+const IMMEDIATE_SIZE: u32 = CK_CHANNELS_OFFSET + mem::size_of::<[Vec4; 3]>() as u32;
 const FOVEATION_EYE_UNIFORM_VEC4_COUNT: usize = 5;
 const FOVEATION_UNIFORM_VEC4_COUNT: usize = 1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT * 2;
 const FOVEATION_UNIFORM_SIZE: usize = FOVEATION_UNIFORM_VEC4_COUNT * mem::size_of::<Vec4>();
@@ -668,17 +659,12 @@ impl StreamRenderer {
 
             let transform = proj_mat * view_mat * model_mat;
 
-            let transform_bytes = transform
-                .to_cols_array()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>();
+            let transform_bytes = transform.to_cols_array().map(f32::to_le_bytes);
 
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_immediates(TRANSFORM_CONST_OFFSET, &transform_bytes);
-            render_pass.set_immediates(VIEW_INDEX_CONST_OFFSET, &(view_idx as u32).to_le_bytes());
+            render_pass.set_immediates(0, transform_bytes.as_flattened());
             render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
-            set_passthrough_immediates(&mut render_pass, passthrough);
+            set_passthrough_immediates(&mut render_pass, view_idx as u32, passthrough);
             render_pass.draw(0..4, 0..1);
         }
 
@@ -689,36 +675,23 @@ impl StreamRenderer {
     }
 }
 
-fn set_passthrough_immediates(render_pass: &mut RenderPass, config: Option<&PassthroughMode>) {
+fn set_passthrough_immediates(
+    render_pass: &mut RenderPass,
+    view_idx: u32,
+    config: Option<&PassthroughMode>,
+) {
     const DEG_TO_NORM: f32 = 1. / 360.;
 
-    fn set_u32(render_pass: &mut RenderPass, offset: u32, value: u32) {
-        render_pass.set_immediates(offset, &value.to_le_bytes());
-    }
+    let view = view_idx.to_le_bytes();
+    let mut set_blend = |alpha: f32| {
+        let header = [view, 0u32.to_le_bytes(), alpha.to_le_bytes()];
+        render_pass.set_immediates(VIEW_INDEX_CONST_OFFSET, header.as_flattened());
+    };
 
-    fn set_float(render_pass: &mut RenderPass, offset: u32, value: f32) {
-        render_pass.set_immediates(offset, &value.to_le_bytes());
-    }
-
-    fn set_vec4(render_pass: &mut RenderPass, offset: u32, value: Vec4) {
-        render_pass.set_immediates(offset, &value.x.to_le_bytes());
-        render_pass.set_immediates(offset + FLOAT_SIZE, &value.y.to_le_bytes());
-        render_pass.set_immediates(offset + 2 * FLOAT_SIZE, &value.z.to_le_bytes());
-        render_pass.set_immediates(offset + 3 * FLOAT_SIZE, &value.w.to_le_bytes());
-    }
-
-    match config {
-        None => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
-            set_float(render_pass, ALPHA_CONST_OFFSET, 1.);
-        }
-        Some(PassthroughMode::Blend { threshold, .. }) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
-            set_float(render_pass, ALPHA_CONST_OFFSET, 1. - threshold);
-        }
+    let (mode, channels) = match config {
+        None => return set_blend(1.),
+        Some(PassthroughMode::Blend { threshold, .. }) => return set_blend(1. - threshold),
         Some(PassthroughMode::RgbChromaKey(config)) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 1);
-
             let norm = |v| v as f32 / 255.;
 
             let red = norm(config.red);
@@ -733,47 +706,36 @@ fn set_passthrough_immediates(render_pass: &mut RenderPass, config: Option<&Pass
             let range_vec =
                 thresh * Vec4::new(-up_feather, -down_feather, down_feather, up_feather);
 
-            set_vec4(render_pass, CK_CHANNEL0_CONST_OFFSET, red + range_vec);
-            set_vec4(render_pass, CK_CHANNEL1_CONST_OFFSET, green + range_vec);
-            set_vec4(render_pass, CK_CHANNEL2_CONST_OFFSET, blue + range_vec);
+            (1u32, [red + range_vec, green + range_vec, blue + range_vec])
         }
-        Some(PassthroughMode::HsvChromaKey(config)) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 2);
-
-            set_vec4(
-                render_pass,
-                CK_CHANNEL0_CONST_OFFSET,
+        Some(PassthroughMode::HsvChromaKey(config)) => (
+            2u32,
+            [
                 Vec4::new(
                     config.hue_start_max_deg,
                     config.hue_start_min_deg,
                     config.hue_end_min_deg,
                     config.hue_end_max_deg,
                 ) * DEG_TO_NORM,
-            );
-
-            set_vec4(
-                render_pass,
-                CK_CHANNEL1_CONST_OFFSET,
                 Vec4::new(
                     config.saturation_start_max,
                     config.saturation_start_min,
                     config.saturation_end_min,
                     config.saturation_end_max,
                 ),
-            );
-
-            set_vec4(
-                render_pass,
-                CK_CHANNEL2_CONST_OFFSET,
                 Vec4::new(
                     config.value_start_max,
                     config.value_start_min,
                     config.value_end_min,
                     config.value_end_max,
                 ),
-            );
-        }
-    }
+            ],
+        ),
+    };
+
+    render_pass.set_immediates(VIEW_INDEX_CONST_OFFSET, [view, mode.to_le_bytes()].as_flattened());
+    let bytes = channels.map(|channel| channel.to_array().map(f32::to_le_bytes));
+    render_pass.set_immediates(CK_CHANNELS_OFFSET, bytes.as_flattened().as_flattened());
 }
 
 fn foveated_encoding_data(

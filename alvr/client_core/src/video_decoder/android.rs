@@ -1069,6 +1069,7 @@ pub struct SliceDecoderPoolSource {
     epoch: Instant,
     running: Arc<RelaxedAtomic>,
     assembler: Arc<Mutex<SliceFrameAssembler<DecodedSliceImage>>>,
+    active_frame: Option<alvr_slice_stream::AssembledFrame<DecodedSliceImage>>,
     frame_ready_notifier: Arc<Condvar>,
     first_frame_logged: Arc<AtomicBool>,
     event_callback: Arc<dyn Fn(SliceDecoderEvent) + Send + Sync + 'static>,
@@ -1120,6 +1121,7 @@ impl SliceDecoderPoolSource {
             epoch: Instant::now(),
             running: Arc::new(RelaxedAtomic::new(true)),
             assembler: Arc::new(Mutex::new(assembler)),
+            active_frame: None,
             frame_ready_notifier: Arc::new(Condvar::new()),
             first_frame_logged: Arc::new(AtomicBool::new(false)),
             event_callback: Arc::new(event_callback),
@@ -1154,6 +1156,7 @@ impl SliceDecoderPoolSource {
 
         if let Some(mut old_slot) = slot_entry.take() {
             old_slot.running.set(false);
+            self.active_frame = None;
             self.assembler.lock().clear();
             old_slot.shutdown();
         }
@@ -1642,7 +1645,7 @@ impl SliceDecoderPoolSource {
             }
         }
         fences[last] = Some(master);
-        let frame = self.assembler.lock().release_active_frame().unwrap();
+        let frame = self.active_frame.take().unwrap();
         debug_assert_eq!(mask & !frame.present_mask, 0);
         for (image, fence) in frame.slices.into_iter().zip(fences) {
             if let (Some(image), Some(fence)) = (image, fence) {
@@ -1663,17 +1666,16 @@ impl SliceDecoderPoolSource {
     }
 
     pub fn wait_for_assembled_frame(&mut self, deadline: Instant) -> Option<AssembledSliceFrame> {
-        let mut guard = self.assembler.lock();
         // Release previous render frame's AImages back to their AImageReaders first.
-        guard.release_active_frame();
+        self.active_frame = None;
+        let mut guard = self.assembler.lock();
 
         // Wait until at least one complete frame is ready or deadline expires.
-        while guard.ready_frame_count() == 0 && self.running.value() {
-            if self
-                .frame_ready_notifier
-                .wait_until(&mut guard, deadline)
-                .timed_out()
-            {
+        let mut ready_count = guard.ready_frame_count();
+        while ready_count == 0 && self.running.value() {
+            let wait = self.frame_ready_notifier.wait_until(&mut guard, deadline);
+            ready_count = guard.ready_frame_count();
+            if wait.timed_out() {
                 break;
             }
         }
@@ -1684,28 +1686,26 @@ impl SliceDecoderPoolSource {
 
         // Sample ready backlog BEFORE pinning so `buffering_running_average` tracks real queue
         // depth (matching stock `VideoDecoderSource::dequeue_frame` semantics).
-        let ready_count = guard.ready_frame_count();
         self.buffering_running_average = self.buffering_running_average
             * self.config.buffering_history_weight
             + ready_count as f32 * (1.0 - self.config.buffering_history_weight);
 
         let cur_ns = monotonic_ns(self.epoch);
-        let pinned = if ready_count > 1
+        self.active_frame = if ready_count > 1
             || (ready_count == 1
                 && self.buffering_running_average > self.config.max_buffering_frames)
         {
             // Drain excess backlog immediately to the newest complete frame, dropping all older
             // slots and returning their AImages to their AImageReaders.
-            guard.try_pin_latest_ready(cur_ns).is_some()
+            guard.try_pin_latest_ready(cur_ns)?;
+            guard.release_active_frame()
         } else {
-            guard.try_pin_ready(cur_ns).is_some()
+            guard.try_take_ready(cur_ns)
         };
+        drop(guard);
 
-        if !pinned {
-            return None;
-        }
-
-        let frame = guard.active_frame()?;
+        // Keep images pinned even if preparing a surface or duplicating a fence fails.
+        let frame = self.active_frame.as_ref()?;
         let timestamp = Duration::from_nanos(frame.timestamp_ns);
         let decoded_mask = frame.present_mask;
         let carried_over_mask = if frame.is_carryover_partial {
@@ -1755,6 +1755,7 @@ impl Drop for SliceDecoderPoolSource {
         self.frame_ready_notifier.notify_all();
         // 2. Release active_frame and all window slots (returns all AImages to AImageReaders
         //    BEFORE stopping any AMediaCodec).
+        self.active_frame = None;
         self.assembler.lock().clear();
         // 3. Stop and join all per-slice MediaCodec + ImageReader worker threads.
         for slot in self.slots.iter_mut().flatten() {

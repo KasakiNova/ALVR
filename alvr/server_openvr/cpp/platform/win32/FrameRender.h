@@ -39,6 +39,12 @@ public:
     }
 };
 
+struct LayerTexture {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11ShaderResourceView> view;
+    DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+};
+
 class FrameRender {
 public:
     FrameRender(std::shared_ptr<CD3DRender> pD3DRender);
@@ -52,7 +58,7 @@ public:
         vr::HmdMatrix34_t eyeToHeadRight
     );
     bool RenderFrame(
-        ID3D11Texture2D* pTexture[][2],
+        LayerTexture* pTexture[][2],
         vr::VRTextureBounds_t bounds[][2],
         vr::HmdMatrix34_t poses[],
         int layerCount,
@@ -88,8 +94,7 @@ private:
     ComPtr<ID3D11BlendState> m_pBlendStateFirst;
     ComPtr<ID3D11BlendState> m_pBlendState;
 
-    ComPtr<ID3D11Resource> m_recenterTexture;
-    ComPtr<ID3D11ShaderResourceView> m_recenterResourceView;
+    LayerTexture m_recenterTexture;
     ComPtr<ID3D11Resource> m_messageBGTexture;
     ComPtr<ID3D11ShaderResourceView> m_messageBGResourceView;
 

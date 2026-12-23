@@ -564,7 +564,7 @@ void FrameRender::SetViewParams(
 }
 
 bool FrameRender::RenderFrame(
-    ID3D11Texture2D* pTexture[][2],
+    LayerTexture* pTexture[][2],
     vr::VRTextureBounds_t bounds[][2],
     vr::HmdMatrix34_t poses[],
     int layerCount,
@@ -620,12 +620,11 @@ bool FrameRender::RenderFrame(
     DirectX::XMMATRIX identityMat = DirectX::XMLoadFloat4x4(&_identityMat);
 
     for (int i = 0; i < layerCount; i++) {
-        ID3D11Texture2D* textures[2];
+        LayerTexture* textures[2];
         vr::VRTextureBounds_t bound[2];
 
         if (i == recenterLayer) {
-            textures[0] = (ID3D11Texture2D*)m_recenterTexture.Get();
-            textures[1] = (ID3D11Texture2D*)m_recenterTexture.Get();
+            textures[0] = textures[1] = m_recenterTexture.texture ? &m_recenterTexture : nullptr;
             bound[0].uMin = bound[0].vMin = bound[1].uMin = bound[1].vMin = 0.0f;
             bound[0].uMax = bound[0].vMax = bound[1].uMax = bound[1].vMax = 1.0f;
         } else {
@@ -646,7 +645,7 @@ bool FrameRender::RenderFrame(
         }
 
         D3D11_TEXTURE2D_DESC srcDesc;
-        textures[0]->GetDesc(&srcDesc);
+        textures[0]->texture->GetDesc(&srcDesc);
 
         D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
         SRVDesc.Format = srcDesc.Format;
@@ -654,21 +653,20 @@ bool FrameRender::RenderFrame(
         SRVDesc.Texture2D.MostDetailedMip = 0;
         SRVDesc.Texture2D.MipLevels = 1;
 
-        ComPtr<ID3D11ShaderResourceView> pShaderResourceView[2];
-
-        HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[0], &SRVDesc, pShaderResourceView[0].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
-        }
-        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[1], &SRVDesc, pShaderResourceView[1].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
+        // Both eyes use the left format, even if a right swap slot changes partners.
+        for (auto* slot : textures) {
+            if (!slot->view || slot->viewFormat != SRVDesc.Format) {
+                ComPtr<ID3D11ShaderResourceView> view;
+                HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                    slot->texture.Get(), &SRVDesc, &view
+                );
+                if (FAILED(hr)) {
+                    Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+                    return false;
+                }
+                slot->view = std::move(view);
+                slot->viewFormat = SRVDesc.Format;
+            }
         }
 
         if (i == 0) {
@@ -828,7 +826,7 @@ bool FrameRender::RenderFrame(
         };
 
         D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
-        hr = m_pD3DRender->GetContext()->Map(
+        HRESULT hr = m_pD3DRender->GetContext()->Map(
             m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped
         );
         if (FAILED(hr)) {
@@ -866,7 +864,7 @@ bool FrameRender::RenderFrame(
         m_pD3DRender->GetContext()->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
 
         ID3D11ShaderResourceView* shaderResourceView[2]
-            = { pShaderResourceView[0].Get(), pShaderResourceView[1].Get() };
+            = { textures[0]->view.Get(), textures[1]->view.Get() };
         m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, shaderResourceView);
 
         m_pD3DRender->GetContext()->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
@@ -905,8 +903,6 @@ bool FrameRender::RenderFrame(
     if (Settings_Instance()->m_enableHdr) {
         m_yuvPipeline->Render();
     }
-
-    m_pD3DRender->GetContext()->Flush();
 
     return true;
 }

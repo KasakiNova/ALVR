@@ -231,6 +231,9 @@ void VideoEncoderNVENC::Shutdown() {
 void VideoEncoderNVENC::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
+    if (!m_NvNecoder) {
+        return;
+    }
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         m_bitrateInMBits = params.bitrate_bps / 1'000'000;
@@ -251,18 +254,26 @@ void VideoEncoderNVENC::Transmit(
 
     std::vector<std::vector<uint8_t>> vPacket;
 
-    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
-
-    ID3D11Texture2D* pInputTexture
-        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
-    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
-
     NV_ENC_PIC_PARAMS picParams = {};
     if (insertIDR) {
         Debug("Inserting IDR frame.\n");
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
-    m_NvNecoder->EncodeFrame(vPacket, &picParams);
+    bool direct;
+    try {
+        direct = m_NvNecoder->TryEncodeDirect(pTexture, vPacket, &picParams);
+    } catch (const NVENCException& e) {
+        Error("Direct NVENC input failed: %s", e.what());
+        m_NvNecoder->DestroyEncoder();
+        m_NvNecoder.reset();
+        ReportEncoderFailure();
+        return;
+    }
+    if (!direct) {
+        auto input = static_cast<ID3D11Texture2D*>(m_NvNecoder->GetNextInputFrame()->inputPtr);
+        m_pD3DRender->GetContext()->CopyResource(input, pTexture);
+        m_NvNecoder->EncodeFrame(vPacket, &picParams);
+    }
 
     for (std::vector<uint8_t>& packet : vPacket) {
         uint8_t* buf = packet.data();

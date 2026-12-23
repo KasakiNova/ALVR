@@ -68,6 +68,78 @@ NvEncoderD3D11::~NvEncoderD3D11()
     ReleaseD3D11Resources();
 }
 
+bool NvEncoderD3D11::TryEncodeDirect(ID3D11Texture2D* texture,
+                                    std::vector<std::vector<uint8_t>>& packets,
+                                    NV_ENC_PIC_PARAMS* picParams)
+{
+    // Present waits for Transmit to finish before writing the staging texture again.
+    if (m_directDisabled || m_nEncoderBuffer != 1 || m_nOutputDelay != 0)
+        return false;
+
+    if (m_iGot != m_iToSend || m_vMappedInputBuffers[0])
+    {
+        m_directInputMapped = true; // Abort without waiting again on a stale submission.
+        NVENC_THROW_ERROR("Previous input is still mapped", NV_ENC_ERR_GENERIC);
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    m_directDisabled = true;
+    if ((m_directTexture && m_directTexture.Get() != texture)
+        || desc.Width != GetEncodeWidth() || desc.Height != GetEncodeHeight())
+        return false;
+
+    if (!m_directResource)
+    {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        texture->GetDevice(&device);
+        const bool rgba8 = GetPixelFormat() == NV_ENC_BUFFER_FORMAT_ABGR
+            && (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        const bool rgba10 = GetPixelFormat() == NV_ENC_BUFFER_FORMAT_ABGR10
+            && desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (device.Get() != m_pD3D11Device || (!rgba8 && !rgba10)
+            || desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1
+            || desc.Usage != D3D11_USAGE_DEFAULT)
+            return false;
+
+        m_pD3D11DeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+        try
+        {
+            m_directResource = RegisterResource(texture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
+                                                desc.Width, desc.Height, 0, GetPixelFormat());
+        }
+        catch (const NVENCException&)
+        {
+            return false;
+        }
+        m_directTexture = texture;
+    }
+    else
+    {
+        m_pD3D11DeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    NV_ENC_MAP_INPUT_RESOURCE map = { NV_ENC_MAP_INPUT_RESOURCE_VER };
+    map.registeredResource = m_directResource;
+    if (m_nvenc.nvEncMapInputResource(m_hEncoder, &map) != NV_ENC_SUCCESS)
+        return false;
+
+    m_vMappedInputBuffers[0] = map.mappedResource;
+    m_directInputMapped = true;
+    const bool compatible = map.mappedBufferFmt == GetPixelFormat();
+    if (compatible)
+    {
+        EncodeFrame(packets, picParams);
+        m_directDisabled = false;
+    }
+    else
+    {
+        NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, map.mappedResource));
+        m_vMappedInputBuffers[0] = nullptr;
+    }
+    m_directInputMapped = false;
+    return compatible;
+}
+
 void NvEncoderD3D11::AllocateInputBuffers(int32_t numInputBuffers)
 {
     if (!IsHWEncoderInitialized())
@@ -118,6 +190,12 @@ void NvEncoderD3D11::ReleaseD3D11Resources()
     }
 
     UnregisterInputResources();
+    if (m_directResource)
+    {
+        m_nvenc.nvEncUnregisterResource(m_hEncoder, m_directResource);
+        m_directResource = nullptr;
+        m_directTexture.Reset();
+    }
 
     for (uint32_t i = 0; i < m_vInputFrames.size(); ++i)
     {
