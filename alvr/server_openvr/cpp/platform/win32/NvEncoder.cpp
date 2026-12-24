@@ -10,6 +10,7 @@
 */
 
 #include "NvEncoder.h"
+#include <utility>
 
 #ifndef _WIN32
 #include <cstring>
@@ -545,7 +546,8 @@ void NvEncoder::MapResources(uint32_t bfrIdx)
 
 void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams)
 {
-    vPacket.clear();
+    // Reuse the caller's packet storage but publish only after unlock and unmap succeed.
+    auto packets = std::exchange(vPacket, {});
     if (!IsHWEncoderInitialized())
     {
         NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
@@ -563,7 +565,8 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
     if (nvStatus == NV_ENC_SUCCESS || (!m_directInputMapped && nvStatus == NV_ENC_ERR_NEED_MORE_INPUT))
     {
         m_iToSend++;
-        GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+        GetEncodedPacket(m_vBitstreamOutputBuffer, packets, true);
+        vPacket.swap(packets);
     }
     else
     {
@@ -573,15 +576,17 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
 
 #ifdef ALVR_SLICE_STREAM_GPL
 void NvEncoder::EncodeFrameSplit(
-    std::vector<std::vector<uint8_t>>& vPacket,
+    std::vector<std::vector<uint8_t>>& output,
     NV_ENC_PIC_PARAMS* pPicParams,
     std::mutex* submitMutex,
     std::vector<uint64_t>* frameIndices
 ) {
-    vPacket.clear();
+    auto vPacket = std::exchange(output, {});
+    std::vector<uint64_t> indices;
     if (frameIndices) {
-        frameIndices->clear();
-        frameIndices->reserve(m_nEncoderBuffer);
+        indices.swap(*frameIndices);
+        indices.clear();
+        indices.reserve(m_nEncoderBuffer);
     }
     if (!IsHWEncoderInitialized()) {
         NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
@@ -612,6 +617,7 @@ void NvEncoder::EncodeFrameSplit(
 
     unsigned i = 0;
     const int iEnd = m_iToSend - m_nOutputDelay;
+    vPacket.resize(iEnd > m_iGot ? iEnd - m_iGot : 0);
     for (; m_iGot < iEnd; m_iGot++) {
         const int gotIdx = m_iGot % m_nEncoderBuffer;
         WaitForCompletionEvent(gotIdx);
@@ -621,13 +627,10 @@ void NvEncoder::EncodeFrameSplit(
         lockBitstreamData.doNotWait = false;
         NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
         if (frameIndices) {
-            frameIndices->push_back(lockBitstreamData.outputTimeStamp);
+            indices.push_back(lockBitstreamData.outputTimeStamp);
         }
 
         uint8_t* pData = (uint8_t*)lockBitstreamData.bitstreamBufferPtr;
-        if (vPacket.size() < i + 1) {
-            vPacket.push_back(std::vector<uint8_t>());
-        }
         vPacket[i].clear();
 
         if ((m_initializeParams.encodeGUID == NV_ENC_CODEC_AV1_GUID) && (m_bUseIVFContainer)) {
@@ -677,20 +680,24 @@ void NvEncoder::EncodeFrameSplit(
             }
         }
     }
+    output.swap(vPacket);
+    if (frameIndices) {
+        frameIndices->swap(indices);
+    }
 }
 
 void NvEncoder::EncodeFrameSplitSlot(
-    std::vector<std::vector<uint8_t>>& vPacket,
+    std::vector<std::vector<uint8_t>>& output,
     NV_ENC_PIC_PARAMS* pPicParams,
     std::mutex* submitMutex,
     uint32_t slotIndex
 ) {
     if (m_nOutputDelay != 0) {
-        EncodeFrameSplit(vPacket, pPicParams, submitMutex);
+        EncodeFrameSplit(output, pPicParams, submitMutex);
         return;
     }
 
-    vPacket.clear();
+    auto vPacket = std::exchange(output, {});
     if (!IsHWEncoderInitialized()) {
         NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
     }
@@ -728,6 +735,8 @@ void NvEncoder::EncodeFrameSplitSlot(
         }
     }
 
+    vPacket.resize(1);
+    vPacket[0].clear();
     WaitForCompletionEvent(static_cast<int>(bfrIdx));
 
     NV_ENC_LOCK_BITSTREAM lockBitstreamData = { NV_ENC_LOCK_BITSTREAM_VER };
@@ -736,7 +745,6 @@ void NvEncoder::EncodeFrameSplitSlot(
     NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
 
     uint8_t* pData = reinterpret_cast<uint8_t*>(lockBitstreamData.bitstreamBufferPtr);
-    vPacket.emplace_back();
     if ((m_initializeParams.encodeGUID == NV_ENC_CODEC_AV1_GUID) && (m_bUseIVFContainer)) {
         if (m_bWriteIVFFileHeader) {
             m_IVFUtils.WriteFileHeader(
@@ -770,6 +778,7 @@ void NvEncoder::EncodeFrameSplitSlot(
         );
         m_vMappedInputBuffers[bfrIdx] = nullptr;
     }
+    output.swap(vPacket);
 }
 #endif
 
@@ -850,7 +859,7 @@ void NvEncoder::SendEOS()
 
 void NvEncoder::EndEncode(std::vector<std::vector<uint8_t>> &vPacket)
 {
-    vPacket.clear();
+    auto packets = std::exchange(vPacket, {});
     if (!IsHWEncoderInitialized())
     {
         NVENC_THROW_ERROR("Encoder device not initialized", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
@@ -858,13 +867,15 @@ void NvEncoder::EndEncode(std::vector<std::vector<uint8_t>> &vPacket)
 
     SendEOS();
 
-    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, false);
+    GetEncodedPacket(m_vBitstreamOutputBuffer, packets, false);
+    vPacket.swap(packets);
 }
 
 void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, std::vector<std::vector<uint8_t>> &vPacket, bool bOutputDelay)
 {
     unsigned i = 0;
     int iEnd = bOutputDelay ? m_iToSend - m_nOutputDelay : m_iToSend;
+    vPacket.resize(iEnd > m_iGot ? iEnd - m_iGot : 0);
     for (; m_iGot < iEnd; m_iGot++)
     {
         WaitForCompletionEvent(m_iGot % m_nEncoderBuffer);
@@ -874,10 +885,6 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, 
         NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
   
         uint8_t *pData = (uint8_t *)lockBitstreamData.bitstreamBufferPtr;
-        if (vPacket.size() < i + 1)
-        {
-            vPacket.push_back(std::vector<uint8_t>());
-        }
         vPacket[i].clear();
        
         if ((m_initializeParams.encodeGUID == NV_ENC_CODEC_AV1_GUID) && (m_bUseIVFContainer))

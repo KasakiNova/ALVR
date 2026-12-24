@@ -252,8 +252,6 @@ void VideoEncoderNVENC::Transmit(
         m_NvNecoder->Reconfigure(&reconfigureParams);
     }
 
-    std::vector<std::vector<uint8_t>> vPacket;
-
     NV_ENC_PIC_PARAMS picParams = {};
     if (insertIDR) {
         Debug("Inserting IDR frame.\n");
@@ -261,7 +259,7 @@ void VideoEncoderNVENC::Transmit(
     }
     bool direct;
     try {
-        direct = m_NvNecoder->TryEncodeDirect(pTexture, vPacket, &picParams);
+        direct = m_NvNecoder->TryEncodeDirect(pTexture, m_packets, &picParams);
     } catch (const NVENCException& e) {
         Error("Direct NVENC input failed: %s", e.what());
         m_NvNecoder->DestroyEncoder();
@@ -272,10 +270,10 @@ void VideoEncoderNVENC::Transmit(
     if (!direct) {
         auto input = static_cast<ID3D11Texture2D*>(m_NvNecoder->GetNextInputFrame()->inputPtr);
         m_pD3DRender->GetContext()->CopyResource(input, pTexture);
-        m_NvNecoder->EncodeFrame(vPacket, &picParams);
+        m_NvNecoder->EncodeFrame(m_packets, &picParams);
     }
 
-    for (std::vector<uint8_t>& packet : vPacket) {
+    for (std::vector<uint8_t>& packet : m_packets) {
         uint8_t* buf = packet.data();
         int len = (int)packet.size();
 
@@ -421,14 +419,13 @@ void VideoEncoderNVENC::TransmitDirectSliceInput(const alvr_slice_stream::SliceE
         m_NvNecoder->Reconfigure(&reconfigureParams);
     }
 
-    std::vector<std::vector<uint8_t>> vPacket;
     NV_ENC_PIC_PARAMS picParams = {};
     if (req.insert_idr) {
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
 
-    m_NvNecoder->EncodeFrameSplitSlot(vPacket, &picParams, req.d3d_submit_mutex, req.slot_index);
-    EmitSlicePackets(vPacket, req);
+    m_NvNecoder->EncodeFrameSplitSlot(m_packets, &picParams, req.d3d_submit_mutex, req.slot_index);
+    EmitSlicePackets(m_packets, req);
 }
 
 void VideoEncoderNVENC::TransmitSlice(
@@ -452,7 +449,6 @@ void VideoEncoderNVENC::TransmitSlice(
         m_NvNecoder->Reconfigure(&reconfigureParams);
     }
 
-    std::vector<std::vector<uint8_t>> vPacket;
     const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
     ID3D11Texture2D* pInputTexture
         = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
@@ -471,13 +467,13 @@ void VideoEncoderNVENC::TransmitSlice(
     }
 
     if (m_NvNecoder->IsZeroOutputDelay()) {
-        m_NvNecoder->EncodeFrameSplit(vPacket, &picParams, req.d3d_submit_mutex);
-        EmitSlicePackets(vPacket, req);
+        m_NvNecoder->EncodeFrameSplit(m_packets, &picParams, req.d3d_submit_mutex);
+        EmitSlicePackets(m_packets, req);
     } else {
         picParams.inputTimeStamp = req.frame_index;
         m_sliceStamps.Store(req);
-        m_NvNecoder->EncodeFrameSplit(vPacket, &picParams, req.d3d_submit_mutex, &m_delayedFrameIndices);
-        EmitSlicePackets(vPacket, req, &m_delayedFrameIndices);
+        m_NvNecoder->EncodeFrameSplit(m_packets, &picParams, req.d3d_submit_mutex, &m_delayedFrameIndices);
+        EmitSlicePackets(m_packets, req, &m_delayedFrameIndices);
     }
 }
 #endif

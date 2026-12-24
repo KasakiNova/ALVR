@@ -53,8 +53,8 @@ use alvr_slice_stream::{
     },
 };
 use alvr_sockets::{
-    CLIENT_PORT, HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType,
-    SocketConnection, SocketConnectionConfig, WIRED_CLIENT_HOSTNAME,
+    CLIENT_PORT, HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PayloadPool, PeerType,
+    PooledPayload, SocketConnection, SocketConnectionConfig, WIRED_CLIENT_HOSTNAME,
 };
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
@@ -286,7 +286,7 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 
 pub struct VideoPacket {
     pub header: VideoPacketHeader,
-    pub payload: Vec<u8>,
+    pub payload: PooledPayload,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -294,7 +294,7 @@ pub struct SliceVideoPacket {
     pub header: SliceVideoPacketHeader,
     pub global_view_params: [ViewParams; 2],
     pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
-    pub payload: Vec<u8>,
+    pub payload: PooledPayload,
 }
 
 #[cfg(feature = "slice-stream-gpl")]
@@ -1655,9 +1655,12 @@ fn connection_pipeline(
 
     // ---------- VIDEO STREAM ----------
 
+    let queue_capacity = initial_settings.connection.max_queued_server_video_frames;
     let (video_channel_sender, video_channel_receiver) =
-        std::sync::mpsc::sync_channel(initial_settings.connection.max_queued_server_video_frames);
-    *ctx.video_channel_sender.lock() = Some(video_channel_sender);
+        std::sync::mpsc::sync_channel(queue_capacity);
+    // Keep room for the packet in flight as well as the bounded queue.
+    *ctx.video_channel_sender.lock() =
+        Some((video_channel_sender, PayloadPool::new(queue_capacity + 1)));
     let video_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let streaming = Arc::clone(&streaming);
@@ -1678,10 +1681,7 @@ fn connection_pipeline(
                     .read()
                     .unrecenter_view_params(&mut header.global_view_params);
 
-                // todo: use get_buffer and make encoder write to socket buffers directly to avoid copy
-                video_sender
-                    .send_header_with_payload(&header, &payload)
-                    .ok();
+                video_sender.send_with_payload(&header, payload).ok();
             }
         }
     });
@@ -1726,10 +1726,8 @@ fn connection_pipeline(
             let mut senders = Vec::with_capacity(usize::from(slice_count));
             for s in 0..slice_count {
                 let stream_id = slice_cfg.stream_id_base + u16::from(s);
-                let (tx, rx) = std::sync::mpsc::sync_channel::<SliceVideoPacket>(
-                    initial_settings.connection.max_queued_server_video_frames,
-                );
-                senders.push(tx);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<SliceVideoPacket>(queue_capacity);
+                senders.push((tx, PayloadPool::new(queue_capacity + 1)));
 
                 let ctx_clone = Arc::clone(&ctx);
                 let streaming_clone = Arc::clone(&streaming);
@@ -1759,9 +1757,7 @@ fn connection_pipeline(
                             foveation_center_shifts,
                         });
 
-                        slice_sender
-                            .send_header_with_payload(&header, &payload)
-                            .ok();
+                        slice_sender.send_with_payload(&header, payload).ok();
                     }
                 }));
             }

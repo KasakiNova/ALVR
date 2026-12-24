@@ -19,7 +19,7 @@ mod udp;
 
 use alvr_common::{
     AnyhowToCon, ConResult, ConnectionError, HandleTryAgain, ToCon, anyhow::Result, con_bail, info,
-    warn,
+    parking_lot::Mutex, warn,
 };
 use alvr_packets::{ClientControlPacket, ServerControlPacket};
 use alvr_session::{DscpTos, SocketBufferConfig, SocketBufferSize, SocketTransport};
@@ -280,7 +280,7 @@ trait MultiplexedSocketWriter {
     // Note: consts are not trait-safe, we require a method
     fn payload_offset(&self) -> usize;
 
-    fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()>;
+    fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut [u8]) -> Result<()>;
 }
 
 struct ReconstructedPacket {
@@ -322,6 +322,45 @@ impl<H> DerefMut for Buffer<H> {
     }
 }
 
+// Leave space for the transport prefix and variable-size metadata finalized on the send thread.
+// Larger headers use the ordinary contiguous send path.
+const PAYLOAD_HEADROOM: usize = 256;
+
+#[derive(Clone)]
+pub struct PayloadPool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl PayloadPool {
+    pub fn new(max_spares: usize) -> Self {
+        Self(Arc::new(Mutex::new(Vec::with_capacity(max_spares))))
+    }
+
+    pub fn copy_from_slice(&self, payload: &[u8]) -> PooledPayload {
+        let spare = self.0.lock().pop();
+        let mut bytes = spare.unwrap_or_else(|| Vec::with_capacity(PAYLOAD_HEADROOM + payload.len()));
+        bytes.resize(PAYLOAD_HEADROOM, 0);
+        bytes.extend_from_slice(payload);
+
+        PooledPayload {
+            bytes,
+            pool: self.clone(),
+        }
+    }
+}
+
+pub struct PooledPayload {
+    bytes: Vec<u8>,
+    pool: PayloadPool,
+}
+
+impl Drop for PooledPayload {
+    fn drop(&mut self) {
+        let mut buffers = self.pool.0.lock();
+        if buffers.len() < buffers.capacity() {
+            buffers.push(mem::take(&mut self.bytes));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StreamSender<H> {
     inner: Arc<dyn MultiplexedSocketWriter + Send + Sync>,
@@ -336,11 +375,15 @@ impl<H> StreamSender<H> {
     /// Shard and send a buffer with zero copies and zero allocations.
     /// The prefix of each shard is written over the previously sent shard to avoid reallocations.
     pub fn send(&mut self, mut buffer: Buffer<H>) -> Result<()> {
-        self.inner
-            .send(self.stream_id, self.next_packet_index, &mut buffer.inner)?;
-
+        self.send_bytes(&mut buffer.inner)?;
         self.used_buffers.push(buffer.inner);
 
+        Ok(())
+    }
+
+    fn send_bytes(&mut self, bytes: &mut [u8]) -> Result<()> {
+        self.inner
+            .send(self.stream_id, self.next_packet_index, bytes)?;
         self.next_packet_index = self.next_packet_index.wrapping_add(1);
 
         Ok(())
@@ -365,6 +408,20 @@ impl<H: Serialize> StreamSender<H> {
             raw_payload_offset,
             _phantom: PhantomData,
         })
+    }
+
+    pub fn send_with_payload(&mut self, header: &H, mut payload: PooledPayload) -> Result<()> {
+        let mut buffer = self.get_buffer(header, 0)?;
+        let Some(start) = PAYLOAD_HEADROOM.checked_sub(buffer.inner.len()) else {
+            buffer
+                .inner
+                .extend_from_slice(&payload.bytes[PAYLOAD_HEADROOM..]);
+            return self.send(buffer);
+        };
+
+        payload.bytes[start..PAYLOAD_HEADROOM].copy_from_slice(&buffer.inner);
+        self.used_buffers.push(buffer.inner);
+        self.send_bytes(&mut payload.bytes[start..])
     }
 
     pub fn send_header_with_payload(&mut self, header: &H, raw_payload: &[u8]) -> Result<()> {

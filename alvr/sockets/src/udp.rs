@@ -225,7 +225,7 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
         SHARD_PREFIX_SIZE
     }
 
-    fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()> {
+    fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut [u8]) -> Result<()> {
         #[cfg(windows)]
         if buffer.len() > self.max_packet_size
             && self.segmentation.load(std::sync::atomic::Ordering::Relaxed)
@@ -268,6 +268,12 @@ struct InProgressPacket {
 pub struct MultiplexedUdpReader {
     inner: Arc<UdpSocket>,
     datagram: Box<[u8]>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    batch_enabled: bool,
+    assembly: UdpAssembly,
+}
+
+struct UdpAssembly {
     max_packet_size: usize,
     in_progress_packets: HashMap<u16, HashMap<u32, InProgressPacket>>,
 }
@@ -278,11 +284,103 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
     }
 
     fn recv(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
-        let max_shard_data_size = self.max_packet_size - SHARD_PREFIX_SIZE;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if self.batch_enabled {
+            return self.recv_batch(stream_queues);
+        }
 
+        self.recv_one(stream_queues)
+    }
+}
+
+impl MultiplexedUdpReader {
+    fn recv_one(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
         let size = self.inner.recv(&mut self.datagram).handle_try_again()?;
+        self.assembly
+            .process(stream_queues, [&self.datagram[..size]])
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn recv_batch(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
+        use std::os::fd::AsRawFd;
+
+        const LIMIT: usize = 8;
+        // The extra byte makes even a truncated oversized datagram fail the normal size check.
+        let stride = self.assembly.max_packet_size + 1;
+        let count = LIMIT.min(self.datagram.len() / stride);
+        let mut slots = self.datagram.chunks_exact_mut(stride);
+        let mut vectors: [_; LIMIT] = std::array::from_fn(|_| {
+            let slot = slots.next().unwrap_or_default();
+            libc::iovec {
+                iov_base: slot.as_mut_ptr().cast(),
+                iov_len: slot.len(),
+            }
+        });
+        let mut messages: [_; LIMIT] = std::array::from_fn(|i| {
+            // SAFETY: The unused fields are integer lengths, flags and nullable pointers.
+            let mut message: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            message.msg_hdr.msg_iov = &mut vectors[i];
+            message.msg_hdr.msg_iovlen = 1;
+            message
+        });
+
+        // SAFETY: Each descriptor points to one disjoint slot and both arrays outlive the call.
+        // Keep SO_RCVTIMEO for the first message; never wait for more to fill the batch.
+        let received = unsafe {
+            libc::recvmmsg(
+                self.inner.as_raw_fd(),
+                messages.as_mut_ptr(),
+                count as _,
+                libc::MSG_WAITFORONE as _,
+                ptr::null_mut(),
+            )
+        };
+        if received < 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP)
+            ) {
+                self.batch_enabled = false;
+                return self.recv_one(stream_queues);
+            }
+
+            return Err(error).handle_try_again();
+        }
+
+        let datagrams = self
+            .datagram
+            .chunks_exact(stride)
+            .zip(&messages[..received as usize])
+            .map(|(slot, message)| &slot[..message.msg_len as usize]);
+        self.assembly.process(stream_queues, datagrams)
+    }
+}
+
+impl UdpAssembly {
+    fn process<'a>(
+        &mut self,
+        stream_queues: &HashMap<u16, StreamRecvQueues>,
+        datagrams: impl IntoIterator<Item = &'a [u8]>,
+    ) -> ConResult {
+        let mut accepted = false;
+        for datagram in datagrams {
+            // All messages have already left the socket, including those after an invalid shard.
+            accepted |= self.accept(stream_queues, datagram);
+        }
+
+        if accepted {
+            Ok(())
+        } else {
+            alvr_common::try_again()
+        }
+    }
+
+    fn accept(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>, datagram: &[u8]) -> bool {
+        let max_shard_data_size = self.max_packet_size - SHARD_PREFIX_SIZE;
+        let size = datagram.len();
         if size < SHARD_PREFIX_SIZE || size > self.max_packet_size {
-            return alvr_common::try_again();
+            return false;
         }
 
         let ShardPrefix {
@@ -290,23 +388,23 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             packet_index,
             shards_count,
             shard_index,
-        } = ShardPrefix::read(&self.datagram);
+        } = ShardPrefix::read(datagram);
 
         // Only the last shard may be short. Reject invalid geometry before recycling any buffer.
         if shard_index >= shards_count
             || (shard_index + 1 != shards_count && size != self.max_packet_size)
         {
-            return alvr_common::try_again();
+            return false;
         }
         let Some(max_packet_bytes) = max_shard_data_size.checked_mul(shards_count) else {
-            return alvr_common::try_again();
+            return false;
         };
         if max_packet_bytes > UDP_MAX_REASSEMBLY_BYTES {
-            return alvr_common::try_again();
+            return false;
         }
 
         let Some(queues) = stream_queues.get(&stream_id) else {
-            return alvr_common::try_again();
+            return false;
         };
         let in_progress_packets = self.in_progress_packets.entry(stream_id).or_default();
 
@@ -332,17 +430,17 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
                     remaining: shards_count,
                 })
         } else {
-            return alvr_common::try_again();
+            return false;
         };
 
         if in_progress_packet.received.len() != shards_count
             || in_progress_packet.received[shard_index]
         {
-            return alvr_common::try_again();
+            return false;
         }
 
         let offset = shard_index * max_shard_data_size;
-        let payload = &self.datagram[SHARD_PREFIX_SIZE..size];
+        let payload = &datagram[SHARD_PREFIX_SIZE..];
         in_progress_packet.buffer.spare_capacity_mut()[offset..offset + payload.len()]
             .write_copy_of_slice(payload);
         if shard_index + 1 == shards_count {
@@ -378,7 +476,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             }
         }
 
-        Ok(())
+        true
     }
 }
 
@@ -398,10 +496,14 @@ pub fn split_multiplexed(
 
     let reader = MultiplexedUdpReader {
         inner: socket,
-        // Read oversized shards in full to detect them without truncation or Winsock WSAEMSGSIZE.
+        // Scalar reads need room for oversized shards to avoid Winsock WSAEMSGSIZE.
         datagram: vec![0; u16::MAX as usize].into_boxed_slice(),
-        max_packet_size: config.max_packet_size,
-        in_progress_packets: HashMap::new(),
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        batch_enabled: config.max_packet_size < u16::MAX as usize / 2,
+        assembly: UdpAssembly {
+            max_packet_size: config.max_packet_size,
+            in_progress_packets: HashMap::new(),
+        },
     };
 
     Ok((writer, reader))
@@ -553,9 +655,8 @@ mod tests {
         client
             .send(&encode_shard(VIDEO, 3, 2, 0, &[7u8; 50]))
             .unwrap();
-        client.send(&encode_shard(VIDEO, 3, 2, 1, b"tail")).unwrap();
-
         reader.recv(&stream_queues).unwrap();
+        client.send(&encode_shard(VIDEO, 3, 2, 1, b"tail")).unwrap();
         reader.recv(&stream_queues).unwrap();
 
         let packet = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -589,9 +690,8 @@ mod tests {
         client
             .send(&encode_shard(VIDEO, 5, 2, 0, &[9u8; 50]))
             .unwrap();
-        client.send(&encode_shard(VIDEO, 5, 2, 1, b"end")).unwrap();
-
         reader.recv(&stream_queues).unwrap();
+        client.send(&encode_shard(VIDEO, 5, 2, 1, b"end")).unwrap();
         reader.recv(&stream_queues).unwrap();
 
         let packet = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -660,6 +760,74 @@ mod tests {
         let packet = packet_rx.try_recv().unwrap();
         assert_eq!(packet.index, 8);
         assert_eq!(&packet.buffer[SHARD_PREFIX_SIZE..], &[3; 50]);
+    }
+
+    #[test]
+    fn udp_burst_keeps_valid_shards_after_rejected_and_completed_packets() {
+        let burst = [
+            vec![],
+            encode_shard(VIDEO, 7, 1, 0, &[9; 400]),
+            encode_shard(VIDEO, 8, 2, 1, b"end"),
+            encode_shard(VIDEO, 8, 2, 1, b"duplicate"),
+            encode_shard(VIDEO + 1, 3, 1, 0, b"other"),
+            encode_shard(VIDEO, 8, 2, 0, &[1; 50]),
+        ];
+        for replay in [true, false] {
+            let (mut reader, client) = make_pair();
+            let (video, video_rx) = make_queue(1);
+            let (other, other_rx) = make_queue(1);
+            let streams = HashMap::from([(VIDEO, video), (VIDEO + 1, other)]);
+
+            let video = if replay {
+                reader
+                    .assembly
+                    .process(&streams, burst.iter().map(Vec::as_slice))
+                    .unwrap();
+                video_rx.try_recv().unwrap()
+            } else {
+                for shard in &burst {
+                    client.send(shard).unwrap();
+                }
+
+                // Delivery can take any number of polls, including one per datagram.
+                burst
+                    .iter()
+                    .find_map(|_| {
+                        match reader.recv(&streams) {
+                            Ok(()) | Err(ConnectionError::TryAgain(_)) => (),
+                            Err(e) => panic!("UDP receive failed: {e}"),
+                        }
+                        video_rx.try_recv().ok()
+                    })
+                    .unwrap()
+            };
+
+            assert_eq!(video.index, 8);
+            assert_eq!(
+                &video.buffer[SHARD_PREFIX_SIZE..SHARD_PREFIX_SIZE + 50],
+                &[1; 50]
+            );
+            assert_eq!(&video.buffer[SHARD_PREFIX_SIZE + 50..], b"end");
+            assert_eq!(
+                &other_rx.try_recv().unwrap().buffer[SHARD_PREFIX_SIZE..],
+                b"other"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_idle_timeout_does_not_disable_reception() {
+        let (mut reader, client) = make_pair();
+        let (queues, rx) = make_queue(1);
+        let streams = HashMap::from([(VIDEO, queues)]);
+        reader
+            .inner
+            .set_read_timeout(Some(Duration::from_millis(25)))
+            .unwrap();
+        expect_try_again(reader.recv(&streams));
+        client.send(&encode_shard(VIDEO, 9, 1, 0, b"solo")).unwrap();
+        reader.recv(&streams).unwrap();
+        assert_eq!(&rx.try_recv().unwrap().buffer[SHARD_PREFIX_SIZE..], b"solo");
     }
 
     #[test]

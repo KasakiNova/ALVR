@@ -243,6 +243,11 @@ impl SliceDecoderPoolSource {
     }
 
     #[cfg(target_os = "android")]
+    pub fn recycle_surfaces(&mut self, surfaces: Vec<DecodedSliceSurface>) {
+        self.inner.recycle_surfaces(surfaces);
+    }
+
+    #[cfg(target_os = "android")]
     pub fn release_completed_frame(&mut self, completion: alvr_graphics::SliceCompletion) -> bool {
         self.inner.release_completed_frame(completion)
     }

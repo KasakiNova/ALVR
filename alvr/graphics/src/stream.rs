@@ -53,6 +53,54 @@ pub struct StreamRenderTiming {
     pub staging_updated: bool,
 }
 
+fn timed_stage(stage: Option<impl FnOnce() -> bool>) -> (bool, Option<Duration>) {
+    let Some(stage) = stage else {
+        return (false, None);
+    };
+    let start = Instant::now();
+    (stage(), Some(start.elapsed()))
+}
+
+#[test]
+fn reuse_skips_staging_but_failed_import_still_records_cpu_time() {
+    assert_eq!(timed_stage(None::<fn() -> bool>), (false, None));
+    assert!(matches!(timed_stage(Some(|| false)), (false, Some(_))));
+    assert!(matches!(timed_stage(Some(|| true)), (true, Some(_))));
+}
+
+/// Pass 1 only writes private textures. No graphics lock or decoder surface is
+/// borrowed here, so the caller can wait for its eye targets before pass 2.
+#[must_use]
+pub struct StagedStreamFrame<'a> {
+    renderer: &'a StreamRenderer,
+    staging_updated: bool,
+    staging_cpu: Option<Duration>,
+}
+
+impl StagedStreamFrame<'_> {
+    pub fn render(
+        self,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        foveation_center_shifts: Option<[Vec2; 2]>,
+    ) -> StreamRenderTiming {
+        let submit_start = Instant::now();
+        let (staging_gpu, stream_gpu) = self.renderer.render_eyes(
+            view_params,
+            passthrough,
+            foveation_center_shifts,
+            !self.staging_updated,
+        );
+        StreamRenderTiming {
+            staging_cpu: self.staging_cpu,
+            staging_gpu,
+            stream_gpu,
+            stream_submit_cpu: submit_start.elapsed(),
+            staging_updated: self.staging_updated,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ViewObjects {
     bind_group: BindGroup,
@@ -470,17 +518,13 @@ impl StreamRenderer {
     }
 
     #[cfg(feature = "slice-stream-gpl")]
-    #[expect(clippy::too_many_arguments)]
-    pub fn render_slices(
+    pub fn stage_slices(
         &self,
         slices: &mut [DecodedSliceSurface],
         config: &SliceStreamConfig,
         partial_carryover: bool,
-        view_params: [StreamViewParams; 2],
-        passthrough: Option<&PassthroughMode>,
-        foveation_center_shifts: Option<[Vec2; 2]>,
         release: impl FnOnce(SliceCompletion) -> bool,
-    ) -> StreamRenderTiming {
+    ) -> StagedStreamFrame<'_> {
         let staging_start = Instant::now();
         let (completion, staging_cpu) = if slices.is_empty() {
             (SliceCompletion::default(), None)
@@ -499,18 +543,9 @@ impl StreamRenderer {
         #[cfg(not(target_os = "android"))]
         let _ = released;
 
-        let submit_start = std::time::Instant::now();
-        let (staging_gpu, stream_gpu) = self.render_eyes(
-            view_params,
-            passthrough,
-            foveation_center_shifts,
-            !staging_updated,
-        );
-        StreamRenderTiming {
+        StagedStreamFrame {
+            renderer: self,
             staging_cpu,
-            staging_gpu,
-            stream_gpu,
-            stream_submit_cpu: submit_start.elapsed(),
             staging_updated,
         }
     }
@@ -523,16 +558,14 @@ impl StreamRenderer {
     }
 
     #[cfg(target_os = "android")]
-    pub fn render_video(
+    pub fn stage_video(
         &self,
         surface: Option<DecodedVideoSurface>,
-        view_params: [StreamViewParams; 2],
-        passthrough: Option<&PassthroughMode>,
-        foveation_center_shifts: Option<[Vec2; 2]>,
         release: impl FnOnce(Option<OwnedFd>) -> bool,
-    ) -> StreamRenderTiming {
-        self.render_single(surface.map(|surface| move || self.staging_renderer.render_video(surface, release)),
-            view_params, passthrough, foveation_center_shifts)
+    ) -> StagedStreamFrame<'_> {
+        self.stage_single(surface.map(|surface| move || {
+            self.staging_renderer.render_video(surface, release)
+        }))
     }
 
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
@@ -546,38 +579,21 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) -> StreamRenderTiming {
-        self.render_single(
+        self.stage_raw(hardware_buffer)
+            .render(view_params, passthrough, foveation_center_shifts)
+    }
+
+    pub fn stage_raw(&self, hardware_buffer: *mut c_void) -> StagedStreamFrame<'_> {
+        self.stage_single(
             (!hardware_buffer.is_null()).then_some(|| self.staging_renderer.render(hardware_buffer)),
-            view_params, passthrough, foveation_center_shifts,
         )
     }
 
-    fn render_single(
-        &self,
-        stage: Option<impl FnOnce() -> bool>,
-        view_params: [StreamViewParams; 2],
-        passthrough: Option<&PassthroughMode>,
-        foveation_center_shifts: Option<[Vec2; 2]>,
-    ) -> StreamRenderTiming {
-        let (staging_updated, staging_cpu) = if let Some(stage) = stage {
-            let start = Instant::now();
-            let updated = stage();
-            (updated, Some(start.elapsed()))
-        } else {
-            (false, None)
-        };
-        let submit_start = Instant::now();
-        let (staging_gpu, stream_gpu) = self.render_eyes(
-            view_params,
-            passthrough,
-            foveation_center_shifts,
-            !staging_updated,
-        );
-        StreamRenderTiming {
+    fn stage_single(&self, stage: Option<impl FnOnce() -> bool>) -> StagedStreamFrame<'_> {
+        let (staging_updated, staging_cpu) = timed_stage(stage);
+        StagedStreamFrame {
+            renderer: self,
             staging_cpu,
-            staging_gpu,
-            stream_gpu,
-            stream_submit_cpu: submit_start.elapsed(),
             staging_updated,
         }
     }

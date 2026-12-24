@@ -31,6 +31,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     f32::consts::PI,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -42,14 +43,18 @@ pub enum HandType {
     Right = 1,
 }
 
-// todo: Move this struct to Settings and use it for every tracked device
-#[derive(Default)]
-struct MotionConfig {
-    // Position offset applied after rotation offset
-    pose_offset: Pose,
-    linear_velocity_cutoff: f32,
-    angular_velocity_cutoff: f32,
-}
+static BODY_IDS: LazyLock<[u64; 8]> = LazyLock::new(|| {
+    [
+        *inp::BODY_CHEST_ID,
+        *inp::BODY_HIPS_ID,
+        *inp::BODY_LEFT_ELBOW_ID,
+        *inp::BODY_RIGHT_ELBOW_ID,
+        *inp::BODY_LEFT_KNEE_ID,
+        *inp::BODY_LEFT_FOOT_ID,
+        *inp::BODY_RIGHT_KNEE_ID,
+        *inp::BODY_RIGHT_FOOT_ID,
+    ]
+});
 
 pub struct TrackingManager {
     last_head_pose: Pose,             // client's reference space
@@ -122,48 +127,27 @@ impl TrackingManager {
         timestamp: Duration,
         device_motions: &[(u64, DeviceMotion)],
     ) {
-        let mut device_motion_configs = HashMap::new();
-        device_motion_configs.insert(*inp::HEAD_ID, MotionConfig::default());
-        device_motion_configs.extend([
-            (*inp::BODY_CHEST_ID, MotionConfig::default()),
-            (*inp::BODY_HIPS_ID, MotionConfig::default()),
-            (*inp::BODY_LEFT_ELBOW_ID, MotionConfig::default()),
-            (*inp::BODY_RIGHT_ELBOW_ID, MotionConfig::default()),
-            (*inp::BODY_LEFT_KNEE_ID, MotionConfig::default()),
-            (*inp::BODY_LEFT_FOOT_ID, MotionConfig::default()),
-            (*inp::BODY_RIGHT_KNEE_ID, MotionConfig::default()),
-            (*inp::BODY_RIGHT_FOOT_ID, MotionConfig::default()),
-        ]);
-
-        if let Switch::Enabled(controllers) = &headset_config.controllers {
-            device_motion_configs.insert(
-                *inp::HAND_LEFT_ID,
-                MotionConfig {
-                    pose_offset: Pose::IDENTITY,
-                    linear_velocity_cutoff: controllers.linear_velocity_cutoff,
-                    angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
-                },
-            );
-
-            device_motion_configs.insert(
-                *inp::HAND_RIGHT_ID,
-                MotionConfig {
-                    pose_offset: Pose::IDENTITY,
-                    linear_velocity_cutoff: controllers.linear_velocity_cutoff,
-                    angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
-                },
-            );
-        }
+        let hand_cutoffs = headset_config.controllers.as_option().map(|config| {
+            (
+                config.linear_velocity_cutoff,
+                config.angular_velocity_cutoff * DEG_TO_RAD,
+            )
+        });
 
         for &(device_id, mut motion) in device_motions {
-            if device_id == *inp::HEAD_ID {
+            let cutoffs = if device_id == *inp::HEAD_ID {
                 self.last_head_pose = motion.pose;
-            }
+                Some((0.0, 0.0))
+            } else if device_id == *inp::HAND_LEFT_ID || device_id == *inp::HAND_RIGHT_ID {
+                hand_cutoffs
+            } else {
+                BODY_IDS.contains(&device_id).then_some((0.0, 0.0))
+            };
 
-            if let Some(config) = device_motion_configs.get(&device_id) {
+            if let Some((linear_cutoff, angular_cutoff)) = cutoffs {
                 motion = self.recenter_motion(motion);
-
-                motion.pose = motion.pose * config.pose_offset;
+                // Keep the original offset math: even identity changes signed zeros and NaNs.
+                motion.pose = motion.pose * Pose::IDENTITY;
 
                 fn cutoff(v: Vec3, threshold: f32) -> Vec3 {
                     if v.length_squared() > threshold * threshold {
@@ -173,10 +157,8 @@ impl TrackingManager {
                     }
                 }
 
-                motion.linear_velocity =
-                    cutoff(motion.linear_velocity, config.linear_velocity_cutoff);
-                motion.angular_velocity =
-                    cutoff(motion.angular_velocity, config.angular_velocity_cutoff);
+                motion.linear_velocity = cutoff(motion.linear_velocity, linear_cutoff);
+                motion.angular_velocity = cutoff(motion.angular_velocity, angular_cutoff);
             }
 
             if let Some(motions) = self.device_motions_history.get_mut(&device_id) {
@@ -383,7 +365,6 @@ pub fn tracking_loop(
         let settings = crate::settings();
         let controllers_config = settings.headset.controllers.as_option();
 
-        let device_motion_keys;
         {
             let mut tracking_manager_lock = ctx.tracking_manager.write();
             let headset_config = &settings.headset;
@@ -401,12 +382,6 @@ pub fn tracking_loop(
                     .device_motions
                     .extend_from_slice(&body::extract_default_trackers(skeleton));
             }
-
-            device_motion_keys = tracking
-                .device_motions
-                .iter()
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
 
             let velocity_multiplier = settings.extra.velocities_multiplier;
             tracking.device_motions.iter_mut().for_each(|(_, motion)| {
@@ -434,9 +409,10 @@ pub fn tracking_loop(
             }
 
             if settings.extra.logging.log_tracking {
-                let device_motions = device_motion_keys
+                let device_motions = tracking
+                    .device_motions
                     .iter()
-                    .filter_map(move |id| {
+                    .filter_map(move |(id, _)| {
                         Some((
                             (*DEVICE_ID_TO_PATH.get(id)?).into(),
                             tracking_manager_lock
@@ -459,7 +435,8 @@ pub fn tracking_loop(
             controllers_config.and_then(|c| c.hand_tracking_interaction.as_option()),
             &mut gestures_button_mapping_manager,
         ) {
-            if !device_motion_keys.contains(&*inp::HAND_LEFT_ID)
+            let has_motion = |hand| tracking.device_motions.iter().any(|(id, _)| *id == hand);
+            if !has_motion(*inp::HAND_LEFT_ID)
                 && let Some(hand_skeleton) = tracking.hand_skeletons[0]
             {
                 ctx.events_sender
@@ -477,7 +454,7 @@ pub fn tracking_loop(
                     ))
                     .ok();
             }
-            if !device_motion_keys.contains(&*inp::HAND_RIGHT_ID)
+            if !has_motion(*inp::HAND_RIGHT_ID)
                 && let Some(hand_skeleton) = tracking.hand_skeletons[1]
             {
                 ctx.events_sender
@@ -523,9 +500,10 @@ pub fn tracking_loop(
 
             if let Some(sink) = &mut vmc_sink {
                 let tracking_manager_lock = ctx.tracking_manager.read();
-                let device_motions = device_motion_keys
+                let device_motions = tracking
+                    .device_motions
                     .iter()
-                    .map(move |id| {
+                    .map(move |(id, _)| {
                         (
                             *id,
                             tracking_manager_lock
@@ -551,9 +529,10 @@ pub fn tracking_loop(
         );
         if track_body && let Some(sink) = &mut body_tracking_sink {
             let tracking_manager_lock = ctx.tracking_manager.read();
-            let device_motions = device_motion_keys
+            let device_motions = tracking
+                .device_motions
                 .iter()
-                .map(move |id| {
+                .map(move |(id, _)| {
                     (
                         *id,
                         tracking_manager_lock
@@ -565,4 +544,45 @@ pub fn tracking_loop(
             sink.send_tracking(&device_motions);
         }
     }
+}
+
+#[test]
+fn recenter_and_cutoffs_follow_device_and_live_settings() {
+    let mut session = alvr_session::SessionConfig::default();
+    let controllers = &mut session.session_settings.headset.controllers;
+    controllers.enabled = true;
+    controllers.content.linear_velocity_cutoff = 1.0;
+    controllers.content.angular_velocity_cutoff = 90.0;
+    let mut headset = session.to_settings().headset;
+    let mut manager = TrackingManager::new(2);
+    let mut motion = DeviceMotion::IDENTITY;
+    motion.pose.position = Vec3::X;
+    motion.linear_velocity = Vec3::X;
+    motion.angular_velocity = Vec3::Y * 2.0;
+    manager.report_device_motions(&headset, Duration::ZERO, &[(*inp::HEAD_ID, motion)]);
+    manager.recenter(&RecenteringMode::LocalFloor);
+
+    let hand = *inp::HAND_LEFT_ID;
+    let body = *inp::BODY_HIPS_ID;
+    let other = *inp::GENERIC_TRACKER_1_ID;
+    let ts = Duration::from_millis(1);
+    manager.report_device_motions(
+        &headset,
+        ts,
+        &[(hand, motion), (body, motion), (other, motion)],
+    );
+    let filtered = manager.get_device_motion(hand, ts).unwrap();
+    assert_eq!(filtered.pose.position, Vec3::ZERO);
+    assert_eq!(filtered.linear_velocity, Vec3::ZERO);
+    assert_eq!(filtered.angular_velocity, motion.angular_velocity);
+    let body_motion = manager.get_device_motion(body, ts).unwrap();
+    let passthrough = manager.get_device_motion(other, ts).unwrap();
+    assert_eq!(body_motion.pose.position, Vec3::ZERO);
+    assert_eq!(passthrough.pose.position, Vec3::X);
+
+    headset.controllers = Switch::Disabled;
+    manager.report_device_motions(&headset, ts, &[(hand, motion)]);
+    let unfiltered = manager.get_device_motion(hand, ts).unwrap();
+    assert_eq!(unfiltered.pose.position, Vec3::X);
+    assert_eq!(unfiltered.linear_velocity, Vec3::X);
 }

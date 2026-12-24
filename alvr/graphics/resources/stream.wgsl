@@ -113,6 +113,14 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return result;
 }
 
+fn ffr_left_edge(uv: f32, a: f32, b: f32) -> f32 {
+    return (-b + sqrt(b * b + 4.0 * a * uv)) / (2.0 * a);
+}
+
+fn ffr_right_edge(uv: f32, a: f32, b: f32, c: f32) -> f32 {
+    return (-b + sqrt(b * b - 4.0 * (c - a * uv))) / (2.0 * a);
+}
+
 @fragment
 fn fragment_main(@location(0) uv: vec2f, @builtin(position) pos: vec4f) -> @location(0) vec4f {
     var corrected_uv = uv;
@@ -158,24 +166,22 @@ fn fragment_main(@location(0) uv: vec2f, @builtin(position) pos: vec4f) -> @loca
         }
 
         let center = (corrected_uv - c1) * edge_ratio / c2;
-        let left_edge = (-b_left + sqrt(b_left * b_left + 4.0 * a_left * corrected_uv)) / (2.0 * a_left);
-        let right_edge = (-b_right + sqrt(b_right * b_right - 4.0 * (c_right - a_right * corrected_uv))) / (2.0 * a_right);
 
         if corrected_uv.x < lo_bound.x {
-            corrected_uv.x = left_edge.x;
+            corrected_uv.x = ffr_left_edge(corrected_uv.x, a_left.x, b_left.x);
             upscale_source_resolution = upscale_source_resolution * edge_ratio.x;
         } else if corrected_uv.x > hi_bound.x {
-            corrected_uv.x = right_edge.x;
+            corrected_uv.x = ffr_right_edge(corrected_uv.x, a_right.x, b_right.x, c_right.x);
             upscale_source_resolution = upscale_source_resolution * edge_ratio.x;
         } else {
             corrected_uv.x = center.x;
         }
 
         if corrected_uv.y < lo_bound.y {
-            corrected_uv.y = left_edge.y;
+            corrected_uv.y = ffr_left_edge(corrected_uv.y, a_left.y, b_left.y);
             upscale_source_resolution = upscale_source_resolution * edge_ratio.y;
         } else if corrected_uv.y > hi_bound.y {
-            corrected_uv.y = right_edge.y;
+            corrected_uv.y = ffr_right_edge(corrected_uv.y, a_right.y, b_right.y, c_right.y);
             upscale_source_resolution = upscale_source_resolution * edge_ratio.y;
         } else {
             corrected_uv.y = center.y;

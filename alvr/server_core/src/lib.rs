@@ -34,7 +34,7 @@ use alvr_packets::{
 };
 use alvr_server_io::ServerSessionManager;
 use alvr_session::{CodecType, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig};
-use alvr_sockets::StreamSender;
+use alvr_sockets::{PayloadPool, StreamSender};
 use bitrate::{BitrateManager, DynamicEncoderParams};
 use statistics::StatisticsManager;
 #[cfg(feature = "slice-stream-gpl")]
@@ -166,6 +166,8 @@ impl VideoRecordingWriter {
     }
 }
 
+type VideoSender<T> = (SyncSender<T>, PayloadPool);
+
 pub struct ConnectionContext {
     startup_restart_settings_hash: u64,
     events_sender: mpsc::Sender<ServerCoreEvent>,
@@ -178,7 +180,7 @@ pub struct ConnectionContext {
     recording_active: RelaxedAtomic,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
-    video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
+    video_channel_sender: Mutex<Option<VideoSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     active_stream: Mutex<()>,
     supports_nonlinear_foveation: bool,
@@ -195,7 +197,7 @@ pub struct ConnectionContext {
     #[cfg(feature = "slice-stream-gpl")]
     slice_decoder_config_sent_mask: AtomicU32,
     #[cfg(feature = "slice-stream-gpl")]
-    slice_video_senders: Mutex<Vec<SyncSender<connection::SliceVideoPacket>>>,
+    slice_video_senders: Mutex<Vec<VideoSender<connection::SliceVideoPacket>>>,
     #[cfg(feature = "slice-stream-gpl")]
     slice_control_sender:
         Mutex<Option<Arc<Mutex<StreamSender<alvr_packets::ServerControlPacket>>>>>,
@@ -635,10 +637,10 @@ impl ServerCoreContext {
         encode_done_offset_us: u32,
         global_view_params: [ViewParams; 2],
         foveation_center_shifts: Option<[[f32; 2]; 2]>,
-        nal_buffer: Vec<u8>,
+        nal_buffer: impl AsRef<[u8]>,
     ) {
         let slice_idx = usize::from(slice_id);
-        let Some(sender) = self
+        let Some((sender, pool)) = self
             .connection_context
             .slice_video_senders
             .lock()
@@ -662,6 +664,7 @@ impl ServerCoreContext {
             .load(Ordering::SeqCst)
             & bit)
             != 0;
+        let nal_buffer = nal_buffer.as_ref();
         let buffer_size = nal_buffer.len();
 
         let is_full_range = self
@@ -694,7 +697,7 @@ impl ServerCoreContext {
                 header,
                 global_view_params,
                 foveation_center_shifts,
-                payload: nal_buffer,
+                payload: pool.copy_from_slice(nal_buffer),
             });
             if matches!(send_res, Err(TrySendError::Full(_))) {
                 self.connection_context
@@ -782,7 +785,7 @@ impl ServerCoreContext {
         global_view_params: [ViewParams; 2],
         foveation_center_shifts: Option<[[f32; 2]; 2]>,
         is_idr: bool,
-        nal_buffer: Vec<u8>,
+        nal_buffer: impl AsRef<[u8]>,
     ) {
         dbg_server_core!("send_video_nal");
 
@@ -791,7 +794,8 @@ impl ServerCoreContext {
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
 
-        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+        if let Some((sender, pool)) = &*self.connection_context.video_channel_sender.lock() {
+            let nal_buffer = nal_buffer.as_ref();
             let buffer_size = nal_buffer.len();
             let settings = settings();
 
@@ -822,12 +826,12 @@ impl ServerCoreContext {
                     .video_mirror_sender
                     .lock()
                     .is_some()
-                    .then(|| nal_buffer.clone());
+                    .then(|| nal_buffer.to_vec());
                 let record_buf = self
                     .connection_context
                     .recording_active
                     .value()
-                    .then(|| nal_buffer.clone());
+                    .then(|| nal_buffer.to_vec());
 
                 let sender_result = sender.try_send(VideoPacket {
                     header: VideoPacketHeader {
@@ -836,7 +840,7 @@ impl ServerCoreContext {
                         foveation_center_shifts,
                         is_idr,
                     },
-                    payload: nal_buffer,
+                    payload: pool.copy_from_slice(nal_buffer),
                 });
                 if matches!(sender_result, Err(TrySendError::Full(_))) {
                     STREAM_CORRUPTED.store(true, Ordering::SeqCst);

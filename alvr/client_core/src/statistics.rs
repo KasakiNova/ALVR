@@ -1,4 +1,4 @@
-use alvr_common::SlidingWindowAverage;
+use alvr_common::PredictionLatencyAverage;
 use alvr_packets::ClientStatistics;
 #[cfg(feature = "slice-stream-gpl")]
 use alvr_slice_stream::{ClientFrameTimestampsNs, SliceClientFrameMetrics};
@@ -46,7 +46,7 @@ pub struct StatisticsManager {
     slice_history: VecDeque<SliceHistoryFrame>,
     max_history_size: usize,
     prev_vsync: Instant,
-    total_pipeline_latency_average: SlidingWindowAverage<Duration>,
+    total_pipeline_latency_average: PredictionLatencyAverage,
     #[cfg(feature = "slice-stream-gpl")]
     epoch: Instant,
 }
@@ -60,10 +60,7 @@ impl StatisticsManager {
             #[cfg(feature = "slice-stream-gpl")]
             slice_history: VecDeque::new(),
             prev_vsync: now,
-            total_pipeline_latency_average: SlidingWindowAverage::new(
-                Duration::ZERO,
-                max_history_size,
-            ),
+            total_pipeline_latency_average: PredictionLatencyAverage::new(max_history_size),
             #[cfg(feature = "slice-stream-gpl")]
             epoch: now,
         }
@@ -373,7 +370,7 @@ fn update_submit_timing(
     now: Instant,
     vsync_queue: Duration,
     prev_vsync: &mut Instant,
-    latency_average: &mut SlidingWindowAverage<Duration>,
+    latency_average: &mut PredictionLatencyAverage,
 ) {
     frame.client_stats.rendering = now.saturating_duration_since(
         frame.video_packet_received

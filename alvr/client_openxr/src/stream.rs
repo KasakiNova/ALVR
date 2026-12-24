@@ -24,7 +24,7 @@ use alvr_common::{
     parking_lot::RwLock,
     warn,
 };
-use alvr_graphics::{GraphicsContext, PqOutputGamut, Sdr10Rendering, StreamRenderTiming, StreamRenderer, StreamViewParams};
+use alvr_graphics::{GraphicsContext, PqOutputGamut, Sdr10Rendering, StreamRenderer, StreamViewParams};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -379,6 +379,55 @@ fn foveation_off_requests_an_explicit_reset_and_preserves_enabled_profiles() {
         .unwrap();
     assert_eq!(profile.level, xr::FoveationLevelFB::MEDIUM);
     assert_eq!(profile.dynamic, xr::FoveationDynamicFB::LEVEL_ENABLED);
+}
+
+// Only private staging textures may be written between acquisition and both waits.
+fn prepare_eyes<S, T, E>(
+    swapchains: &mut [S; 2],
+    acquire: impl Fn(&mut S) -> Result<u32, E>,
+    stage: impl FnOnce() -> T,
+    wait: impl Fn(&mut S) -> Result<(), E>,
+) -> Result<([u32; 2], T, Duration), E> {
+    let [left, right] = swapchains;
+    let indices = [acquire(left)?, acquire(right)?];
+    let staged = stage();
+    let start = Instant::now();
+    wait(left)?;
+    wait(right)?;
+    Ok((indices, staged, start.elapsed()))
+}
+
+#[test]
+fn both_eyes_must_be_acquired_before_staging_and_ready_before_submission() {
+    use std::cell::RefCell;
+
+    let order = ["acquire L", "acquire R", "stage", "wait L", "wait R", "submit"];
+    for failure in [None, Some("acquire L"), Some("acquire R"), Some("wait L"), Some("wait R")] {
+        let events = RefCell::new(Vec::new());
+        let record = |event| {
+            events.borrow_mut().push(event);
+            if Some(event) == failure {
+                Err(event)
+            } else {
+                Ok(())
+            }
+        };
+        let result = prepare_eyes(
+            &mut [("acquire L", "wait L", 2), ("acquire R", "wait R", 1)],
+            |eye| record(eye.0).map(|()| eye.2),
+            || events.borrow_mut().push("stage"),
+            |eye| record(eye.1),
+        );
+        if let Ok((indices, (), _)) = result {
+            assert_eq!(indices, [2, 1]);
+            events.borrow_mut().push("submit");
+        }
+        assert_eq!(result.err(), failure);
+        let count = failure.map_or(order.len(), |f| {
+            order.iter().position(|&event| event == f).unwrap() + 1
+        });
+        assert_eq!(*events.borrow(), order[..count]);
+    }
 }
 
 pub struct StreamContext {
@@ -812,28 +861,6 @@ impl StreamContext {
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
     }
 
-    fn render_single_video(
-        &mut self,
-        buffer_ptr: *mut std::ffi::c_void,
-        views: [StreamViewParams; 2],
-        shifts: Option<[Vec2; 2]>,
-    ) -> StreamRenderTiming {
-        #[cfg(target_os = "android")]
-        {
-            let mut source = self.decoder.as_mut().map(|(_, source)| source);
-            let surface = if buffer_ptr.is_null() {
-                None
-            } else {
-                source.as_deref_mut().and_then(VideoDecoderSource::render_surface)
-            };
-            self.renderer.render_video(surface, views, self.config.passthrough.as_ref(), shifts, |fence| {
-                source.unwrap().release_rendered_frame(fence)
-            })
-        }
-        #[cfg(not(target_os = "android"))]
-        self.renderer.render(buffer_ptr, views, self.config.passthrough.as_ref(), shifts)
-    }
-
     pub fn render(
         &mut self,
         frame_interval: Duration,
@@ -966,17 +993,51 @@ impl StreamContext {
         let view_params = frame_metadata.view_params;
         let last_ready_to_render = frame_ready_at.map(|ready_at| ready_at.elapsed());
 
-        let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
-        let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
-        let swapchain_wait_start = Instant::now();
+        let renderer = &self.renderer;
+        let stage = || {
+            #[cfg(feature = "slice-stream-gpl")]
+            if let Some(slice_cfg) = &self.config.slice_config {
+                let (surfaces, partial_carryover) = match &mut slice_frame_to_render {
+                    Some(frame) => (frame.surfaces.as_mut_slice(), frame.is_carryover_partial),
+                    None => (&mut [][..], false),
+                };
+                return renderer.stage_slices(
+                    surfaces,
+                    slice_cfg,
+                    partial_carryover,
+                    #[cfg(target_os = "android")]
+                    |completion| {
+                        self.slice_decoder_pool
+                            .as_mut()
+                            .is_none_or(|pool| pool.release_completed_frame(completion))
+                    },
+                    #[cfg(not(target_os = "android"))]
+                    |_| true,
+                );
+            }
 
-        self.swapchains[0]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-        self.swapchains[1]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-        let swapchain_wait = swapchain_wait_start.elapsed();
+            #[cfg(target_os = "android")]
+            {
+                let mut source = self.decoder.as_mut().map(|(_, source)| source);
+                let surface = if buffer_ptr.is_null() {
+                    None
+                } else {
+                    source.as_deref_mut().and_then(VideoDecoderSource::render_surface)
+                };
+                renderer.stage_video(surface, |fence| {
+                    source.unwrap().release_rendered_frame(fence)
+                })
+            }
+            #[cfg(not(target_os = "android"))]
+            renderer.stage_raw(buffer_ptr)
+        };
+        let ([left_swapchain_idx, right_swapchain_idx], staged, swapchain_wait) = prepare_eyes(
+            &mut self.swapchains,
+            |eye| eye.acquire_image(),
+            stage,
+            |eye| eye.wait_image(xr::Duration::INFINITE),
+        )
+        .unwrap();
 
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
@@ -1046,37 +1107,11 @@ impl StreamContext {
         #[cfg(not(feature = "slice-stream-gpl"))]
         let partial_frame = false;
 
-        #[cfg(feature = "slice-stream-gpl")]
-        let stream_render_timing = if let Some(slice_cfg) = &self.config.slice_config {
-            let (surfaces, partial_carryover) = match &mut slice_frame_to_render {
-                Some(assembled) => (
-                    assembled.surfaces.as_mut_slice(),
-                    assembled.is_carryover_partial,
-                ),
-                None => (&mut [][..], false),
-            };
-            self.renderer.render_slices(
-                surfaces,
-                slice_cfg,
-                partial_carryover,
-                stream_view_params,
-                self.config.passthrough.as_ref(),
-                foveation_shifts,
-                #[cfg(target_os = "android")]
-                |completion| {
-                    self.slice_decoder_pool
-                        .as_mut()
-                        .is_none_or(|pool| pool.release_completed_frame(completion))
-                },
-                #[cfg(not(target_os = "android"))]
-                |_| true,
-            )
-        } else {
-            self.render_single_video(buffer_ptr, stream_view_params, foveation_shifts)
-        };
-
-        #[cfg(not(feature = "slice-stream-gpl"))]
-        let stream_render_timing = self.render_single_video(buffer_ptr, stream_view_params, foveation_shifts);
+        let stream_render_timing = staged.render(
+            stream_view_params,
+            self.config.passthrough.as_ref(),
+            foveation_shifts,
+        );
 
         #[cfg(feature = "slice-stream-gpl")]
         let submitted_frame_index = slice_frame_to_render
@@ -1181,6 +1216,11 @@ impl StreamContext {
             clientside_post_processing,
         );
 
+        #[cfg(all(target_os = "android", feature = "slice-stream-gpl"))]
+        if let (Some(pool), Some(frame)) = (&mut self.slice_decoder_pool, slice_frame_to_render) {
+            pool.recycle_surfaces(frame.surfaces);
+        }
+
         (layer, openxr_display_time, frame_timing)
     }
 
@@ -1254,7 +1294,13 @@ fn stream_input_loop(
     let mut battery_deadline = Instant::now();
     let mut last_battery_log_state: [Option<BatteryLogState>; 2] = [None, None];
     let mut ipd_check_deadline = Instant::now();
-    let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
+    let poll_interval = Duration::from_secs_f32(1.0 / refresh_rate) / 3;
+    let mut wait_for_next_poll = || {
+        let now = Instant::now();
+        deadline = (deadline + poll_interval).max(now);
+        thread::sleep(deadline.saturating_duration_since(now));
+    };
+
     while running.value() {
         let int_ctx_lock = interaction_ctx.read();
         let int_ctx = &*int_ctx_lock;
@@ -1284,6 +1330,8 @@ fn stream_input_loop(
             &last_view_params,
             check_views,
         ) else {
+            drop(int_ctx_lock);
+            wait_for_next_poll();
             continue;
         };
 
@@ -1474,8 +1522,6 @@ fn stream_input_loop(
             core_ctx.send_buttons(button_entries);
         }
 
-        let now_instant = Instant::now();
-        deadline = (deadline + frame_interval / 3).max(now_instant);
-        thread::sleep(deadline.saturating_duration_since(now_instant));
+        wait_for_next_poll();
     }
 }

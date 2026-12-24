@@ -738,7 +738,7 @@ extern "C" fn send_video_slice(
             encode_done_offset_us,
             global_view_params,
             foveation_center_shifts,
-            buffer.to_vec(),
+            buffer,
         );
     }
 }
@@ -850,7 +850,7 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
             global_view_params,
             foveation_center_shifts,
             is_idr,
-            buffer.to_vec(),
+            buffer,
         );
     }
 }

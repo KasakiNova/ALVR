@@ -150,7 +150,7 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
         SHARD_PREFIX_SIZE
     }
 
-    fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()> {
+    fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut [u8]) -> Result<()> {
         super::send_sharded(
             buffer,
             SHARD_PREFIX_SIZE,
@@ -551,6 +551,77 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("unexpected ConnectionError: {e}"),
         }
+    }
+
+    #[test]
+    fn pooled_video_matches_ordinary_wire_bytes_with_variable_headers() {
+        use crate::{PayloadPool, SocketConnection};
+        use alvr_common::ViewParams;
+        use alvr_packets::VideoPacketHeader;
+
+        let (socket, mut peer) = make_loopback_pair();
+        let config = test_config(64, Duration::from_secs(1));
+        peer.set_read_timeout(Some(config.timeout)).unwrap();
+        let connection = SocketConnection::new(socket, None, &config).unwrap();
+        let mut ordinary = connection.request_stream(VIDEO, SocketTransport::Tcp);
+        let mut pooled = connection.request_stream(VIDEO, SocketTransport::Tcp);
+        let pool = PayloadPool::new(1);
+        let mut payload = vec![42; 4096];
+        for (is_idr, len, extra) in [(true, 4096, 0), (false, 17, 0), (true, 80, 300)] {
+            let header = (
+                VideoPacketHeader {
+                    timestamp: Duration::from_nanos(len as u64),
+                    global_view_params: [ViewParams::DUMMY; 2],
+                    foveation_center_shifts: is_idr.then_some([[0.25, -0.125]; 2]),
+                    is_idr,
+                },
+                vec![7u8; extra],
+            );
+            let data = &mut payload[..len];
+            let owned = pool.copy_from_slice(data);
+            ordinary.send_header_with_payload(&header, data).unwrap();
+            data.fill(99);
+            pooled.send_with_payload(&header, owned).unwrap();
+
+            let size = bincode::serde::encode_to_vec(&header, bincode::config::standard())
+                .unwrap()
+                .len()
+                + len;
+            let shards = size.div_ceil(config.max_packet_size - SHARD_PREFIX_SIZE);
+            let wire_len = size + shards * SHARD_PREFIX_SIZE;
+            let mut wire = vec![0; wire_len * 2];
+            peer.read_exact(&mut wire).unwrap();
+            assert_eq!(&wire[..wire_len], &wire[wire_len..]);
+        }
+    }
+
+    #[test]
+    fn pooled_send_failure_recycles_storage_without_skipping_index() {
+        use crate::{PayloadPool, SocketConnection};
+        use std::net::UdpSocket;
+
+        let (socket, _peer) = make_loopback_pair();
+        let config = test_config(1400, Duration::from_secs(1));
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let connection =
+            SocketConnection::new(socket, Some(udp.try_clone().unwrap()), &config).unwrap();
+        let mut sender = connection.request_stream(VIDEO, SocketTransport::Udp);
+        let pool = PayloadPool::new(1);
+        let first = pool.copy_from_slice(b"discard");
+        let allocation = first.bytes.as_ptr();
+        // An unconnected UDP socket cannot send. Connect it and retry with a new frame.
+        assert!(sender.send_with_payload(&(), first).is_err());
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(config.timeout)).unwrap();
+        udp.connect(receiver.local_addr().unwrap()).unwrap();
+        let next = pool.copy_from_slice(b"idr");
+        assert_eq!(next.bytes.as_ptr(), allocation);
+        drop(pool);
+        sender.send_with_payload(&(), next).unwrap();
+        let mut bytes = [0; 64];
+        let len = receiver.recv(&mut bytes).unwrap();
+        assert_eq!(ShardPrefix::read(&bytes).packet_index, 0);
+        assert_eq!(&bytes[SHARD_COMMON_PREFIX_SIZE..len], b"idr");
     }
 
     #[test]

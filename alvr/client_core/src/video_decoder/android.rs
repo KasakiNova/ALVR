@@ -176,24 +176,21 @@ impl VideoDecoderSource {
         self.buffering_running_average = self.buffering_running_average
             * self.config.buffering_history_weight
             + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames
+        let skipped = if self.buffering_running_average > self.config.max_buffering_frames
             && image_queue_lock.len() > 1
         {
-            image_queue_lock.pop_front();
-        }
-
-        if let Some(queued_image) = image_queue_lock.pop_front() {
-            let timestamp = queued_image.timestamp;
-            let ready_at = queued_image.ready_at;
-            let hardware_buffer = queued_image.hardware_buffer;
-            self.current_image = Some(queued_image);
-
-            Some((timestamp, hardware_buffer, ready_at))
+            image_queue_lock.pop_front()
         } else {
-            // TODO: add back when implementing proper phase sync
-            //warn!("Video frame queue underflow!");
             None
-        }
+        };
+        self.current_image = image_queue_lock.pop_front();
+        drop(image_queue_lock);
+        // Returning a skipped AImage to the reader must not block the producer.
+        drop(skipped);
+
+        self.current_image
+            .as_ref()
+            .map(|image| (image.timestamp, image.hardware_buffer, image.ready_at))
     }
 }
 
@@ -1070,6 +1067,7 @@ pub struct SliceDecoderPoolSource {
     running: Arc<RelaxedAtomic>,
     assembler: Arc<Mutex<SliceFrameAssembler<DecodedSliceImage>>>,
     active_frame: Option<alvr_slice_stream::AssembledFrame<DecodedSliceImage>>,
+    surfaces: Vec<DecodedSliceSurface>,
     frame_ready_notifier: Arc<Condvar>,
     first_frame_logged: Arc<AtomicBool>,
     event_callback: Arc<dyn Fn(SliceDecoderEvent) + Send + Sync + 'static>,
@@ -1122,6 +1120,7 @@ impl SliceDecoderPoolSource {
             running: Arc::new(RelaxedAtomic::new(true)),
             assembler: Arc::new(Mutex::new(assembler)),
             active_frame: None,
+            surfaces: Vec::with_capacity(usize::from(slice_count)),
             frame_ready_notifier: Arc::new(Condvar::new()),
             first_frame_logged: Arc::new(AtomicBool::new(false)),
             event_callback: Arc::new(event_callback),
@@ -1622,6 +1621,12 @@ impl SliceDecoderPoolSource {
         Ok(Some(sink))
     }
 
+    pub fn recycle_surfaces(&mut self, mut surfaces: Vec<DecodedSliceSurface>) {
+        // Only reuse the allocation, never a previous frame's buffers or acquire fences.
+        surfaces.clear();
+        self.surfaces = surfaces;
+    }
+
     pub fn release_completed_frame(&mut self, completion: SliceCompletion) -> bool {
         let Some(master) = completion.fence else {
             if completion.sampled_mask != 0 {
@@ -1715,16 +1720,16 @@ impl SliceDecoderPoolSource {
         };
         let is_carryover_partial = frame.is_carryover_partial;
 
-        let mut surfaces = Vec::with_capacity(frame.slices.len());
         for slice in frame.slices.iter().flatten() {
             let import = match slice.image.surface(slice.reader_generation, slice.hardware_buffer) {
                 Ok(surface) => surface,
                 Err(_) => {
                     self.acquire_dup_errors += 1;
+                    self.surfaces.clear();
                     return None;
                 }
             };
-            surfaces.push(DecodedSliceSurface {
+            self.surfaces.push(DecodedSliceSurface {
                 slice_id: slice.slice_id,
                 buffer_extent: slice.buffer_extent,
                 crop_rect: slice.crop_rect,
@@ -1738,7 +1743,7 @@ impl SliceDecoderPoolSource {
             frame_index: frame.frame_index,
             timestamp,
             ready_at: self.epoch + Duration::from_nanos(frame.last_arrival_ns),
-            surfaces,
+            surfaces: std::mem::take(&mut self.surfaces),
             decoded_mask,
             carried_over_mask,
             is_carryover_partial,

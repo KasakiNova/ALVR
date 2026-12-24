@@ -1,4 +1,4 @@
-use alvr_common::{HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, SlidingWindowAverage};
+use alvr_common::{HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, PredictionLatencyAverage};
 use alvr_events::{BitrateDirectives, GraphStatistics, StatisticsSummary};
 use alvr_packets::ClientStatistics;
 use std::{
@@ -70,7 +70,7 @@ pub struct StatisticsManager {
     video_bytes_partial_sum: usize,
     battery_gauges: HashMap<u64, BatteryData>,
     steamvr_pipeline_latency: Duration,
-    motion_to_photon_latency_average: SlidingWindowAverage<Duration>,
+    motion_to_photon_latency_average: PredictionLatencyAverage,
     last_vsync_time: Instant,
     frame_interval: Duration,
     last_throughput_directives: BitrateDirectives,
@@ -97,10 +97,7 @@ impl StatisticsManager {
             steamvr_pipeline_latency: Duration::from_secs_f32(
                 steamvr_pipeline_frames * nominal_server_frame_interval.as_secs_f32(),
             ),
-            motion_to_photon_latency_average: SlidingWindowAverage::new(
-                Duration::ZERO,
-                max_history_size,
-            ),
+            motion_to_photon_latency_average: PredictionLatencyAverage::new(max_history_size),
             last_vsync_time: Instant::now(),
             frame_interval: nominal_server_frame_interval,
             last_throughput_directives: BitrateDirectives::default(),

@@ -18,11 +18,18 @@ impl<T> SlidingWindowAverage<T> {
     }
 
     pub fn submit_sample(&mut self, sample: T) {
-        if self.history_buffer.len() >= self.max_history_size {
-            self.history_buffer.pop_front();
-        }
+        self.push(sample);
+    }
+
+    fn push(&mut self, sample: T) -> Option<T> {
+        let evicted = if self.history_buffer.len() >= self.max_history_size {
+            self.history_buffer.pop_front()
+        } else {
+            None
+        };
 
         self.history_buffer.push_back(sample);
+        evicted
     }
 
     pub fn retain(&mut self, count: NonZeroUsize) {
@@ -49,6 +56,32 @@ impl SlidingWindowAverage<Vec2> {
     }
 }
 
+// Prediction reads outnumber frame submissions. Sum whole nanoseconds, not rounded averages.
+pub struct PredictionLatencyAverage {
+    window: SlidingWindowAverage<Duration>,
+    sum_ns: u128,
+}
+
+impl PredictionLatencyAverage {
+    pub fn new(max_history_size: usize) -> Self {
+        Self {
+            window: SlidingWindowAverage::new(Duration::ZERO, max_history_size),
+            sum_ns: 0,
+        }
+    }
+
+    pub fn submit_sample(&mut self, sample: Duration) {
+        if let Some(evicted) = self.window.push(sample) {
+            self.sum_ns -= evicted.as_nanos();
+        }
+        self.sum_ns += sample.as_nanos();
+    }
+
+    pub fn get_average(&self) -> Duration {
+        Duration::from_nanos_u128(self.sum_ns / self.window.history_buffer.len() as u128)
+    }
+}
+
 pub struct AngleSlidingWindowAverage {
     inner: SlidingWindowAverage<Vec2>,
 }
@@ -66,5 +99,20 @@ impl AngleSlidingWindowAverage {
 
     pub fn get_average(&self) -> f32 {
         self.inner.get_average().to_angle()
+    }
+}
+
+#[test]
+fn prediction_matches_duration_window_through_warmup_and_eviction() {
+    for size in [0, 1, 3, 256] {
+        let mut reference = SlidingWindowAverage::new(Duration::ZERO, size);
+        let mut prediction = PredictionLatencyAverage::new(size);
+        assert_eq!(prediction.get_average(), Duration::ZERO);
+        for i in 0..600 {
+            let sample = Duration::from_nanos((i * 999_999_937) % 2_000_000_003);
+            reference.submit_sample(sample);
+            prediction.submit_sample(sample);
+            assert_eq!(prediction.get_average(), reference.get_average());
+        }
     }
 }
