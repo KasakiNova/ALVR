@@ -1390,6 +1390,11 @@ pub struct HandSkeletonConfig {
     ))]
     pub steamvr_input_2_0: bool,
 
+    #[serde(default)]
+    #[schema(flag = "hidden")]
+    #[schema(flag = "steamvr-restart")]
+    pub force_estimated: bool,
+
     #[schema(flag = "real-time")]
     #[schema(strings(
         help = r"Predict hand skeleton to make it less floaty. It may make hands too jittery."
@@ -1559,6 +1564,13 @@ Because of runtime limitations, this option is ignored when body tracking is act
 }
 
 impl HeadsetConfig {
+    pub fn controller_skeleton_is_estimated(&self) -> bool {
+        self.controllers
+            .as_option()
+            .and_then(|c| c.hand_skeleton.as_option())
+            .is_some_and(|s| s.steamvr_input_2_0 || s.force_estimated)
+    }
+
     pub fn steamvr_eye_tracking_enabled(&self) -> bool {
         !self.tracking_ref_only
             && self
@@ -2348,6 +2360,7 @@ pub fn session_settings_default() -> SettingsDefault {
                         enabled: true,
                         content: HandSkeletonConfigDefault {
                             steamvr_input_2_0: true,
+                            force_estimated: false,
                             predict: false,
                         },
                     },

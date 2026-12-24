@@ -185,6 +185,7 @@ struct Settings {
     bool m_enableBodyTrackingFakeVive = false;
     bool m_bodyTrackingHasLegs = false;
     bool m_useSeparateHandTrackers = false;
+    bool m_estimatedControllerSkeleton = false;
 #ifdef ALVR_SLICE_STREAM_GPL
     AlvrSliceConfigC m_sliceConfig = { };
 #endif

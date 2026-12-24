@@ -262,7 +262,7 @@ bool InitializeStreaming(Settings settings) {
 
         // Note: for controllers, hands and trackers don't bail out if registration fails
         if (Settings_Instance()->m_enableControllers) {
-            auto controllerSkeletonLevel = Settings_Instance()->m_useSeparateHandTrackers
+            auto controllerSkeletonLevel = Settings_Instance()->m_estimatedControllerSkeleton
                 ? vr::VRSkeletalTracking_Estimated
                 : vr::VRSkeletalTracking_Partial;
 

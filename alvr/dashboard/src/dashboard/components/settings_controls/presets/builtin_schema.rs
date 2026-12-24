@@ -408,13 +408,16 @@ pub fn hand_tracking_interaction_schema() -> PresetSchemaNode {
     const HELP_EN: &str = r"Disabled: hands cannot emulate buttons. Useful for using Joy-Cons or other non-native controllers.
 SteamVR Input 2.0: create separate SteamVR devices for hand tracking.
 ALVR bindings: use ALVR hand tracking button bindings. Check the wiki for help.
+Hybrid: share virtual controllers with the same Estimated skeleton as SteamVR Input 2.0. Bare hands use ALVR gestures instead of separate Full hand devices for VRChat’s native pinch controls. Restart SteamVR after switching.
 ";
     const HELP_ZH: &str = r"禁用：手部无法模拟按键。适用于使用 Joy-Con 或其他非原生手柄的情况。
 SteamVR Input 2.0：为手部追踪创建独立的 SteamVR 设备。
 ALVR 键位绑定：使用 ALVR 手部追踪按键绑定。请参阅 Wiki 获取帮助。
+混合模式：实体手柄和裸手共用虚拟手柄，骨骼与 SteamVR Input 2.0 的手柄一样为 Estimated 级别。裸手使用 ALVR 手势，不创建供 VRChat 原生捏合使用的独立 Full 手部设备。切换后需重启 SteamVR。
 ";
 
     const PREFIX: &str = "session_settings.headset.controllers.content";
+    let force_estimated = format!("{PREFIX}.hand_skeleton.content.force_estimated");
 
     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
         name: tr("Hand tracking interaction", "手部追踪交互").into(),
@@ -435,6 +438,7 @@ ALVR 键位绑定：使用 ALVR 手部追踪按键绑定。请参阅 Wiki 获取
                         &format!("{PREFIX}.hand_tracking_interaction.enabled"),
                         false,
                     ),
+                    bool_modifier(&force_estimated, false),
                 ],
                 content: None,
             },
@@ -451,6 +455,7 @@ ALVR 键位绑定：使用 ALVR 手部追踪按键绑定。请参阅 Wiki 获取
                         &format!("{PREFIX}.hand_tracking_interaction.enabled"),
                         false,
                     ),
+                    bool_modifier(&force_estimated, false),
                 ],
                 content: None,
             },
@@ -463,6 +468,21 @@ ALVR 键位绑定：使用 ALVR 手部追踪按键绑定。请参阅 Wiki 获取
                         false,
                     ),
                     bool_modifier(&format!("{PREFIX}.hand_tracking_interaction.enabled"), true),
+                    bool_modifier(&force_estimated, false),
+                ],
+                content: None,
+            },
+            HigherOrderChoiceOption {
+                display_name: tr("Hybrid", "混合模式").into(),
+                modifiers: vec![
+                    bool_modifier("session_settings.headset.controllers.enabled", true),
+                    bool_modifier(&format!("{PREFIX}.hand_skeleton.enabled"), true),
+                    bool_modifier(
+                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+                        false,
+                    ),
+                    bool_modifier(&format!("{PREFIX}.hand_tracking_interaction.enabled"), true),
+                    bool_modifier(&force_estimated, true),
                 ],
                 content: None,
             },
@@ -470,7 +490,7 @@ ALVR 键位绑定：使用 ALVR 手部追踪按键绑定。请参阅 Wiki 获取
         .into_iter()
         .collect(),
         default_option_display_name: "SteamVR Input 2.0".into(),
-        gui: ChoiceControlType::ButtonGroup,
+        gui: ChoiceControlType::Dropdown,
     })
 }
 

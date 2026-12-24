@@ -141,3 +141,55 @@ impl Control {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hand_tracking_presets_round_trip() {
+    use super::{builtin_schema::hand_tracking_interaction_schema, schema::PresetSchemaNode};
+    use alvr_common::i18n::tr;
+
+    let PresetSchemaNode::HigherOrderChoice(schema) = hand_tracking_interaction_schema() else {
+        unreachable!()
+    };
+    let mut control = Control::new(schema);
+    let mut session = alvr_server_io::ServerSessionManager::new(None);
+    let input = "SteamVR Input 2.0";
+    let hybrid = tr("Hybrid", "混合模式");
+    fn check_selection(control: &mut Control, settings: &alvr_session::SessionSettings, name: &str) {
+        control.update_session_settings(&json::to_value(settings).unwrap());
+        assert_eq!(control.preset_json[&control.name]["variant"], name);
+    }
+    check_selection(&mut control, &session.session().session_settings, input);
+
+    {
+        let mut config = session.session_mut();
+        let controllers = &mut config.session_settings.headset.controllers;
+        controllers.enabled = false;
+        controllers.content.hand_skeleton.enabled = false;
+        controllers.content.hand_skeleton.content.predict = true;
+    }
+
+    for (name, gestures) in [
+        (hybrid, true),
+        (tr("Disabled", "禁用"), false),
+        (hybrid, true),
+        (tr("ALVR bindings", "ALVR 键位绑定"), true),
+        (hybrid, true),
+        (input, false),
+    ] {
+        session
+            .set_session_values(control.modifiers[name].clone())
+            .unwrap();
+
+        let controllers = session.settings().headset.controllers.as_option().unwrap();
+        let skeleton = controllers.hand_skeleton.as_option().unwrap();
+        assert!(skeleton.predict);
+        assert_eq!(skeleton.steamvr_input_2_0, name == input);
+        assert_eq!(skeleton.force_estimated, name == hybrid);
+        assert_eq!(
+            controllers.hand_tracking_interaction.as_option().is_some(),
+            gestures
+        );
+        check_selection(&mut control, &session.session().session_settings, name);
+    }
+}

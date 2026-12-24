@@ -90,12 +90,24 @@ impl SessionConfig {
     pub fn merge_from_json(&mut self, json_value: &json::Value) -> Result<()> {
         const SESSION_SETTINGS_STR: &str = "session_settings";
 
-        if let Ok(session_desc) = json::from_value(json_value.clone()) {
+        if let Ok(session_desc) = Self::deserialize(json_value) {
             *self = session_desc;
             return Ok(());
         }
 
         let mut json_value = json_value.clone();
+        // SettingsSchema doesn't forward serde defaults to HandSkeletonConfigDefault.
+        // Retry before extrapolation so manual button mappings survive the upgrade.
+        if let Some(json::Value::Object(skeleton)) = json_value
+            .pointer_mut("/session_settings/headset/controllers/content/hand_skeleton/content")
+            && !skeleton.contains_key("force_estimated")
+        {
+            skeleton.insert("force_estimated".into(), json::Value::Bool(false));
+            if let Ok(session_desc) = Self::deserialize(&json_value) {
+                *self = session_desc;
+                return Ok(());
+            }
+        }
         if let Some(sink) =
             json_value.pointer_mut("/session_settings/headset/face_tracking/content/sink")
             && sink.get("social_presence").is_none()
@@ -561,6 +573,42 @@ mod tests {
     #[test]
     fn test_session_to_settings() {
         let _settings = SessionConfig::default().to_settings();
+    }
+
+    #[test]
+    fn legacy_hand_skeleton_preserves_manual_bindings_and_gestures() {
+        let mut session = SessionConfig::default();
+        let controllers = &mut session.session_settings.headset.controllers.content;
+        controllers.hand_skeleton.content.steamvr_input_2_0 = false;
+        controllers.hand_tracking_interaction.enabled = true;
+        controllers.hand_tracking_interaction.content.activation_delay = 175;
+        controllers.button_mappings.set = true;
+        let mappings = &mut controllers.button_mappings.content;
+        let mut targets = mappings.value.clone();
+        let source = "/user/hand/left/input/y/click";
+        let destination = "/user/hand/left/input/x/click";
+        let mut target = targets.element.clone();
+        target.destination = destination.into();
+        targets.content.push(target);
+        mappings.content.push((source.into(), targets));
+
+        let mut legacy = json::to_value(session).unwrap();
+        legacy["session_settings"]["headset"]["controllers"]["content"]["hand_skeleton"]["content"]
+            .as_object_mut()
+            .unwrap()
+            .remove("force_estimated");
+
+        let mut restored = SessionConfig::default();
+        restored.merge_from_json(&legacy).unwrap();
+        let settings = restored.to_settings();
+        let controllers = settings.headset.controllers.as_option().unwrap();
+        let skeleton = controllers.hand_skeleton.as_option().unwrap();
+        assert!(!skeleton.steamvr_input_2_0 && !skeleton.force_estimated);
+        let gestures = controllers.hand_tracking_interaction.as_option().unwrap();
+        assert_eq!(gestures.activation_delay, 175);
+        let mappings = controllers.button_mappings.as_ref().unwrap();
+        assert_eq!(mappings[0].0, source);
+        assert_eq!(mappings[0].1[0].destination, destination);
     }
 
     #[test]

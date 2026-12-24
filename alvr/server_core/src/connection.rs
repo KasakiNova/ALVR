@@ -798,6 +798,10 @@ pub fn compute_restart_settings_hash(
     controller_is_tracker.hash(&mut h);
     controller_profile.hash(&mut h);
     use_separate_hand_trackers.hash(&mut h);
+    settings
+        .headset
+        .controller_skeleton_is_estimated()
+        .hash(&mut h);
     // Body tracking
     body_tracking_vive_enabled.hash(&mut h);
     body_tracking_has_legs.hash(&mut h);
@@ -3392,6 +3396,37 @@ mod usb_ncm_arbiter_tests {
                 started_wait: true,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod restart_settings_tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_hand_skeleton_requires_restart_without_separate_trackers() {
+        let mode = |enabled, separate, force_estimated| {
+            let mut session = alvr_session::SessionConfig::default();
+            let controllers = &mut session.session_settings.headset.controllers.content;
+            controllers.hand_tracking_interaction.enabled = true;
+            controllers.hand_skeleton.enabled = enabled;
+            controllers.hand_skeleton.content.steamvr_input_2_0 = separate;
+            controllers.hand_skeleton.content.force_estimated = force_estimated;
+            let settings = session.to_settings();
+            (
+                settings.headset.controller_skeleton_is_estimated(),
+                compute_restart_settings_hash(&session.steamvr_hmd_init_config, &settings),
+            )
+        };
+
+        let (bindings_estimated, bindings_hash) = mode(true, false, false);
+        let (estimated, hybrid_hash) = mode(true, false, true);
+        let (separate_estimated, separate_hash) = mode(true, true, false);
+        assert!(!bindings_estimated && estimated && separate_estimated);
+        assert_ne!(bindings_hash, hybrid_hash);
+        assert_ne!(hybrid_hash, separate_hash);
+        assert_eq!(mode(true, true, true), (true, separate_hash));
+        assert_eq!(mode(false, true, true), (false, bindings_hash));
     }
 
     #[test]

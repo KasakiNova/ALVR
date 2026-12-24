@@ -255,6 +255,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
         m_bodyTrackingHasLegs: body_tracking_has_legs,
         m_useSeparateHandTrackers: use_separate_hand_trackers,
+        m_estimatedControllerSkeleton: settings.headset.controller_skeleton_is_estimated(),
         #[cfg(feature = "slice-stream-gpl")]
         m_sliceConfig: slice_config,
     }

@@ -17,6 +17,8 @@ This is a fork of [alvr-org/ALVR](https://github.com/alvr-org/ALVR) (upstream ba
 -   **USB NCM Wired Streaming (with ADB Fallback)**
     -   Adds **Enable USB NCM** (enabled by default) under **Settings > Connection** for direct USB CDC-NCM networking on Meta Quest (Horizon OS), supporting dual-stack IPv6 link-local & IPv4 with native UDP streaming and no ADB port forwarding; disabling it falls back to the original ADB wired channel.
     -   Headset client automatically requests and releases `TRANSPORT_USB` in the foreground via Android `ConnectivityManager` and binds USB NCM mDNS announcements and UDP stream sockets via `android_setsocknetwork`.
+-   **Hybrid Hand Tracking**
+    -   Select **Hybrid** under **Settings > Presets > Hand tracking interaction**, then restart SteamVR. Physical controllers and bare hands share the same virtual controllers, with the same Estimated skeleton as SteamVR Input 2.0. Bare hands use ALVR gestures instead of separate Full hand devices for native pinch controls in apps like VRChat.
 -   **Controller Battery Reporting to SteamVR**
     -   Queries left/right controller battery states via the ratified OpenXR extension `XR_EXT_interaction_profile_battery_state_display` (and fixes NUL-termination matching for `ExtensionSet::other`).
     -   Dynamically enables `Prop_DeviceProvidesBatteryStatus_Bool` in the SteamVR driver once controller battery telemetry is received.
