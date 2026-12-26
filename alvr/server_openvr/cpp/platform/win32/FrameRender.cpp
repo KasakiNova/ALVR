@@ -534,13 +534,24 @@ bool FrameRender::Startup() {
         paramStruct.applyPq = UsesHdrPq(*Settings_Instance()) ? 1.0f : 0.0f;
         ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
 
+        ComPtr<ID3D11PixelShader> lumaShader;
+        if (RGBTOY_CSO_PTR && RGBTOY_CSO_LEN) {
+            HRESULT hr = m_pD3DRender->GetDevice()->CreatePixelShader(
+                RGBTOY_CSO_PTR, RGBTOY_CSO_LEN, nullptr, &lumaShader
+            );
+            if (FAILED(hr)) {
+                Warn("Could not create luma shader (0x%08lx); using full YUV shader.", hr);
+            }
+        }
+
         m_yuvPipeline = std::make_unique<RenderPipelineYUV>(m_pD3DRender->GetDevice());
         m_yuvPipeline->Initialize(
             { m_pStagingTexture.Get() },
             quadVertexShader.Get(),
             yuv420ShaderCSO,
             yuvTexture.Get(),
-            paramBuffer.Get()
+            paramBuffer.Get(),
+            lumaShader.Get()
         );
 
         m_pStagingTexture = yuvTexture;

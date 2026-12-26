@@ -7,6 +7,7 @@ static SDR10_OUTPUT_CSO: &[u8] = include_bytes!("../cpp/platform/win32/Sdr10Outp
 static COLOR_CORRECTION_CSO: &[u8] =
     include_bytes!("../cpp/platform/win32/ColorCorrectionPixelShader.cso");
 static RGBTOYUV420_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoyuv420.cso");
+static RGBTOY_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoy.cso");
 
 static QUAD_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/quad.comp.spv");
 static COLOR_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/color.comp.spv");
@@ -37,6 +38,8 @@ pub fn initialize_shaders() {
         crate::COLOR_CORRECTION_CSO_LEN = COLOR_CORRECTION_CSO.len() as _;
         crate::RGBTOYUV420_CSO_PTR = RGBTOYUV420_CSO.as_ptr();
         crate::RGBTOYUV420_CSO_LEN = RGBTOYUV420_CSO.len() as _;
+        crate::RGBTOY_CSO_PTR = RGBTOY_CSO.as_ptr();
+        crate::RGBTOY_CSO_LEN = RGBTOY_CSO.len() as _;
         crate::QUAD_SHADER_COMP_SPV_PTR = QUAD_SHADER_COMP_SPV.as_ptr();
         crate::QUAD_SHADER_COMP_SPV_LEN = QUAD_SHADER_COMP_SPV.len() as _;
         crate::COLOR_SHADER_COMP_SPV_PTR = COLOR_SHADER_COMP_SPV.as_ptr();

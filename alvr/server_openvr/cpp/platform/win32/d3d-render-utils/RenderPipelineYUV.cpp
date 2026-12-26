@@ -1,5 +1,7 @@
 #include "RenderPipelineYUV.h"
 
+#include <utility>
+
 using namespace std::string_literals;
 
 namespace d3d_render_utils {
@@ -14,7 +16,8 @@ void RenderPipelineYUV::Initialize(
     ID3D11VertexShader* quadVertexShader,
     ID3D11PixelShader* pixelShader,
     ID3D11Texture2D* renderTarget,
-    ID3D11Buffer* shaderBuffer
+    ID3D11Buffer* shaderBuffer,
+    ID3D11PixelShader* lumaShader
 ) {
     mInputTextureViews.resize(inputTextures.size());
     mInputViewPtrs.resize(inputTextures.size());
@@ -99,6 +102,7 @@ void RenderPipelineYUV::Initialize(
     mShaderBuffer = shaderBuffer;
     mVertexShader = quadVertexShader;
     mPixelShader = pixelShader;
+    mLumaShader = lumaShader;
 }
 
 void RenderPipelineYUV::Initialize(
@@ -106,10 +110,19 @@ void RenderPipelineYUV::Initialize(
     ID3D11VertexShader* quadVertexShader,
     std::vector<uint8_t>& pixelShaderCSO,
     ID3D11Texture2D* renderTarget,
-    ID3D11Buffer* shaderBuffer
+    ID3D11Buffer* shaderBuffer,
+    ID3D11PixelShader* lumaShader
 ) {
-    auto pixelShader = CreatePixelShader(mDevice.Get(), pixelShaderCSO);
-    Initialize(inputTextures, quadVertexShader, pixelShader, renderTarget, shaderBuffer);
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader;
+    pixelShader.Attach(CreatePixelShader(mDevice.Get(), pixelShaderCSO));
+    Initialize(
+        std::move(inputTextures),
+        quadVertexShader,
+        pixelShader.Get(),
+        renderTarget,
+        shaderBuffer,
+        lumaShader
+    );
 }
 
 void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
@@ -141,6 +154,9 @@ void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
     // with both render targets enabled????
     context->OMSetRenderTargets(1, aRenderTargetsHack, nullptr);
     context->RSSetViewports(1, aViewportsHack);
+    if (mLumaShader) {
+        context->PSSetShader(mLumaShader.Get(), nullptr, 0);
+    }
 
     context->Draw(4, 0);
 

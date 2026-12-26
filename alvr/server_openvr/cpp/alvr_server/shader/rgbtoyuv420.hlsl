@@ -69,3 +69,8 @@ PS_OUTPUT main(float2 uv : TEXCOORD0, float4 pixel : SV_Position) {
 
 	return output;
 }
+
+// The full-resolution second pass has no chroma target.
+float4 mainY(float2 uv : TEXCOORD0, float4 pixel : SV_Position) : SV_Target0 {
+	return main(uv, pixel).plane_Y;
+}
