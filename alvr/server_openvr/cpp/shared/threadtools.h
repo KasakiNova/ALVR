@@ -33,7 +33,6 @@ public:
 	~CThreadEvent();
 	bool Wait( uint32_t nTimeoutMs = INFINITE );
 	bool Set();
-	bool Reset();
 private:
 	HANDLE m_hSyncObject;
 };

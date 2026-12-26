@@ -1,17 +1,9 @@
 // Note: for SocketConnection, the client uses a server socket, the server uses a client socket.
 // This is because the client doesn not have a UI for trusting a server.
 
-// Performance analysis:
-// We want to minimize the transmission time for various sizes of packets.
-// The current code locks the write socket *per shard* and not *per packet*. This leds to the best
-// performance outcome given that the possible packets can be either very small (one shard) or very
-// large (hundreds/thousands of shards, for video). if we don't allow interleaving shards, a very
-// small packet will need to wait a long time before getting received if there was an ongoing
-// transmission of a big packet before. If we allow interleaving shards, small packets can be
-// transmitted quicker, with only minimal latency increase for the ongoing transmission of the big
-// packet.
-// Note: We can't clone the underlying socket for each StreamSender and the mutex around the socket
-// cannot be removed. This is because we need to make sure at least shards are written whole.
+// TCP writers share one lock so a shard is never split by another stream's bytes.
+// Send only a small group of whole shards per lock hold so control and audio can
+// interleave with large video frames without a separate write for every shard.
 
 mod handshake;
 mod tcp;

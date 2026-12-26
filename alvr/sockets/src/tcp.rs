@@ -5,14 +5,15 @@ use super::{
 use crate::canonicalize_socket_addr;
 use alvr_common::{
     ConResult, ConnectionError, HandleTryAgain, ToCon, anyhow::Result, con_bail,
-    parking_lot::Mutex, warn,
+    parking_lot::{Mutex, MutexGuard},
+    warn,
 };
 use alvr_packets::CONTROL;
 use alvr_session::SocketTransport;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::{self, ErrorKind, IoSlice, Read, Write},
     mem,
     net::{
         IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
@@ -22,6 +23,8 @@ use std::{
 };
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE + mem::size_of::<u32>(); // shard size
+const MAX_BATCH_SHARDS: usize = 4;
+const MAX_BATCH_BYTES: usize = 8 * 1024;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 // Upper bound on the total payload bytes buffered while reassembling one multi-shard packet
 // per stream. Derived from the session max packet size (default 1400 B shards): 16 MiB allows
@@ -140,6 +143,19 @@ pub fn connect_to_client(
     last_err
 }
 
+fn write_batch(mut writer: impl Write, mut slices: &mut [IoSlice<'_>]) -> io::Result<()> {
+    while !slices.is_empty() {
+        match writer.write_vectored(slices) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut slices, n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
+}
+
 pub struct MultiplexedTcpWriter {
     inner: Mutex<Arc<Socket>>,
     max_packet_size: usize,
@@ -151,6 +167,40 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
     }
 
     fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut [u8]) -> Result<()> {
+        if buffer.len() > self.max_packet_size && self.max_packet_size <= MAX_BATCH_BYTES / 2 {
+            let width = MAX_BATCH_SHARDS.min(MAX_BATCH_BYTES / self.max_packet_size);
+            let tile = self.max_packet_size - SHARD_PREFIX_SIZE;
+            let payload = &buffer[SHARD_PREFIX_SIZE..];
+            let shards_count = payload.len().div_ceil(tile);
+
+            for (group, span) in payload.chunks(width * tile).enumerate() {
+                let mut prefixes = [[0; SHARD_PREFIX_SIZE]; MAX_BATCH_SHARDS];
+                let mut slices = [IoSlice::new(&[]); MAX_BATCH_SHARDS * 2];
+                let mut count = 0;
+                for (i, (prefix, data)) in prefixes.iter_mut().zip(span.chunks(tile)).enumerate() {
+                    ShardPrefix {
+                        stream_id,
+                        packet_index,
+                        shards_count,
+                        shard_index: group * width + i,
+                    }
+                    .write(prefix);
+                    prefix[SHARD_COMMON_PREFIX_SIZE..]
+                        .copy_from_slice(&(data.len() as u32).to_le_bytes());
+                    slices[2 * i] = IoSlice::new(prefix);
+                    slices[2 * i + 1] = IoSlice::new(data);
+                    count += 2;
+                }
+
+                // Finish partial writes under the same lock, then yield to waiting streams.
+                let writer = self.inner.lock();
+                write_batch(writer.as_ref(), &mut slices[..count])?;
+                MutexGuard::unlock_fair(writer);
+            }
+
+            return Ok(());
+        }
+
         super::send_sharded(
             buffer,
             SHARD_PREFIX_SIZE,
@@ -550,6 +600,82 @@ mod tests {
         match res {
             Ok(v) => v,
             Err(e) => panic!("unexpected ConnectionError: {e}"),
+        }
+    }
+
+    #[test]
+    fn partial_batch_resumes_inside_a_slice_and_propagates_errors() {
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            stop: Option<ErrorKind>,
+            interrupted: bool,
+        }
+
+        impl Write for ShortWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.bytes.len() == 2 && !self.interrupted {
+                    self.interrupted = true;
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                if self.bytes.len() == 5
+                    && let Some(kind) = self.stop
+                {
+                    return if kind == ErrorKind::WriteZero {
+                        Ok(0)
+                    } else {
+                        Err(kind.into())
+                    };
+                }
+
+                let n = data.len().min(2);
+                self.bytes.extend_from_slice(&data[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.bytes.flush()
+            }
+        }
+
+        for stop in [None, Some(ErrorKind::WriteZero), Some(ErrorKind::TimedOut)] {
+            let mut writer = ShortWriter {
+                bytes: vec![],
+                stop,
+                interrupted: false,
+            };
+            let mut slices = [IoSlice::new(b"abc"), IoSlice::new(b"defgh")];
+            let result = write_batch(&mut writer, &mut slices);
+            if let Some(kind) = stop {
+                assert_eq!(result.unwrap_err().kind(), kind);
+                assert_eq!(writer.bytes, b"abcde");
+            } else {
+                result.unwrap();
+                assert_eq!(writer.bytes, b"abcdefgh");
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_wire_keeps_shard_boundaries_across_batches_and_short_tail() {
+        for mtu in [1400, 3000, 4097] {
+            let (socket, mut peer) = make_loopback_pair();
+            let config = test_config(mtu, Duration::from_secs(1));
+            peer.set_read_timeout(Some(config.timeout)).unwrap();
+            let (writer, _) = split_multiplexed(socket, &config).unwrap();
+            let tile = mtu - SHARD_PREFIX_SIZE;
+            let mut buffer = vec![0; SHARD_PREFIX_SIZE];
+            buffer.extend((0..tile * 8 + 1).map(|i| (i % 251) as u8));
+            let expected: Vec<_> = buffer[SHARD_PREFIX_SIZE..]
+                .chunks(tile)
+                .enumerate()
+                .flat_map(|(i, data)| encode_shard(VIDEO, 9, 9, i, data))
+                .collect();
+
+            let send = thread::spawn(move || writer.send(VIDEO, 9, &mut buffer));
+            let mut received = vec![0; expected.len()];
+            peer.read_exact(&mut received).unwrap();
+            send.join().unwrap().unwrap();
+            assert_eq!(received, expected);
         }
     }
 

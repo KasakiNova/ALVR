@@ -97,7 +97,10 @@ bool NvEncoderD3D11::TryEncodeDirect(ID3D11Texture2D* texture,
             && (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
         const bool rgba10 = GetPixelFormat() == NV_ENC_BUFFER_FORMAT_ABGR10
             && desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
-        if (device.Get() != m_pD3D11Device || (!rgba8 && !rgba10)
+        const bool hevcPlanar = m_initializeParams.encodeGUID == NV_ENC_CODEC_HEVC_GUID
+            && ((GetPixelFormat() == NV_ENC_BUFFER_FORMAT_NV12 && desc.Format == DXGI_FORMAT_NV12)
+                || (GetPixelFormat() == NV_ENC_BUFFER_FORMAT_YUV420_10BIT && desc.Format == DXGI_FORMAT_P010));
+        if (device.Get() != m_pD3D11Device || (!rgba8 && !rgba10 && !hevcPlanar)
             || desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1
             || desc.Usage != D3D11_USAGE_DEFAULT)
             return false;

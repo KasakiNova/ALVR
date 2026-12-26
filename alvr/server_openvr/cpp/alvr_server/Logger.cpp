@@ -16,7 +16,7 @@ void _log(const char* format, va_list args, void (*logFn)(const char*), bool dri
     logFn(buf);
 
     if (driverLog)
-        DriverLog(buf);
+        DriverLog("%s", buf);
 }
 
 Exception MakeException(const char* format, ...) {

@@ -180,7 +180,7 @@ pub struct ConnectionContext {
     recording_active: RelaxedAtomic,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
-    video_channel_sender: Mutex<Option<VideoSender<VideoPacket>>>,
+    video_channel_sender: Mutex<Option<Arc<VideoSender<VideoPacket>>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     active_stream: Mutex<()>,
     supports_nonlinear_foveation: bool,
@@ -794,10 +794,30 @@ impl ServerCoreContext {
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
 
-        if let Some((sender, pool)) = &*self.connection_context.video_channel_sender.lock() {
+        let channel = &self.connection_context.video_channel_sender;
+        let mut guard = channel.lock();
+        if let Some(mut active) = guard.as_ref() {
+            let settings = if let Some(session) = SESSION_MANAGER.try_read() {
+                session.settings_arc()
+            } else {
+                // Disconnect takes session then sender. Wait unlocked, retaining only
+                // the generation identity so shutdown can close the old channel.
+                let original = Arc::downgrade(active);
+                drop(guard);
+                let settings = settings();
+                guard = channel.lock();
+                let Some(current) = guard.as_ref() else {
+                    return;
+                };
+                if original.as_ptr() != Arc::as_ptr(current) {
+                    return;
+                }
+                active = current;
+                settings
+            };
+            let (sender, pool) = active.as_ref();
             let nal_buffer = nal_buffer.as_ref();
             let buffer_size = nal_buffer.len();
-            let settings = settings();
 
             if is_idr {
                 STREAM_CORRUPTED.store(false, Ordering::SeqCst);
@@ -821,17 +841,8 @@ impl ServerCoreContext {
             if !STREAM_CORRUPTED.load(Ordering::SeqCst)
                 || !settings.connection.avoid_video_glitching
             {
-                let mirror_buf = self
-                    .connection_context
-                    .video_mirror_sender
-                    .lock()
-                    .is_some()
-                    .then(|| nal_buffer.to_vec());
-                let record_buf = self
-                    .connection_context
-                    .recording_active
-                    .value()
-                    .then(|| nal_buffer.to_vec());
+                let mirror_active = self.connection_context.video_mirror_sender.lock().is_some();
+                let record_active = self.connection_context.recording_active.value();
 
                 let sender_result = sender.try_send(VideoPacket {
                     header: VideoPacketHeader {
@@ -851,6 +862,8 @@ impl ServerCoreContext {
                     warn!("Dropping video packet. Reason: Can't push to network");
                 }
 
+                let mirror_buf = mirror_active.then(|| nal_buffer.to_vec());
+                let record_buf = record_active.then(|| nal_buffer.to_vec());
                 if let Some(buf) = mirror_buf
                     && let Some(mirror_sender) =
                         &*self.connection_context.video_mirror_sender.lock()

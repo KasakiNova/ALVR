@@ -35,7 +35,7 @@ float3 Rec709ScRgbToRec2020Pq(float3 linear709) {
 	return pow((0.8359375 + 18.8515625 * l) / (1.0 + 18.6875 * l), 78.84375);
 }
 
-PS_OUTPUT main(float2 uv : TEXCOORD0) {
+PS_OUTPUT main(float2 uv : TEXCOORD0, float4 pixel : SV_Position) {
 	PS_OUTPUT output;
 
 	uint2 uvTexels = uint2(uv * float2(renderWidth, renderHeight));
@@ -51,7 +51,10 @@ PS_OUTPUT main(float2 uv : TEXCOORD0) {
 	float2 image_uv = float2((uvTexels.x * 2) % renderWidth / renderWidth, (uvTexels.y * 2) % renderHeight / renderHeight);
 	float3 point2 = sourceTexture.Sample(bilinearSampler, image_uv).rgb;
 	if (applyPq != 0.0) {
-		point2 = Rec709ScRgbToRec2020Pq(point2);
+		// Only the top-left quarter writes chroma; keep edge quads intact.
+		[branch] if (all(pixel.xy < ceil(float2(renderWidth, renderHeight) * 0.25) * 2.0)) {
+			point2 = Rec709ScRgbToRec2020Pq(point2);
+		}
 	}
 	float  u = dot(point2, uCoeff.rgb) + offset.y;
 	float  v = dot(point2, vCoeff.rgb) + offset.z;

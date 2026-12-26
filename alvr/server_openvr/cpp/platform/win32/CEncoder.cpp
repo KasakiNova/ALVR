@@ -217,7 +217,7 @@ bool CEncoder::IsFunctional() const {
 }
 
 void CEncoder::NewFrameReady() {
-    m_encodeFinished.Reset();
+    // WaitForEncode already consumed the auto-reset completion event.
     m_newFrameReady.Set();
 }
 

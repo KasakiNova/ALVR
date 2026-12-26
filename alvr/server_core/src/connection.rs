@@ -1659,8 +1659,10 @@ fn connection_pipeline(
     let (video_channel_sender, video_channel_receiver) =
         std::sync::mpsc::sync_channel(queue_capacity);
     // Keep room for the packet in flight as well as the bounded queue.
-    *ctx.video_channel_sender.lock() =
-        Some((video_channel_sender, PayloadPool::new(queue_capacity + 1)));
+    *ctx.video_channel_sender.lock() = Some(Arc::new((
+        video_channel_sender,
+        PayloadPool::new(queue_capacity + 1),
+    )));
     let video_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let streaming = Arc::clone(&streaming);
