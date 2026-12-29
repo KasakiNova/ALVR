@@ -2,7 +2,7 @@ use crate::{
     ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
     logging_backend::EVENTS_SENDER,
 };
-use alvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log};
+use alvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log, warn};
 use alvr_events::{ButtonEvent, EventType};
 use alvr_packets::{ButtonEntry, ClientConnectionsAction, FirewallRulesAction, PathValuePair};
 use alvr_session::SessionConfig;
@@ -22,8 +22,13 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
-use tokio::{net::TcpListener, sync::broadcast::error::RecvError};
+use tokio::{
+    net::TcpListener,
+    sync::broadcast::error::RecvError,
+    time::{Instant, sleep_until},
+};
 use tower_http::{
     cors::{self, CorsLayer},
     set_header::SetResponseHeaderLayer,
@@ -130,15 +135,44 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
         .layer(middleware::from_fn(ensure_preflight))
         .with_state(connection_context);
 
-    axum::serve(
-        TcpListener::bind(SocketAddr::new(bind_address.into(), web_server_port))
-            .await
-            .unwrap(),
-        router,
-    )
-    .await?;
+    let address = SocketAddr::new(bind_address.into(), web_server_port);
+    let listener = bind_listener(address).await?;
+    axum::serve(listener, router).await?;
 
     Ok(())
+}
+
+const BIND_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn should_retry_bind(code: Option<i32>, elapsed: Duration) -> bool {
+    cfg!(windows) && matches!(code, Some(10013 | 10048)) && elapsed < BIND_TIMEOUT
+}
+
+async fn bind_listener(address: SocketAddr) -> Result<TcpListener> {
+    let start = Instant::now();
+    let mut attempt = 1;
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => {
+                if attempt > 1 {
+                    info!("Web server bound to {address} on attempt {attempt}");
+                }
+                return Ok(listener);
+            }
+            Err(err) => {
+                let now = Instant::now();
+                if !should_retry_bind(err.raw_os_error(), now - start) {
+                    return Err(alvr_common::anyhow::anyhow!(
+                        "Web server bind to {address} failed on attempt {attempt}: {err}"
+                    ));
+                }
+
+                warn!("Web server bind to {address} failed on attempt {attempt}: {err}; retrying");
+                sleep_until((now + Duration::from_millis(250)).min(start + BIND_TIMEOUT)).await;
+                attempt += 1;
+            }
+        }
+    }
 }
 
 async fn events_websocket(ws: WebSocketUpgrade) -> Response {
@@ -289,4 +323,19 @@ async fn set_buttons(
     ctx.events_sender
         .send(ServerCoreEvent::Buttons(button_entries))
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_retries_only_transient_windows_errors_before_deadline() {
+        for code in [10013, 10048] {
+            assert_eq!(should_retry_bind(Some(code), Duration::ZERO), cfg!(windows));
+            assert!(!should_retry_bind(Some(code), BIND_TIMEOUT));
+        }
+        assert!(!should_retry_bind(Some(10049), Duration::ZERO));
+        assert!(!should_retry_bind(None, Duration::ZERO));
+    }
 }
